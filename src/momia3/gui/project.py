@@ -15,6 +15,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -68,6 +69,8 @@ class ProjectSidebar(QWidget):
         self.project_path: Path | None = (path or (Path.cwd() / "data")).resolve()
         self.loose_files: list[Path] = []
         self.setAcceptDrops(True)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -88,6 +91,8 @@ class ProjectSidebar(QWidget):
         self.path_label = QLabel()
         self.path_label.setProperty("role", "dim")
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.path_label.setMinimumWidth(0)
         root.addWidget(self.path_label)
 
         self.tree = _ProjectTree()
@@ -95,6 +100,9 @@ class ProjectSidebar(QWidget):
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(self.tokens.px(14))
         self.tree.setAnimated(True)
+        self.tree.setTextElideMode(Qt.ElideRight)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tree.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.tree.setIconSize(QSize(14, 14))
         self.tree.itemClicked.connect(self._on_clicked)
         self.tree.itemExpanded.connect(self._on_expanded)
@@ -158,8 +166,8 @@ class ProjectSidebar(QWidget):
             text = "Unsaved project"
             tooltip = text
         else:
-            text = str(self.project_path)
-            tooltip = text
+            text = self.project_path.name or str(self.project_path)
+            tooltip = str(self.project_path)
         if self.loose_files:
             text += f" · {len(self.loose_files)} loose"
         self.path_label.setText(text)

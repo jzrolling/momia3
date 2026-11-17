@@ -41,3 +41,11 @@ def test_add_loose_images_uses_same_tree(tmp_path: Path):
     sidebar.image_selected.connect(selected.append)
     sidebar._on_clicked(loose.child(0), 0)
     assert selected == [str(image)]
+
+
+def test_project_path_label_stays_short(tmp_path: Path):
+    project = tmp_path / "a" / "very" / "deep" / "workspace"
+    project.mkdir(parents=True)
+    sidebar = ProjectSidebar(project)
+    assert sidebar.path_label.text() == "workspace"
+    assert sidebar.path_label.toolTip() == str(project)

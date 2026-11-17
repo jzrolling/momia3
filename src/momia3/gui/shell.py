@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from qtpy.QtCore import QTimer, Qt, Signal
+from qtpy.QtCore import QSize, QTimer, Qt, Signal
 from qtpy.QtWidgets import (
     QApplication,
     QDialog,
@@ -25,12 +25,14 @@ from qtpy.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QTabWidget,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from .icons import line_icon
 from .theme import Tokens, build_stylesheet, initialize_application
 
 __all__ = ["MainShell"]
@@ -130,6 +132,8 @@ class _WorkflowStrip(QFrame):
 
 
 class _DatasetPanel(_Panel):
+    hyperview_popout_requested = Signal()
+
     def __init__(self, tokens: Tokens, parent: QWidget | None = None) -> None:
         super().__init__(tokens, parent)
         from pathlib import Path
@@ -138,7 +142,19 @@ class _DatasetPanel(_Panel):
         self.setObjectName("DatasetPanel")
         self.project = ProjectSidebar(Path.cwd() / "data", tokens, self)
         self._layout.addWidget(self.project, 1)
-        self._layout.addWidget(_section("HyperView"))
+        hyper_header = QHBoxLayout()
+        hyper_header.addWidget(_section("HyperView"))
+        hyper_header.addStretch(1)
+        self.hyperview_popout_button = QToolButton()
+        self.hyperview_popout_button.setObjectName("PanelToolButton")
+        self.hyperview_popout_button.setIcon(line_icon("popout", "#b8b8b8"))
+        self.hyperview_popout_button.setIconSize(QSize(16, 16))
+        self.hyperview_popout_button.setFixedSize(24, 24)
+        self.hyperview_popout_button.setToolTip("Pop out full HyperView channel controls")
+        self.hyperview_popout_button.setEnabled(False)
+        self.hyperview_popout_button.clicked.connect(self.hyperview_popout_requested.emit)
+        hyper_header.addWidget(self.hyperview_popout_button)
+        self._layout.addLayout(hyper_header)
         self.hyperview_host = QWidget()
         self._hyperview_layout = QVBoxLayout(self.hyperview_host)
         self._hyperview_layout.setContentsMargins(0, 0, 0, 0)
@@ -293,6 +309,7 @@ class MainShell(QWidget):
         self._hyperview_controls = None
         self._hyperview_dimensions = None
         self._hyperview_popout = None
+        self._splitter_initialized = False
         root = QVBoxLayout(self)
         root.setContentsMargins(self.tokens.space(1.0), self.tokens.space(1.0), self.tokens.space(1.0), self.tokens.space(1.0))
         root.setSpacing(self.tokens.space(0.8))
@@ -304,7 +321,10 @@ class MainShell(QWidget):
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("MainSplitter")
         splitter.setChildrenCollapsible(False)
+        self._splitter = splitter
         dataset = _DatasetPanel(self.tokens)
+        dataset.setMinimumWidth(self.tokens.px(180))
+        dataset.hyperview_popout_requested.connect(self._popout_hyperview_controls)
         dataset.project.image_selected.connect(self._load_project_image)
         self._dataset_panel = dataset
         viewer = _ViewerPanel(self.tokens)
@@ -381,7 +401,7 @@ class MainShell(QWidget):
 
         panel = HyperViewChannelPanel(widget.viewer, self.tokens, compact=True)
         panel.bind_layers(widget.layers)
-        panel.popout_requested.connect(self._popout_hyperview_controls)
+        self._dataset_panel.hyperview_popout_button.setEnabled(True)
         self._dataset_panel.set_hyperview_controls(panel)
         dimensions = HyperViewDimensionBar(widget.viewer, self.tokens)
         dimensions.bind_layers(widget.layers)
@@ -436,8 +456,21 @@ class MainShell(QWidget):
         self._hyperview_popout.raise_()
         self._hyperview_popout.activateWindow()
 
+    def _initialize_splitter(self) -> None:
+        if self._splitter_initialized:
+            return
+        self._splitter_initialized = True
+        width = self._splitter.width() or self.width()
+        if width <= 0:
+            return
+        left = min(self.tokens.px(420), max(self.tokens.px(220), int(width * 0.18)))
+        right = min(self.tokens.px(380), max(self.tokens.px(300), int(width * 0.22)))
+        center = max(self.tokens.px(240), width - left - right)
+        self._splitter.setSizes([left, center, right])
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        QTimer.singleShot(0, self._initialize_splitter)
         QTimer.singleShot(0, self._ensure_hyperview)
 
     def open_plugins(self) -> None:

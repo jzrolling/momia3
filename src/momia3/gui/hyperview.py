@@ -31,6 +31,7 @@ from qtpy.QtWidgets import (
 )
 
 from ..io import ChannelData, LoadedImage
+from .icons import line_icon
 from .theme import Tokens, build_stylesheet, initialize_application
 
 __all__ = ["HyperViewChannelPanel", "HyperViewDimensionBar", "HyperViewWidget", "demo_volume"]
@@ -90,6 +91,27 @@ def _lut_pixmap(name: str, size: int = 18) -> QPixmap:
 
 class ClickJumpSlider(QSlider):
     """Horizontal slider whose groove click jumps to the nearest value."""
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        y = self.rect().center().y()
+        left, right = 6, self.width() - 6
+        span = max(1, right - left)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#3c3c3c"))
+        painter.drawRoundedRect(left, y - 2, span, 4, 2, 2)
+        minimum, maximum = self.minimum(), self.maximum()
+        value = self.value()
+        ratio = 0.0 if maximum <= minimum else (value - minimum) / (maximum - minimum)
+        handle_x = left + int(span * max(0.0, min(1.0, ratio)))
+        fill = QColor("#4c7896" if self.isEnabled() else "#5f5f5f")
+        painter.setBrush(fill)
+        painter.drawRoundedRect(left, y - 2, max(0, handle_x - left), 4, 2, 2)
+        painter.setBrush(QColor("#cfcfcf"))
+        painter.setPen(QPen(QColor("#6b6b6b"), 1))
+        painter.drawEllipse(handle_x - 5, y - 5, 10, 10)
+        painter.end()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -260,8 +282,6 @@ class _ChannelRow(QWidget):
 
 
 class HyperViewChannelPanel(QWidget):
-    popout_requested = Signal()
-
     def __init__(self, viewer: Any, tokens: Tokens | None = None, compact: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.viewer = viewer
@@ -293,11 +313,6 @@ class HyperViewChannelPanel(QWidget):
         if compact:
             self.scroll.setMaximumHeight(self.tokens.px(136))
         root.addWidget(self.scroll, 1)
-        if compact:
-            popout = QPushButton("Pop out")
-            popout.setProperty("variant", "ghost")
-            popout.clicked.connect(self.popout_requested.emit)
-            root.addWidget(popout)
 
     def bind_layers(self, layers: list[Any]) -> None:
         self.layers = layers
@@ -366,49 +381,109 @@ class HyperViewChannelPanel(QWidget):
 
 
 class HyperViewDimensionBar(QWidget):
+    FRAME_RATES = (1, 2, 5, 10, 15, 24, 30, 60)
+
     def __init__(self, viewer: Any, tokens: Tokens | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.viewer = viewer
         self.tokens = tokens or Tokens()
         self.layers: list[Any] = []
         self._syncing = False
-        self._playing = False
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._next_frame)
+        self._t_index = -1
+        self._z_index = -1
+        self._t_single = True
+        self._z_single = True
+        self._axes: dict[str, dict[str, Any]] = {}
         self.setObjectName("HyperViewDimensionBar")
         self.setStyleSheet(build_stylesheet(self.tokens))
         root = QVBoxLayout(self)
         root.setContentsMargins(self.tokens.space(1.0), self.tokens.space(0.5), self.tokens.space(1.0), self.tokens.space(0.5))
         root.setSpacing(self.tokens.space(0.4))
-        time_row = QHBoxLayout()
-        time_row.addWidget(QLabel("T"))
+
         self.time_slider = ClickJumpSlider(Qt.Horizontal)
-        self.time_label = QLabel("0 / 0")
+        self.time_label = QLabel("—")
         self.time_label.setProperty("role", "dim")
-        time_row.addWidget(self.time_slider, 1)
-        time_row.addWidget(self.time_label)
-        root.addLayout(time_row)
-        z_row = QHBoxLayout()
-        z_row.addWidget(QLabel("Z"))
-        self.z_slider = ClickJumpSlider(Qt.Horizontal)
-        self.z_label = QLabel("0 / 0")
-        self.z_label.setProperty("role", "dim")
-        z_row.addWidget(self.z_slider, 1)
-        z_row.addWidget(self.z_label)
-        root.addLayout(z_row)
-        controls = QHBoxLayout()
-        self.play_button = QPushButton("Play")
-        self.play_button.setCheckable(True)
-        self.play_button.toggled.connect(self._toggle_play)
-        controls.addWidget(self.play_button)
-        fit = QPushButton("Fit channels")
-        fit.clicked.connect(self._fit)
-        controls.addWidget(fit)
-        controls.addStretch(1)
-        root.addLayout(controls)
+        self.t_play_button, self.t_fps_button = self._build_axis_row("T", self.time_slider, self.time_label, root)
         self.time_slider.valueChanged.connect(self._set_time)
+
+        self.z_slider = ClickJumpSlider(Qt.Horizontal)
+        self.z_label = QLabel("—")
+        self.z_label.setProperty("role", "dim")
+        self.z_play_button, self.z_fps_button = self._build_axis_row("Z", self.z_slider, self.z_label, root)
         self.z_slider.valueChanged.connect(self._set_z)
+
+        # Backwards-compatible aliases for the T controls.
+        self.play_button = self.t_play_button
+        self.fps_button = self.t_fps_button
+
         self.viewer.dims.events.current_step.connect(self._sync)
+
+    def _build_axis_row(self, axis: str, slider: ClickJumpSlider, label: QLabel, root: QVBoxLayout):
+        row = QHBoxLayout()
+        row.setSpacing(1)
+        row.addWidget(QLabel(axis))
+        row.addSpacing(self.tokens.px(6))
+        play = QToolButton()
+        play.setObjectName("DimensionToolButton")
+        play.setIcon(line_icon("play"))
+        play.setIconSize(QSize(16, 16))
+        play.setFixedSize(24, 24)
+        play.setCheckable(True)
+        play.setToolTip(f"Play / pause {axis} index")
+        play.toggled.connect(lambda enabled, axis=axis: self._toggle_axis_play(axis, enabled))
+        row.addWidget(play)
+        fps = QToolButton()
+        fps.setObjectName("DimensionToolButton")
+        fps.setFixedSize(58, 24)
+        fps.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        fps.setPopupMode(QToolButton.InstantPopup)
+        fps.setToolTip(f"Playback frame rate for {axis} index")
+        menu = QMenu(fps)
+        actions = {}
+        for rate in self.FRAME_RATES:
+            action = menu.addAction(f"{rate} fps")
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked=False, axis=axis, rate=rate: self._set_axis_fps(axis, rate))
+            actions[rate] = action
+        fps.setMenu(menu)
+        row.addWidget(fps)
+        row.addWidget(slider, 1)
+        row.addWidget(label)
+        root.addLayout(row)
+        timer = QTimer(self)
+        timer.timeout.connect(lambda axis=axis: self._advance_axis(axis))
+        self._axes[axis] = {"play": play, "fps": fps, "actions": actions, "timer": timer, "rate": 10, "single": True}
+        self._set_axis_fps(axis, 10)
+        return play, fps
+
+    def _set_axis_fps(self, axis: str, rate: int) -> None:
+        data = self._axes[axis]
+        data["rate"] = int(rate)
+        data["fps"].setText(f"{rate} fps")
+        for value, action in data["actions"].items():
+            action.setChecked(value == int(rate))
+        if data["timer"].isActive():
+            data["timer"].start(max(10, int(1000 / int(rate))))
+
+    def _toggle_axis_play(self, axis: str, enabled: bool) -> None:
+        data = self._axes[axis]
+        slider = self.time_slider if axis == "T" else self.z_slider
+        if enabled and not slider.isEnabled():
+            data["play"].blockSignals(True)
+            data["play"].setChecked(False)
+            data["play"].blockSignals(False)
+            return
+        data["play"].setIcon(line_icon("pause" if enabled else "play"))
+        if enabled:
+            data["timer"].start(max(10, int(1000 / data["rate"])))
+        else:
+            data["timer"].stop()
+
+    def _advance_axis(self, axis: str) -> None:
+        slider = self.time_slider if axis == "T" else self.z_slider
+        if not slider.isEnabled() or slider.maximum() <= 0:
+            return
+        slider.setValue((slider.value() + 1) % (slider.maximum() + 1))
 
     def bind_layers(self, layers: list[Any]) -> None:
         self.layers = layers
@@ -416,31 +491,56 @@ class HyperViewDimensionBar(QWidget):
         shape = layers[0].data.shape if layers else (0, 0)
         self._t_index = axes.find("T")
         self._z_index = axes.find("Z")
-        self.time_slider.setRange(0, max(0, shape[self._t_index] - 1) if self._t_index >= 0 else 0)
-        self.z_slider.setRange(0, max(0, shape[self._z_index] - 1) if self._z_index >= 0 else 0)
-        self.time_slider.setEnabled(self._t_index >= 0)
-        self.z_slider.setEnabled(self._z_index >= 0)
+        self._t_single = self._t_index < 0 or shape[self._t_index] <= 1
+        self._z_single = self._z_index < 0 or shape[self._z_index] <= 1
+        self._configure_axis("T", self._t_single, shape[self._t_index] if self._t_index >= 0 else 1, self.time_slider, self.time_label)
+        self._configure_axis("Z", self._z_single, shape[self._z_index] if self._z_index >= 0 else 1, self.z_slider, self.z_label)
         self._sync()
 
+    def _configure_axis(self, axis: str, single: bool, size: int, slider: ClickJumpSlider, label: QLabel) -> None:
+        data = self._axes[axis]
+        data["single"] = single
+        slider.blockSignals(True)
+        try:
+            if single:
+                slider.setRange(0, 1)
+                slider.setValue(1)
+                slider.setEnabled(False)
+                label.setText("1 / 1" if (self._t_index >= 0 if axis == "T" else self._z_index >= 0) else "—")
+                data["play"].setEnabled(False)
+                data["fps"].setEnabled(False)
+                data["timer"].stop()
+                data["play"].blockSignals(True)
+                data["play"].setChecked(False)
+                data["play"].setIcon(line_icon("play"))
+                data["play"].blockSignals(False)
+            else:
+                slider.setRange(0, size - 1)
+                slider.setEnabled(True)
+                data["play"].setEnabled(True)
+                data["fps"].setEnabled(True)
+        finally:
+            slider.blockSignals(False)
+
     def _set_time(self, value: int) -> None:
-        if self._syncing or not self.layers or self._t_index < 0:
+        if self._syncing or self._t_single or not self.layers or self._t_index < 0:
             return
         self._syncing = True
         try:
             self.viewer.dims.set_point(self._t_index, int(value))
         finally:
             self._syncing = False
-        self.time_label.setText(f"{value} / {self.time_slider.maximum()}")
+        self.time_label.setText(f"{value + 1} / {self.time_slider.maximum() + 1}")
 
     def _set_z(self, value: int) -> None:
-        if self._syncing or not self.layers or self._z_index < 0:
+        if self._syncing or self._z_single or not self.layers or self._z_index < 0:
             return
         self._syncing = True
         try:
             self.viewer.dims.set_point(self._z_index, int(value))
         finally:
             self._syncing = False
-        self.z_label.setText(f"{value} / {self.z_slider.maximum()}")
+        self.z_label.setText(f"{value + 1} / {self.z_slider.maximum() + 1}")
 
     def _sync(self, _event=None) -> None:
         if self._syncing or not self.layers:
@@ -448,39 +548,23 @@ class HyperViewDimensionBar(QWidget):
         step = self.viewer.dims.current_step
         self._syncing = True
         try:
-            if self._t_index >= 0 and self._t_index < len(step):
-                self.time_slider.setValue(int(step[self._t_index]))
-                self.time_label.setText(f"{int(step[self._t_index])} / {self.time_slider.maximum()}")
-            else:
-                self.time_label.setText("–")
-            if self._z_index >= 0 and self._z_index < len(step):
-                self.z_slider.setValue(int(step[self._z_index]))
-                self.z_label.setText(f"{int(step[self._z_index])} / {self.z_slider.maximum()}")
-            else:
-                self.z_label.setText("–")
+            self._sync_axis("T", self._t_index, self._t_single, self.time_slider, self.time_label, step)
+            self._sync_axis("Z", self._z_index, self._z_single, self.z_slider, self.z_label, step)
         finally:
             self._syncing = False
 
-    def _toggle_play(self, enabled: bool) -> None:
-        self._playing = enabled
-        self.play_button.setText("Pause" if enabled else "Play")
-        if enabled:
-            self._timer.start(150)
-        else:
-            self._timer.stop()
-
-    def _next_frame(self) -> None:
-        if not self.layers:
+    def _sync_axis(self, axis: str, index: int, single: bool, slider: ClickJumpSlider, label: QLabel, step: Any) -> None:
+        if single:
+            slider.blockSignals(True)
+            slider.setValue(1)
+            slider.blockSignals(False)
+            label.setText("1 / 1" if index >= 0 else "—")
             return
-        self.time_slider.setValue((self.time_slider.value() + 1) % max(1, self.time_slider.maximum() + 1))
-
-    def _fit(self) -> None:
-        for layer in self.layers:
-            data = np.asarray(layer.data)
-            if data.size:
-                lo, hi = np.percentile(data, (0.5, 99.5))
-                layer.contrast_limits = (float(lo), float(hi))
-                layer.visible = True
+        if 0 <= index < len(step):
+            slider.setValue(int(step[index]))
+            label.setText(f"{int(step[index]) + 1} / {slider.maximum() + 1}")
+        else:
+            label.setText("—")
 
 
 class HyperViewWidget(QWidget):

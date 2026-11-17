@@ -40,6 +40,23 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
         painter.drawLine(14, 4, 11, 5)
         painter.drawLine(4, 14, 2, 12)
         painter.drawLine(2, 12, 5, 11)
+    elif kind == "play":
+        painter.setBrush(QColor(color))
+        path = QPainterPath()
+        path.moveTo(4, 2.5)
+        path.lineTo(13, 8)
+        path.lineTo(4, 13.5)
+        path.closeSubpath()
+        painter.drawPath(path)
+    elif kind == "pause":
+        painter.setBrush(QColor(color))
+        painter.drawRoundedRect(QRectF(4, 3, 2.5, 10), 0.8, 0.8)
+        painter.drawRoundedRect(QRectF(9.5, 3, 2.5, 10), 0.8, 0.8)
+    elif kind == "popout":
+        painter.drawRoundedRect(2, 4, 8, 9, 1, 1)
+        painter.drawLine(7, 8, 13, 3)
+        painter.drawLine(13, 3, 13, 7)
+        painter.drawLine(13, 3, 9, 3)
     elif kind == "folder":
         path = QPainterPath()
         path.moveTo(2, 5.2)

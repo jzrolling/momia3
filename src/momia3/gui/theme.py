@@ -150,14 +150,15 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-
 QToolButton { background: transparent; border: none; padding: 1px; }
 QToolButton:hover { background-color: $alt; border-radius: ${radius}px; }
 QToolButton::menu-indicator { image: none; }
-QToolButton#ROIToolButton, QToolButton#ProjectToolButton { background: $alt; border: none; border-radius: 6px; padding: 0; }
-QToolButton#ProjectToolButton:hover { background: $alt_hover; }
-QToolButton#ProjectToolButton:pressed { background: ${accent_soft}; }
-QToolButton#ROIToolButton { background: $alt; border: none; border-radius: 6px; padding: 0; }
-QToolButton#ROIToolButton:hover { background: $alt_hover; }
-QToolButton#ROIToolButton:pressed { background: ${accent_soft}; }
-QToolButton#ROIToolButton:checked { background: ${accent_soft}; }
-QToolButton#ROIToolButton:disabled { background: $surface; color: $disabled; }
+QToolButton#ROIToolButton, QToolButton#ProjectToolButton, QToolButton#PanelToolButton { background: $alt; border: none; border-radius: 6px; padding: 0; }
+QToolButton#ROIToolButton:hover, QToolButton#ProjectToolButton:hover, QToolButton#PanelToolButton:hover { background: $alt_hover; }
+QToolButton#ROIToolButton:pressed, QToolButton#ProjectToolButton:pressed, QToolButton#PanelToolButton:pressed { background: ${accent_soft}; }
+QToolButton#ROIToolButton:checked, QToolButton#PanelToolButton:checked { background: ${accent_soft}; }
+QToolButton#DimensionToolButton { background: transparent; border: none; color: $text; padding: 0; font-size: 10px; }
+QToolButton#DimensionToolButton:hover { background: $alt; border-radius: 4px; }
+QToolButton#DimensionToolButton:checked { background: ${accent_soft}; border-radius: 4px; }
+QToolButton#DimensionToolButton:disabled { background: transparent; color: $disabled; }
+QToolButton#ROIToolButton:disabled, QToolButton#ProjectToolButton:disabled, QToolButton#PanelToolButton:disabled { background: $surface; color: $disabled; }
 QPushButton#ROISecondaryButton { background: transparent; border: none; color: $dim; padding: ${btn_v}px ${btn_h}px; }
 QPushButton#ROISecondaryButton:hover { background: $alt; color: $text; }
 QPushButton#ROISecondaryButton:disabled { background: transparent; color: $disabled; }
@@ -169,12 +170,16 @@ QPushButton#ROICloseButton:hover { background: $alt; }
 QToolButton[role="auto"] { color: $dim; border: none; border-radius: 6px; padding: 2px 5px; font-size: 9px; background: $alt; }
 QToolButton[role="auto"]:hover { color: $text; background: $alt_hover; }
 QToolButton[role="auto"][autoOn="true"] { color: $accent; background: ${accent_soft}; }
-QSlider { min-height: 18px; }
-QSlider::groove:horizontal { height: 4px; background: $border; border-radius: 2px; }
+QSlider { min-height: 18px; background: transparent; border: none; }
+QSlider::groove:horizontal { height: 4px; background: $bg; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #4c7896; border-radius: 2px; }
-QSlider::add-page:horizontal { background: $border; border-radius: 2px; }
+QSlider::add-page:horizontal { background: $bg; border-radius: 2px; }
 QSlider::handle:horizontal { width: 10px; margin: -4px 0; border-radius: 5px; background: #cfcfcf; border: 1px solid #6b6b6b; }
 QSlider::handle:horizontal:hover { background: $text; border-color: $accent; }
+QSlider:disabled::groove:horizontal { background: $bg; }
+QSlider:disabled::sub-page:horizontal { background: $strong; }
+QSlider:disabled::add-page:horizontal { background: $bg; }
+QSlider:disabled::handle:horizontal { background: #cfcfcf; border-color: #6b6b6b; }
 QToolTip { background-color: $surface; color: $text; border: 1px solid $border; padding: 4px 6px; }
 QMenu { background-color: $surface; color: $text; border: 1px solid $border; padding: 4px; }
 QMenu::item { padding: 4px 18px; border-radius: ${radius}px; }
