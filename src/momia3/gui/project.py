@@ -23,7 +23,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from ..io import is_supported
+from ..io import is_supported, supported_suffixes
 from .icons import line_icon
 from .theme import Tokens, build_stylesheet
 
@@ -180,7 +180,13 @@ class ProjectSidebar(QWidget):
 
     def _add_images_dialog(self) -> None:
         start = str(self.project_path or Path.cwd())
-        files, _ = QFileDialog.getOpenFileNames(self, "Add image files", start, "Images (*.tif *.tiff);;All files (*)")
+        patterns = " ".join(f"*{sfx}" for sfx in supported_suffixes())
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add image files",
+            start,
+            f"Microscopy Images ({patterns});;All files (*)",
+        )
         if files:
             self.add_images(files)
 

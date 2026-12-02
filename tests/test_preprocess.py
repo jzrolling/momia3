@@ -491,3 +491,190 @@ def test_background_correct_dual_bandpass_method() -> None:
     assert out.shape == img.shape
     assert np.all(np.isfinite(out))
 
+
+def test_wavelet_background_and_background_correct_method() -> None:
+    img = _background_phantom()
+    out = pp.wavelet_background(img, pp.WaveletBackgroundParams(n_scales=3))
+    assert out.shape == img.shape
+    assert out.dtype == np.float32
+    assert np.all(np.isfinite(out))
+    # Suppresses smooth background gradient while keeping localized cell darker than surroundings
+    patch = (slice(20, 45), slice(85, 110))
+    assert out[patch].std() < 0.35 * img[patch].std() + 1.0
+    assert out[64, 40] < out[64, 110] - 5.0
+    assert abs(float(out.mean())) < 5.0
+
+    # Stack support + restore_mean + post_blur_sigma
+    stack = np.stack([img, img + 25.0])
+    out_stack = pp.wavelet_background(
+        stack, pp.WaveletBackgroundParams(n_scales=4, restore_mean=True, post_blur_sigma=0.6)
+    )
+    assert out_stack.shape == stack.shape
+    assert out_stack[1].mean() == pytest.approx(stack[1].mean(), rel=0.1)
+
+    # Integrated into background_correct(method="wavelet")
+    out_bg = pp.background_correct(
+        img, pp.BackgroundParams(method="wavelet", n_scales=3, restore_mean=True)
+    )
+    assert out_bg.shape == img.shape
+    assert out_bg.mean() == pytest.approx(img.mean(), rel=0.1)
+    assert out_bg[64, 40] < out_bg[64, 110] - 5.0
+
+    # Pipeline registration & DAG catalog check
+    from momia3.gui.dag_engine import build_dag_catalog
+    from momia3.pipeline import describe
+
+    spec = describe("preprocess.wavelet_background")
+    assert spec["name"] == "preprocess.wavelet_background"
+    cat = build_dag_catalog()
+    assert "preprocess.wavelet_background" in cat
+    assert cat["preprocess.wavelet_background"].subgroup == "Background & Bandpass"
+
+
+# ---------------------------------------------------------------------------
+# spatial filters, contrast enhancement & grayscale morphology
+# ---------------------------------------------------------------------------
+
+
+def test_spatial_filters_gaussian_median_unsharp_convolve() -> None:
+    img = _structured_image(seed=10, shape=(64, 64)).astype(np.float32)
+    img[20, 20] = 50.0  # impulse spike
+
+    g = pp.gaussian_blur(img, pp.GaussianBlurParams(sigma=1.5, sigma_x=2.0))
+    assert g.dtype == np.float32 and g.shape == img.shape
+    assert float(g.std()) < float(img.std())
+
+    m = pp.median_filter(img, pp.MedianFilterParams(radius=1, shape="disk"))
+    assert m.dtype == np.float32
+    assert m[20, 20] < 5.0  # spike suppressed without blurring distant features
+
+    u = pp.unsharp_mask(img, pp.UnsharpMaskParams(radius=1.2, amount=1.5))
+    assert u.dtype == np.float32 and u.shape == img.shape
+
+    c_preset = pp.convolve(img, pp.ConvolveParams(kernel_preset="box_3"))
+    c_custom = pp.convolve(
+        img,
+        pp.ConvolveParams(
+            kernel_preset="custom",
+            kernel_json="[[1, 1, 1], [1, 1, 1], [1, 1, 1]]",
+            normalize_kernel=True,
+        ),
+    )
+    np.testing.assert_allclose(c_preset, c_custom, rtol=1e-5, atol=1e-5)
+
+    stack = np.stack([img, img * 0.5])
+    assert pp.gaussian_blur(stack).shape == stack.shape
+
+
+def test_log_dog_edge_and_ridge_filters() -> None:
+    yy, xx = np.mgrid[0:64, 0:64].astype(np.float32)
+    blob = np.exp(-(((yy - 32.0) ** 2 + (xx - 32.0) ** 2) / 6.0)).astype(np.float32)
+    ridge = np.exp(-((yy - 20.0) ** 2 / 3.0)).astype(np.float32)
+
+    log_pos = pp.log_filter(blob, pp.LoGFilterParams(sigma=1.8, invert=True))
+    assert log_pos[32, 32] > log_pos[0, 0]
+
+    dog = pp.dog_filter(blob, pp.DoGFilterParams(low_sigma=1.0, high_sigma=3.0, clip_negative=True))
+    assert float(dog.min()) >= 0.0
+    assert dog[32, 32] > dog[0, 0]
+
+    for method in ("sobel", "scharr", "prewitt", "roberts", "laplace", "farid"):
+        edge = pp.edge_filter(blob, pp.EdgeFilterParams(method=method))
+        assert edge.dtype == np.float32 and edge.shape == blob.shape
+
+    for method in ("frangi", "meijering", "sato", "hessian"):
+        r = pp.ridge_filter(
+            ridge,
+            pp.RidgeFilterParams(method=method, sigma_min=1.0, sigma_max=2.0, black_ridges=False),
+        )
+        assert r.dtype == np.float32 and np.all(np.isfinite(r))
+        if method == "hessian":
+            assert r[20, 32] < r[5, 32]
+        else:
+            assert r[20, 32] > r[5, 32]
+
+
+def test_contrast_invert_and_grayscale_morphology() -> None:
+    img = _structured_image(seed=11, shape=(48, 48)).astype(np.float32)
+    for method in ("clahe", "equalize_hist", "gamma", "log", "sigmoid", "rescale"):
+        out = pp.contrast_enhance(img, pp.ContrastEnhanceParams(method=method))
+        assert out.dtype == np.float32 and np.all(np.isfinite(out))
+
+    inv = pp.invert_intensity(img, pp.InvertIntensityParams(mode="range"))
+    np.testing.assert_allclose(inv.max() + inv.min(), img.max() + img.min(), rtol=1e-5)
+
+    for op in (
+        "erosion",
+        "dilation",
+        "opening",
+        "closing",
+        "white_tophat",
+        "black_tophat",
+        "gradient",
+        "reconstruction_dilate",
+        "reconstruction_erode",
+    ):
+        morph = pp.morph_filter(img, pp.GrayMorphParams(operation=op, shape="disk", radius=2))
+        assert morph.dtype == np.float32 and morph.shape == img.shape
+
+
+def test_multi_log_speckle_detection_and_backend_dispatch() -> None:
+    yy, xx = np.mgrid[0:80, 0:80].astype(np.float32)
+    speckles = (
+        1.2 * np.exp(-(((yy - 22.0) ** 2 + (xx - 22.0) ** 2) / (2.0 * 1.0**2)))
+        + 1.0 * np.exp(-(((yy - 55.0) ** 2 + (xx - 58.0) ** 2) / (2.0 * 3.0**2)))
+    ).astype(np.float32)
+
+    for reduce in ("max", "abs_max", "mean"):
+        resp = pp.multi_log(
+            speckles,
+            pp.MultiLoGParams(
+                sigma_min=0.8,
+                sigma_max=3.2,
+                sigma_step=0.6,
+                reduce=reduce,
+                clip_negative=(reduce == "max"),
+            ),
+        )
+        assert resp.dtype == np.float32 and resp.shape == speckles.shape
+        if reduce == "max":
+            assert float(resp.min()) >= 0.0
+            assert resp[22, 22] > 0.2 and resp[55, 58] > 0.2
+            assert resp[22, 22] > resp[40, 40] * 10.0
+
+    # Stack support
+    stack = np.stack([speckles, speckles * 0.5])
+    assert pp.multi_log(stack).shape == stack.shape
+
+    # Explicit backend validation
+    from momia3.backend import HAS_TORCH
+
+    if HAS_TORCH:
+        out_pt = pp.convolve(speckles, pp.ConvolveParams(kernel_preset="sharpen", backend="torch"))
+        out_np = pp.convolve(speckles, pp.ConvolveParams(kernel_preset="sharpen", backend="numpy"))
+        np.testing.assert_allclose(out_pt, out_np, rtol=1e-4, atol=1e-5)
+    else:
+        with pytest.raises(ImportError, match="PyTorch"):
+            pp.convolve(speckles, pp.ConvolveParams(backend="torch"))
+
+
+def test_masked_gaussian_normalized_and_outside_modes() -> None:
+    img = np.ones((40, 40), dtype=np.float32) * 10.0
+    img[:10, :] = 100.0  # bright exterior bleed that must NOT contaminate masked average
+    mask = np.zeros((40, 40), dtype=bool)
+    mask[10:30, 10:30] = True
+
+    out_zero = pp.masked_gaussian(img, mask=mask, params=pp.MaskedGaussianParams(sigma=2.0, outside_mode="zero"))
+    assert out_zero.dtype == np.float32
+    assert np.all(out_zero[~mask] == 0.0)
+    # Normalized convolution keeps inside uniform ~10.0 without border drop or exterior 100.0 bleed!
+    np.testing.assert_allclose(out_zero[mask], 10.0, rtol=1e-4, atol=1e-4)
+
+    out_nan = pp.masked_gaussian(img, mask=mask, params=pp.MaskedGaussianParams(sigma=2.0, outside_mode="nan"))
+    assert np.all(np.isnan(out_nan[~mask]))
+    np.testing.assert_allclose(out_nan[mask], 10.0, rtol=1e-4, atol=1e-4)
+
+    out_nomask = pp.masked_gaussian(img, mask=None, params=pp.MaskedGaussianParams(sigma=1.5))
+    assert out_nomask.shape == img.shape and np.all(np.isfinite(out_nomask))
+
+

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from qtpy.QtCore import QRectF, Qt
+from qtpy.QtCore import QLineF, QRectF, Qt
 from qtpy.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
 
 ICON_COLOR = "#e8e8e8"
@@ -59,6 +59,79 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
         painter.drawLine(2, 4, 4, 4)
         painter.drawLine(12, 11, 12, 13)
         painter.drawLine(11, 12, 13, 12)
+    elif kind == "grip":
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.NoPen)
+        for ry in (4, 8, 12):
+            for rx in (6, 10):
+                painter.drawEllipse(QRectF(rx - 1.0, ry - 1.0, 2.0, 2.0))
+    elif kind == "op-calibrate":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawEllipse(QRectF(3.5, 3.5, 9.0, 9.0))
+        painter.drawLine(QLineF(8.0, 1.8, 8.0, 4.2))
+        painter.drawLine(QLineF(8.0, 11.8, 8.0, 14.2))
+        painter.drawLine(QLineF(1.8, 8.0, 4.2, 8.0))
+        painter.drawLine(QLineF(11.8, 8.0, 14.2, 8.0))
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(7.0, 7.0, 2.0, 2.0))
+        painter.restore()
+    elif kind == "op-enhance":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawLine(QLineF(2.5, 5.0, 13.5, 5.0))
+        painter.drawLine(QLineF(2.5, 11.0, 13.5, 11.0))
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(4.8, 3.4, 3.2, 3.2))
+        painter.drawEllipse(QRectF(8.2, 9.4, 3.2, 3.2))
+        painter.restore()
+    elif kind == "op-segment":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawRoundedRect(QRectF(2.5, 4.5, 5.0, 7.0), 2.5, 2.5)
+        painter.drawRoundedRect(QRectF(8.5, 4.5, 5.0, 7.0), 2.5, 2.5)
+        painter.drawLine(QLineF(8.0, 2.5, 8.0, 13.5))
+        painter.restore()
+    elif kind == "op-geometry":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawRoundedRect(QRectF(2.5, 4.0, 11.0, 8.0), 4.0, 4.0)
+        path = QPainterPath()
+        path.moveTo(5.0, 8.2)
+        path.quadTo(8.0, 6.6, 11.0, 8.0)
+        painter.drawPath(path)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(4.2, 7.2, 1.8, 1.8))
+        painter.drawEllipse(QRectF(10.0, 7.0, 1.8, 1.8))
+        painter.restore()
+    elif kind == "op-measure":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawLine(QLineF(2.5, 13.0, 13.5, 13.0))
+        painter.drawLine(QLineF(4.5, 13.0, 4.5, 8.5))
+        painter.drawLine(QLineF(8.0, 13.0, 8.0, 4.0))
+        painter.drawLine(QLineF(11.5, 13.0, 11.5, 6.5))
+        painter.restore()
+    elif kind == "op-characterize":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawRoundedRect(QRectF(2.5, 4.0, 11.0, 8.0), 4.0, 4.0)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(5.0, 6.6, 2.0, 2.0))
+        painter.drawEllipse(QRectF(9.2, 7.5, 2.0, 2.0))
+        painter.drawEllipse(QRectF(7.4, 5.6, 1.6, 1.6))
+        painter.restore()
+    elif kind == "op-timelapse":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawLine(QLineF(8.0, 3.8, 8.0, 7.5))
+        painter.drawLine(QLineF(8.0, 7.5, 4.5, 11.5))
+        painter.drawLine(QLineF(8.0, 7.5, 11.5, 11.5))
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(6.8, 2.4, 2.4, 2.4))
+        painter.drawEllipse(QRectF(3.3, 10.8, 2.4, 2.4))
+        painter.drawEllipse(QRectF(10.3, 10.8, 2.4, 2.4))
+        painter.restore()
     elif kind == "popout":
         painter.drawRoundedRect(2, 4, 8, 9, 1, 1)
         painter.drawLine(7, 8, 13, 3)
@@ -77,6 +150,42 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
         path.quadTo(2, 13.2, 2, 12.4)
         path.closeSubpath()
         painter.drawPath(path)
+    elif kind == "json":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        left = QPainterPath()
+        left.moveTo(6.2, 2.8)
+        left.cubicTo(4.4, 2.8, 4.4, 3.8, 4.4, 5.4)
+        left.lineTo(4.4, 6.7)
+        left.cubicTo(4.4, 7.6, 3.4, 8.0, 2.6, 8.0)
+        left.cubicTo(3.4, 8.0, 4.4, 8.4, 4.4, 9.3)
+        left.lineTo(4.4, 10.6)
+        left.cubicTo(4.4, 12.2, 4.4, 13.2, 6.2, 13.2)
+        painter.drawPath(left)
+        right = QPainterPath()
+        right.moveTo(9.8, 2.8)
+        right.cubicTo(11.6, 2.8, 11.6, 3.8, 11.6, 5.4)
+        right.lineTo(11.6, 6.7)
+        right.cubicTo(11.6, 7.6, 12.6, 8.0, 13.4, 8.0)
+        right.cubicTo(12.6, 8.0, 11.6, 8.4, 11.6, 9.3)
+        right.lineTo(11.6, 10.6)
+        right.cubicTo(11.6, 12.2, 11.6, 13.2, 9.8, 13.2)
+        painter.drawPath(right)
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QRectF(7.2, 7.2, 1.6, 1.6))
+        painter.restore()
+    elif kind == "palette":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        path = QPainterPath()
+        path.addEllipse(QRectF(2.2, 2.4, 11.6, 11.2))
+        painter.drawPath(path)
+        painter.setPen(Qt.NoPen)
+        for px, py, hx in ((5.3, 6.0, "#63e0e0"), (8.4, 5.2, "#65d68b"), (10.6, 7.8, "#f078d0"), (6.8, 10.2, "#f2c45e")):
+            painter.setBrush(QColor(hx))
+            painter.drawEllipse(QRectF(px - 1.15, py - 1.15, 2.3, 2.3))
+        painter.restore()
     else:  # image
         painter.drawRoundedRect(2, 3, 12, 10, 2, 2)
         painter.drawEllipse(5, 5, 2, 2)

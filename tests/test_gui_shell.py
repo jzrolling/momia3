@@ -17,27 +17,21 @@ def _app():
     return _APP
 
 
-def test_shell_has_persistent_three_columns():
+def test_shell_has_minimalist_three_columns():
     _app()
     shell = MainShell()
     assert shell.objectName() == "ShellRoot"
-    assert shell.findChild(QSplitter, "MainSplitter") is not None
     assert shell.findChild(QSplitter, "MainSplitter").count() == 3
     assert shell.findChild(object, "DatasetPanel") is not None
     assert shell.findChild(object, "ViewerPanel") is not None
     assert shell.findChild(object, "InspectorPanel") is not None
+    assert shell.findChild(object, "TopBar") is None
+    assert shell.findChild(object, "WorkflowStrip") is None
     tabs = shell.findChild(QTabWidget, "InspectorTabs")
-    assert tabs is not None and tabs.count() >= 3
-
-
-def test_shell_workflow_strip_and_status():
-    _app()
-    shell = MainShell()
-    assert shell.findChild(object, "WorkflowStrip") is not None
-    stages = shell.findChildren(object, "StageLabel")
-    assert len(stages) == 0 or len(stages) >= 1
-    # The strip exists even if stage labels are styled QLabels rather than named.
-    assert shell.findChild(object, "TopBar") is not None
+    assert tabs is not None and tabs.count() >= 2
+    assert tabs.tabText(0) == "Analyze"
+    assert tabs.tabText(1) == "Results"
+    shell.close()
 
 
 def test_stylesheet_has_no_unsubstituted_tokens():

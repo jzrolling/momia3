@@ -127,3 +127,78 @@ def test_ops_rejects_non_2d() -> None:
         ops.gaussian_filter(np.zeros((2, 8, 8), dtype=np.float32), 1.0)
     with pytest.raises(ValueError):
         ops.fourier_shift(np.zeros(8, dtype=np.float32), (1.0, 1.0))
+
+
+def test_numpy_ops_laplace_multi_log_convolve_any_and_morph() -> None:
+    ops = backend.Ops(prefer_torch=False)
+    image = _blobs()
+    lap = ops.gaussian_laplace(image, sigma=1.5)
+    assert lap.dtype == np.float32 and lap.shape == image.shape
+    mlog = ops.multi_log(image, [1.0, 2.0, 3.0], scale_normalize=True, reduce="max", invert=True)
+    assert mlog.dtype == np.float32 and float(mlog.min()) >= 0.0
+    assert mlog[32, 28] > mlog[0, 0]
+
+    even_k = np.full((2, 2), 0.25, dtype=np.float32)
+    conv_even = ops.convolve_any(image, even_k)
+    assert conv_even.shape == image.shape
+
+    fp = np.ones((3, 3), dtype=bool)
+    assert ops.median_filter(image, fp).shape == image.shape
+    assert ops.grey_morphology(image, "white_tophat", fp).shape == image.shape
+    assert ops.dog_filter(image, 1.0, 2.5).shape == image.shape
+    assert ops.unsharp_mask(image, 1.5, 1.0).shape == image.shape
+    assert ops.edge_filter(image, "sobel").shape == image.shape
+
+
+@torch_required
+def test_extended_ops_torch_vs_numpy_parity() -> None:
+    image = _blobs()
+    np_ops = backend.Ops(prefer_torch=False)
+    pt_ops = backend.Ops(prefer_torch=True)
+    kernel = np.array([[0.0, -1.0, 0.0], [-1.0, 5.0, -1.0], [0.0, -1.0, 0.0]], dtype=np.float32)
+    fp = np.ones((3, 3), dtype=bool)
+
+    np.testing.assert_allclose(
+        np_ops.gaussian_filter(image, (1.2, 2.0)),
+        pt_ops.gaussian_filter(image, (1.2, 2.0)),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np_ops.gaussian_laplace(image, 1.5),
+        pt_ops.gaussian_laplace(image, 1.5),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np_ops.multi_log(image, [1.0, 1.8, 2.6]),
+        pt_ops.multi_log(image, [1.0, 1.8, 2.6]),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np_ops.convolve_any(image, kernel, mode="reflect"),
+        pt_ops.convolve_any(image, kernel, mode="reflect"),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np_ops.median_filter(image, fp),
+        pt_ops.median_filter(image, fp),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    for op in ("erosion", "dilation", "opening", "closing", "white_tophat", "black_tophat", "gradient"):
+        np.testing.assert_allclose(
+            np_ops.grey_morphology(image, op, fp),
+            pt_ops.grey_morphology(image, op, fp),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+    np.testing.assert_allclose(
+        np_ops.edge_filter(image, "sobel")[2:-2, 2:-2],
+        pt_ops.edge_filter(image, "sobel")[2:-2, 2:-2],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+

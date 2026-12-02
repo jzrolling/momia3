@@ -24,7 +24,20 @@ dependencies = [
 [project.optional-dependencies]
 gpu = ["torch>=2.2"]
 inference = ["torch>=2.2", "omnipose>=1.1.4", "fastremap>=1.13"]
-io = ["nd2>=0.10"]
+io = [
+    "nd2>=0.10",
+    "bioio>=1.3",
+    "bioio-tifffile>=1.0",
+    "bioio-ome-tiff>=1.0",
+]
+bioio-formats = [
+    "bioio>=1.3",
+    "bioio-tifffile>=1.0",
+    "bioio-ome-tiff>=1.0",
+    "bioio-nd2>=1.0",
+    "bioio-czi>=1.0",
+    "bioio-lif>=1.0",
+]
 distributed = ["dask[distributed]>=2024.1"]
 query = ["duckdb>=1.0"]
 dev = ["pytest>=8.0", "pyinstrument>=4.6"]

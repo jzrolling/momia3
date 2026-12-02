@@ -419,3 +419,77 @@ def test_patchify_multichannel_and_modes() -> None:
 def test_patchify_rejects_bad_geometry() -> None:
     with pytest.raises(ValueError, match="overlap"):
         seg.patchify(np.zeros((32, 32)), patch_size=16, overlap=16)
+
+
+def test_binary_and_label_morphology() -> None:
+    mask = np.zeros((40, 40), dtype=bool)
+    mask[10:25, 10:25] = True
+    mask[15:18, 15:18] = False  # internal hole
+    mask[2, 2] = True  # single small speck
+
+    filled = seg.binary_morphology(mask, seg.BinaryMorphParams(operation="fill_holes"))
+    assert filled[16, 16]
+
+    cleaned = seg.binary_morphology(
+        filled, seg.BinaryMorphParams(operation="remove_small_objects", min_size=10)
+    )
+    assert not cleaned[2, 2]
+    assert cleaned[12, 12]
+
+    for op in (
+        "erosion",
+        "dilation",
+        "opening",
+        "closing",
+        "remove_small_holes",
+        "clear_border",
+        "convex_hull",
+        "skeletonize",
+        "thin",
+    ):
+        out = seg.binary_morphology(cleaned, seg.BinaryMorphParams(operation=op, radius=1, min_size=12))
+        assert out.dtype == bool and out.shape == mask.shape
+
+    inv = seg.invert_mask(cleaned)
+    np.testing.assert_array_equal(inv, ~cleaned)
+
+    labels = np.zeros((40, 40), dtype=np.int32)
+    labels[10:20, 10:20] = 3
+    labels[10:20, 20:30] = 7
+
+    expanded = seg.label_morphology(labels, seg.LabelMorphParams(operation="expand_labels", distance=2))
+    assert np.count_nonzero(expanded) > np.count_nonzero(labels)
+
+    eroded = seg.label_morphology(labels, seg.LabelMorphParams(operation="erode_labels", distance=2))
+    assert 0 < np.count_nonzero(eroded) < np.count_nonzero(labels)
+    assert eroded[15, 19] == 0  # boundary between touching instances 3 and 7 is eroded
+
+    relabeled = seg.label_morphology(labels, seg.LabelMorphParams(operation="relabel_sequential"))
+    assert set(np.unique(relabeled).tolist()) == {0, 1, 2}
+
+
+def test_combine_masks_modes_and_min_size() -> None:
+    a = np.zeros((32, 32), dtype=bool)
+    b = np.zeros((32, 32), dtype=bool)
+    a[4:16, 4:16] = True
+    b[10:22, 10:22] = True
+    b[1:2, 1:2] = True  # tiny 1-px noise
+
+    u = seg.combine_masks(a, b, seg.CombineMasksParams(operation="or", min_size=5))
+    assert u.dtype == bool
+    assert not u[1, 1]
+    assert u[6, 6] and u[12, 12] and u[18, 18]
+
+    inter = seg.combine_masks(a, b, seg.CombineMasksParams(operation="and"))
+    assert inter[12, 12] and not inter[6, 6] and not inter[18, 18]
+
+    sub = seg.combine_masks(a, b, seg.CombineMasksParams(operation="subtract"))
+    assert sub[6, 6] and not sub[12, 12]
+
+    b_sub = seg.combine_masks(a, b, seg.CombineMasksParams(operation="b_sub_a", min_size=5))
+    assert b_sub[18, 18] and not b_sub[12, 12] and not b_sub[1, 1]
+
+    xor = seg.combine_masks(a, b, seg.CombineMasksParams(operation="xor", min_size=5))
+    assert xor[6, 6] and xor[18, 18] and not xor[12, 12]
+
+

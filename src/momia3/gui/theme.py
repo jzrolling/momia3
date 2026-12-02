@@ -102,7 +102,8 @@ def initialize_application(app: QApplication | None = None) -> None:
 _QSS = Template(
     """
 * { font-size: ${base_size}px; font-family: "${family}"; }
-QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel { background-color: $bg; color: $text; }
+QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog { background-color: $bg; color: $text; }
+QPlainTextEdit#WorkflowJsonEditor { background-color: #1f2127; color: $text; border: 1px solid $border; border-radius: ${radius}px; font-family: "Menlo", "Monaco", monospace; padding: ${input_h}px; }
 QDialog { background-color: $bg; color: $text; }
 QFrame#TopBar { background-color: $surface; border: 1px solid $border; border-radius: ${radius}px; }
 QLabel#BrandMark { background-color: $accent; color: white; border-radius: ${radius}px; font-weight: bold; }
@@ -161,6 +162,16 @@ QToolButton#ROIToolButton, QToolButton#ProjectToolButton, QToolButton#PanelToolB
 QToolButton#ROIToolButton:hover, QToolButton#ProjectToolButton:hover, QToolButton#PanelToolButton:hover { background: $alt_hover; }
 QToolButton#ROIToolButton:pressed, QToolButton#ProjectToolButton:pressed, QToolButton#PanelToolButton:pressed { background: ${accent_soft}; }
 QToolButton#ROIToolButton:checked, QToolButton#PanelToolButton:checked { background: ${accent_soft}; }
+QToolButton#CategoryButton { background: $alt; color: $dim; border: 1px solid transparent; border-radius: 5px; padding: 3px 6px; font-size: ${badge_size}px; }
+QToolButton#CategoryButton:hover { background: $alt_hover; color: $text; }
+QToolButton#CategoryButton:checked { background: ${accent_soft}; color: $text; border-color: ${accent_border}; }
+QPushButton#DrawerToggleButton { background: transparent; border: none; color: $dim; font-size: ${section_size}px; font-weight: bold; text-align: left; padding: 2px 0; }
+QPushButton#DrawerToggleButton:hover { color: $text; }
+QPushButton#MagicWandToggle:checked, QPushButton#WorkflowToggle:checked, QPushButton#StageMapToggle:checked { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $text; }
+QPushButton#ChainRemoveButton { background: transparent; border: none; color: $dim; padding: 0; border-radius: 4px; }
+QPushButton#ChainRemoveButton:hover { background: #5a2a2a; color: #ffffff; }
+QFrame#OpDrawerBox, QFrame#QuickTuneCard { background-color: #2b2b2b; border: 1px solid $border; border-radius: ${radius}px; }
+QListWidget#ChainDropList, QListWidget#OpPaletteList { background-color: #2b2b2b; border: 1px solid $border; border-radius: ${radius}px; }
 QToolButton#DimensionToolButton { background: transparent; border: none; color: $text; padding: 0; font-size: 10px; }
 QToolButton#DimensionToolButton:hover { background: $alt; border-radius: 4px; }
 QToolButton#DimensionToolButton:checked { background: ${accent_soft}; border-radius: 4px; }
@@ -174,9 +185,21 @@ QPushButton#ROIPrimaryButton:hover { background: #2aa7ff; }
 QPushButton#ROIPrimaryButton:disabled { background: $surface; color: $disabled; }
 QPushButton#ROICloseButton { background: transparent; border: none; color: $text; padding: 4px 10px; }
 QPushButton#ROICloseButton:hover { background: $alt; }
-QToolButton[role="auto"] { color: $dim; border: none; border-radius: 6px; padding: 2px 5px; font-size: 9px; background: $alt; }
+QToolButton[role="auto"] { color: $dim; border: none; border-radius: 5px; padding: 2px 6px; font-size: 9px; font-weight: bold; background: $alt; }
 QToolButton[role="auto"]:hover { color: $text; background: $alt_hover; }
-QToolButton[role="auto"][autoOn="true"] { color: $accent; background: ${accent_soft}; }
+QToolButton[role="auto"][autoOn="true"] { color: $accent; background: ${accent_soft}; border: 1px solid ${accent_border}; }
+QToolButton#OverlayPill { background: $alt; color: $dim; border: 1px solid transparent; border-radius: 5px; padding: 2px 7px; font-size: 10px; }
+QToolButton#OverlayPill:hover { background: $alt_hover; color: $text; }
+QToolButton#OverlayPill:checked { background: ${accent_soft}; color: $text; border-color: ${accent_border}; font-weight: bold; }
+QToolButton#ChannelSoloBtn { background: $alt; color: $dim; border: 1px solid transparent; border-radius: 5px; padding: 1px 5px; font-size: 9px; font-weight: bold; }
+QToolButton#ChannelSoloBtn:hover { background: $alt_hover; color: $text; }
+QToolButton#ChannelSoloBtn:checked { background: #3b2d14; color: #f5b942; border-color: #8c651d; }
+QToolButton#BlendPill { background: #1e222b; color: #94a3b8; border: 1px solid #353c4a; border-radius: 4px; padding: 1px 6px; font-size: 9px; }
+QToolButton#BlendPill:hover { color: $text; border-color: #4f596e; }
+QFrame#LutGridPopup { background: $surface; border: 1px solid $strong; border-radius: 8px; }
+QToolButton#LutTileButton { background: #22262f; color: $dim; border: 1px solid #323744; border-radius: 5px; padding: 3px; font-size: 9px; }
+QToolButton#LutTileButton:hover { background: #2c313d; color: $text; border-color: #556178; }
+QToolButton#LutTileButton:checked { background: ${accent_soft}; color: $text; border-color: $accent; }
 QSlider { min-height: 18px; background: transparent; border: none; }
 QSlider::groove:horizontal { height: 4px; background: $bg; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #4c7896; border-radius: 2px; }

@@ -98,6 +98,10 @@ __all__ = [
     "OmniposeParams",
     "ProbToLabelsParams",
     "DeclumpParams",
+    "BinaryMorphParams",
+    "LabelMorphParams",
+    "InvertMaskParams",
+    "CombineMasksParams",
     "SegmentationResult",
     "Segmenter",
     "SEGMENTERS",
@@ -110,6 +114,10 @@ __all__ = [
     "compute_dist",
     "declump_result",
     "declump",
+    "binary_morphology",
+    "label_morphology",
+    "invert_mask",
+    "combine_masks",
     "register_segmenter",
     "get_segmenter",
     "build_patch_grid",
@@ -1084,3 +1092,186 @@ def unpatchify(
     if has_channels:
         return canvas[:h, :w, :]
     return canvas[:h, :w]
+
+
+# ---------------------------------------------------------------------------
+# Binary mask & instance label morphology
+# ---------------------------------------------------------------------------
+
+
+class BinaryMorphParams(BaseModel):
+    """Parameters of binary_morphology."""
+
+    operation: Literal[
+        "erosion",
+        "dilation",
+        "opening",
+        "closing",
+        "fill_holes",
+        "remove_small_objects",
+        "remove_small_holes",
+        "clear_border",
+        "convex_hull",
+        "skeletonize",
+        "thin",
+    ] = Field("opening", description="Binary mask morphological operation")
+    shape: Literal["disk", "square", "diamond"] = Field(
+        "disk", description="Structuring element shape"
+    )
+    radius: int = Field(1, ge=1, le=25, description="Structuring element radius (px)")
+    min_size: int = Field(
+        30, ge=0, description="Pixel threshold for remove_small_objects / remove_small_holes"
+    )
+    buffer_size: int = Field(
+        0, ge=0, description="Border margin (px) for clear_border"
+    )
+    max_num_iter: int = Field(
+        0, ge=0, description="Iteration cap for thin (0 = run until convergence)"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def binary_morphology(
+    mask: np.ndarray, params: BinaryMorphParams | None = None
+) -> np.ndarray:
+    """Apply morphological operations to a 2D boolean foreground mask."""
+    from .preprocess import _morphology_footprint, _resolve_ops
+
+    params = params or BinaryMorphParams()
+    work = np.asarray(mask) != 0
+    if work.ndim != 2:
+        raise ValueError(f"binary_morphology expects a 2D mask, got {work.shape}")
+
+    op = params.operation
+    ops = _resolve_ops(params.backend)
+    if op in ("erosion", "dilation", "opening", "closing"):
+        fp = _morphology_footprint(params.shape, int(params.radius))
+        if ops.use_torch:
+            return ops.grey_morphology(work.astype(np.float32), op, fp) > 0.5
+        fn = {
+            "erosion": morphology.erosion,
+            "dilation": morphology.dilation,
+            "opening": morphology.opening,
+            "closing": morphology.closing,
+        }[op]
+        return np.asarray(fn(work, fp), dtype=bool)
+    if op == "fill_holes":
+        return np.asarray(ndimage.binary_fill_holes(work), dtype=bool)
+    if op == "remove_small_objects":
+        return np.asarray(_remove_small(work, int(params.min_size)), dtype=bool)
+    if op == "remove_small_holes":
+        thresh = int(params.min_size)
+        if thresh <= 0:
+            return work
+        try:
+            return np.asarray(morphology.remove_small_holes(work, max_size=thresh), dtype=bool)
+        except TypeError:  # pragma: no cover - skimage < 0.26
+            return np.asarray(morphology.remove_small_holes(work, area_threshold=thresh), dtype=bool)
+    if op == "clear_border":
+        return np.asarray(
+            segmentation.clear_border(work, buffer_size=int(params.buffer_size)), dtype=bool
+        )
+    if op == "convex_hull":
+        return np.asarray(morphology.convex_hull_object(work), dtype=bool)
+    if op == "skeletonize":
+        return np.asarray(morphology.skeletonize(work), dtype=bool)
+    iters = int(params.max_num_iter) if int(params.max_num_iter) > 0 else None
+    return np.asarray(morphology.thin(work, max_num_iter=iters), dtype=bool)
+
+
+class LabelMorphParams(BaseModel):
+    """Parameters of label_morphology."""
+
+    operation: Literal[
+        "expand_labels",
+        "erode_labels",
+        "clear_border",
+        "relabel_sequential",
+    ] = Field("expand_labels", description="Instance label morphological operation")
+    distance: int = Field(2, ge=1, le=50, description="Expansion/erosion distance (px)")
+    buffer_size: int = Field(0, ge=0, description="Border margin (px) for clear_border")
+
+
+def label_morphology(
+    labels: np.ndarray, params: LabelMorphParams | None = None
+) -> np.ndarray:
+    """Apply morphological operations to a 2D integer instance-label image."""
+    params = params or LabelMorphParams()
+    lbl = np.asarray(labels)
+    if lbl.ndim != 2:
+        raise ValueError(f"label_morphology expects a 2D labels image, got {lbl.shape}")
+    if not np.issubdtype(lbl.dtype, np.integer):
+        lbl = lbl.astype(np.int32)
+
+    op = params.operation
+    if op == "expand_labels":
+        return np.asarray(segmentation.expand_labels(lbl, distance=int(params.distance)), dtype=lbl.dtype)
+    if op == "erode_labels":
+        if not np.any(lbl):
+            return lbl.copy()
+        boundaries = (lbl == 0) | segmentation.find_boundaries(lbl, mode="inner")
+        dist = ndimage.distance_transform_edt(~boundaries)
+        return np.where(dist > float(params.distance), lbl, 0).astype(lbl.dtype, copy=False)
+    if op == "clear_border":
+        return np.asarray(
+            segmentation.clear_border(lbl, buffer_size=int(params.buffer_size)), dtype=lbl.dtype
+        )
+    relabeled, _, _ = segmentation.relabel_sequential(lbl)
+    return np.asarray(relabeled, dtype=lbl.dtype)
+
+
+class InvertMaskParams(BaseModel):
+    """Parameters of invert_mask."""
+
+
+def invert_mask(
+    mask: np.ndarray, params: InvertMaskParams | None = None
+) -> np.ndarray:
+    """Invert a 2D boolean mask."""
+    del params
+    arr = np.asarray(mask)
+    if arr.ndim != 2:
+        raise ValueError(f"invert_mask expects a 2D mask, got {arr.shape}")
+    return ~(arr != 0)
+
+
+class CombineMasksParams(BaseModel):
+    """Parameters of combine_masks."""
+
+    operation: Literal["or", "and", "xor", "subtract", "b_sub_a"] = Field(
+        "or", description="Boolean combination of two masks"
+    )
+    min_size: int = Field(0, ge=0, description="Optional minimum object size cleanup (px)")
+
+
+def combine_masks(
+    mask_a: np.ndarray,
+    mask_b: np.ndarray | None = None,
+    params: CombineMasksParams | None = None,
+) -> np.ndarray:
+    """Combine two 2D boolean masks with a selectable set operation."""
+    params = params or CombineMasksParams()
+    a = np.asarray(mask_a) != 0
+    if a.ndim != 2:
+        raise ValueError(f"combine_masks expects 2D masks, got {a.shape}")
+    if mask_b is None:
+        out = a.copy()
+    else:
+        b = np.asarray(mask_b) != 0
+        if b.shape != a.shape:
+            raise ValueError(f"mask_b shape {b.shape} does not match mask_a {a.shape}")
+        if params.operation == "or":
+            out = a | b
+        elif params.operation == "and":
+            out = a & b
+        elif params.operation == "xor":
+            out = a ^ b
+        elif params.operation == "subtract":
+            out = a & ~b
+        else:
+            out = b & ~a
+    if int(params.min_size) > 1:
+        out = np.asarray(_remove_small(out, int(params.min_size)), dtype=bool)
+    return out

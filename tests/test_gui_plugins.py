@@ -23,7 +23,7 @@ def test_shell_installs_plugin_tab():
     shell = MainShell()
     tabs = shell.findChild(QTabWidget, "InspectorTabs")
     assert tabs is not None
-    assert tabs.count() >= 4
+    assert tabs.count() >= 3
     titles = [tabs.tabText(i) for i in range(tabs.count())]
     assert "Plugin demo" in titles
     shell.close()

@@ -1006,7 +1006,8 @@ def _raw_normalize(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) 
     outputs={"image": "array"},
     shard="frame",
     description="Background/illumination suppression (rolling-ball, black top-hat, "
-    "block percentile or block median; optional mean restoration and light blur).",
+    "block percentile, block median, dual-bandpass, or Starlet wavelet; optional mean "
+    "restoration and light blur).",
     func=preprocess_ops.background_correct,
 )
 def _raw_background_correct(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
@@ -1030,6 +1031,20 @@ def _raw_dual_bandpass(inputs: dict[str, Any], params: BaseModel, ctx: StepConte
 
 
 @register(
+    "preprocess.wavelet_background",
+    params_model=preprocess_ops.WaveletBackgroundParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Starlet (a trous B3-spline) wavelet background removal across n_scales.",
+    func=preprocess_ops.wavelet_background,
+)
+def _raw_wavelet_background(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.wavelet_background(inputs["image"], params)}
+
+
+@register(
     "preprocess.denoise",
     params_model=preprocess_ops.DenoiseParams,
     inputs={"image": "array"},
@@ -1041,6 +1056,188 @@ def _raw_dual_bandpass(inputs: dict[str, Any], params: BaseModel, ctx: StepConte
 def _raw_denoise(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
     del ctx
     return {"image": preprocess_ops.denoise(inputs["image"], params)}
+
+
+@register(
+    "preprocess.gaussian_blur",
+    params_model=preprocess_ops.GaussianBlurParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Smooth a 2D image or stack with an isotropic/anisotropic Gaussian filter.",
+    func=preprocess_ops.gaussian_blur,
+)
+def _raw_gaussian_blur(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.gaussian_blur(inputs["image"], params)}
+
+
+@register(
+    "preprocess.masked_gaussian",
+    params_model=preprocess_ops.MaskedGaussianParams,
+    inputs={"image": "array", "mask": "array?"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Normalized Gaussian smoothing restricted inside valid mask pixels.",
+    func=preprocess_ops.masked_gaussian,
+)
+def _raw_masked_gaussian(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.masked_gaussian(inputs["image"], inputs.get("mask"), params)}
+
+
+@register(
+    "preprocess.median_filter",
+    params_model=preprocess_ops.MedianFilterParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="2D spatial median filter for salt-and-pepper and impulse noise suppression.",
+    func=preprocess_ops.median_filter,
+)
+def _raw_median_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.median_filter(inputs["image"], params)}
+
+
+@register(
+    "preprocess.log_filter",
+    params_model=preprocess_ops.LoGFilterParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Laplacian-of-Gaussian (LoG) blob, spot, and boundary enhancer.",
+    func=preprocess_ops.log_filter,
+)
+def _raw_log_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.log_filter(inputs["image"], params)}
+
+
+@register(
+    "preprocess.multi_log",
+    params_model=preprocess_ops.MultiLoGParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Scale-normalized Multi-Scale Laplacian-of-Gaussian (Multi-LoG) for speckle detection.",
+    func=preprocess_ops.multi_log,
+)
+def _raw_multi_log(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.multi_log(inputs["image"], params)}
+
+
+@register(
+    "preprocess.dog_filter",
+    params_model=preprocess_ops.DoGFilterParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Difference-of-Gaussians (DoG) band-pass spot and edge filter.",
+    func=preprocess_ops.dog_filter,
+)
+def _raw_dog_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.dog_filter(inputs["image"], params)}
+
+
+@register(
+    "preprocess.convolve",
+    params_model=preprocess_ops.ConvolveParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="2D convolution with built-in kernels (sharpen, laplacian, box, sobel) or custom JSON kernel.",
+    func=preprocess_ops.convolve,
+)
+def _raw_convolve(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.convolve(inputs["image"], params)}
+
+
+@register(
+    "preprocess.unsharp_mask",
+    params_model=preprocess_ops.UnsharpMaskParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Sharpen fine boundaries and features using unsharp masking.",
+    func=preprocess_ops.unsharp_mask,
+)
+def _raw_unsharp_mask(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.unsharp_mask(inputs["image"], params)}
+
+
+@register(
+    "preprocess.edge_filter",
+    params_model=preprocess_ops.EdgeFilterParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="2D edge magnitude (Sobel, Scharr, Prewitt, Roberts, Laplace, Farid).",
+    func=preprocess_ops.edge_filter,
+)
+def _raw_edge_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.edge_filter(inputs["image"], params)}
+
+
+@register(
+    "preprocess.ridge_filter",
+    params_model=preprocess_ops.RidgeFilterParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Multi-scale Hessian ridge enhancement (Frangi, Meijering, Sato, Hessian).",
+    func=preprocess_ops.ridge_filter,
+)
+def _raw_ridge_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.ridge_filter(inputs["image"], params)}
+
+
+@register(
+    "preprocess.contrast_enhance",
+    params_model=preprocess_ops.ContrastEnhanceParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Intensity/contrast adjustment (CLAHE, equalize_hist, gamma, log, sigmoid, rescale).",
+    func=preprocess_ops.contrast_enhance,
+)
+def _raw_contrast_enhance(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.contrast_enhance(inputs["image"], params)}
+
+
+@register(
+    "preprocess.invert_intensity",
+    params_model=preprocess_ops.InvertIntensityParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Invert intensity polarity (bright-background/dark-cell <-> dark-background/bright-cell).",
+    func=preprocess_ops.invert_intensity,
+)
+def _raw_invert_intensity(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.invert_intensity(inputs["image"], params)}
+
+
+@register(
+    "preprocess.morph_filter",
+    params_model=preprocess_ops.GrayMorphParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description="Grayscale morphology (erosion, dilation, opening, closing, top-hat, gradient, reconstruction).",
+    func=preprocess_ops.morph_filter,
+)
+def _raw_morph_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.morph_filter(inputs["image"], params)}
 
 
 # ---------------------------------------------------------------------------
@@ -1213,6 +1410,62 @@ class ComputeDistParams(BaseModel):
 def _raw_compute_dist(inputs: dict[str, Any], params: ComputeDistParams, ctx: StepContext) -> dict[str, Any]:
     del ctx
     return {"dist": segment_ops.compute_dist(inputs["labels"], max_value=params.max_value)}
+
+
+@register(
+    "segment.binary_morphology",
+    params_model=segment_ops.BinaryMorphParams,
+    inputs={"mask": "array"},
+    outputs={"mask": "array"},
+    shard="frame",
+    description="Binary mask morphology (erosion, dilation, opening, closing, fill_holes, remove_small_objects, skeletonize, thin).",
+    func=segment_ops.binary_morphology,
+)
+def _raw_binary_morphology(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"mask": segment_ops.binary_morphology(inputs["mask"], params)}
+
+
+@register(
+    "segment.label_morphology",
+    params_model=segment_ops.LabelMorphParams,
+    inputs={"labels": "array"},
+    outputs={"labels": "array"},
+    shard="frame",
+    description="Instance-label morphology (expand_labels, erode_labels, clear_border, relabel_sequential).",
+    func=segment_ops.label_morphology,
+)
+def _raw_label_morphology(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"labels": segment_ops.label_morphology(inputs["labels"], params)}
+
+
+@register(
+    "segment.invert_mask",
+    params_model=segment_ops.InvertMaskParams,
+    inputs={"mask": "array"},
+    outputs={"mask": "array"},
+    shard="frame",
+    description="Invert a 2D boolean foreground mask.",
+    func=segment_ops.invert_mask,
+)
+def _raw_invert_mask(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"mask": segment_ops.invert_mask(inputs["mask"], params)}
+
+
+@register(
+    "segment.combine_masks",
+    params_model=segment_ops.CombineMasksParams,
+    inputs={"mask_a": "array", "mask_b": "array?"},
+    outputs={"mask": "array"},
+    shard="frame",
+    description="Combine two binary masks using OR / AND / XOR / subtract.",
+    func=segment_ops.combine_masks,
+)
+def _raw_combine_masks(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"mask": segment_ops.combine_masks(inputs["mask_a"], inputs.get("mask_b"), params)}
 
 
 class PatchifyParams(BaseModel):

@@ -49,3 +49,121 @@ def test_project_path_label_stays_short(tmp_path: Path):
     sidebar = ProjectSidebar(project)
     assert sidebar.path_label.text() == "workspace"
     assert sidebar.path_label.toolTip() == str(project)
+
+
+def test_viewer_panel_scene_selector_toggles_cleanly():
+    from momia3.gui.shell import MainShell
+
+    shell = MainShell()
+    try:
+        vp = shell._viewer_panel
+        vp.set_source_info("single.tif", axes="TYX", scenes=("Series 0",), scene_index=0)
+        assert vp._scene_combo.isVisible() is False
+
+        vp.set_source_info("multi.ome.tif", axes="TYX", scenes=("FOV_A", "FOV_B"), scene_index=1)
+        assert vp._scene_combo.isVisibleTo(vp)
+        assert vp._scene_combo.count() == 2
+        assert vp._scene_combo.currentText() == "FOV_B"
+        assert vp._stage_map_button.isVisibleTo(vp)
+        assert vp._stage_map_button.text() == "Map (2)"
+    finally:
+        shell.close()
+
+
+def test_stage_map_widget_spatial_and_grid_with_async_thumbnails(tmp_path: Path):
+    import numpy as np
+    import tifffile
+    from qtpy.QtCore import QThreadPool
+
+    from momia3.gui.stage_map import StageMapWidget, has_spatial_coordinates
+    from momia3.io import inspect_scenes
+
+    path = tmp_path / "positions.ome.tif"
+    with tifffile.TiffWriter(path, ome=True) as tif:
+        for idx, (px, py) in enumerate(((0.0, 0.0), (150.0, 0.0), (0.0, 110.0), (150.0, 110.0))):
+            arr = np.zeros((1, 64, 64), dtype=np.uint16)
+            arr[0, 12:52, 12:52] = (idx + 1) * 500
+            tif.write(
+                arr,
+                photometric="minisblack",
+                metadata={
+                    "Name": f"Pos_{idx}",
+                    "axes": "TYX",
+                    "Plane": {
+                        "PositionX": [px],
+                        "PositionXUnit": ["µm"],
+                        "PositionY": [py],
+                        "PositionYUnit": ["µm"],
+                    },
+                },
+            )
+
+    metas = inspect_scenes(path)
+    assert has_spatial_coordinates(metas)
+
+    widget = StageMapWidget()
+    try:
+        widget.resize(640, 200)
+        widget.show()
+        widget.set_dataset(path, metas, active_index=0)
+        QThreadPool.globalInstance().waitForDone(5000)
+        _APP.processEvents()
+
+        assert widget.effective_mode() == "spatial"
+        assert len(widget._tiles) == 4
+        # Thumbnails populated cleanly in background workers
+        assert all(t.thumbnail is not None and not t.thumbnail.isNull() for t in widget._tiles.values())
+        # Spatial positions reflect real XY geometry (tile 1 to the right of tile 0; tile 2 below tile 0)
+        assert widget._tiles[1].pos().x() > widget._tiles[0].pos().x()
+        assert widget._tiles[2].pos().y() > widget._tiles[0].pos().y()
+
+        # Clicking a tile updates active border and emits scene_selected
+        chosen = []
+        widget.scene_selected.connect(chosen.append)
+        widget._on_tile_clicked(2)
+        assert chosen == [2]
+        assert widget._tiles[2].is_active and not widget._tiles[0].is_active
+
+        # Switching to Grid mode keeps cached thumbnails without re-decoding
+        widget.set_layout_mode("grid")
+        assert widget.effective_mode() == "grid"
+        assert widget._tiles[2].thumbnail is not None
+    finally:
+        widget.dispose()
+        widget.close()
+        QThreadPool.globalInstance().waitForDone(5000)
+
+
+def test_hyperview_preserve_display_reuses_layers_on_fov_switch(tmp_path: Path):
+    import dask.array as da
+    import numpy as np
+
+    from momia3.gui.hyperview import HyperViewWidget
+    from momia3.io import ChannelData, LoadedImage
+    from tests.test_gui_workflow_dag import _FakeViewer
+
+    viewer = _FakeViewer()
+    # Minimal object exposing HyperViewWidget.load_image with a mock viewer
+    hv = HyperViewWidget.__new__(HyperViewWidget)
+    hv.viewer = viewer
+    hv.layers = []
+    hv.loaded = None
+
+    def _loaded(scale_val: float) -> LoadedImage:
+        ch_p = ChannelData(da.from_array(np.full((2, 16, 16), scale_val, dtype=np.float32), chunks=(1, 16, 16)), "Phase", "gray", (0.0, 100.0))
+        ch_g = ChannelData(da.from_array(np.full((2, 16, 16), scale_val * 2, dtype=np.float32), chunks=(1, 16, 16)), "GFP", "green", (0.0, 200.0))
+        return LoadedImage(path=tmp_path / "m.ome.tif", axes="TYX", channels=[ch_p, ch_g], source="ome-tiff")
+
+    reused0 = hv.load_image(_loaded(10.0), preserve_display=False)
+    assert reused0 is False
+    layer_p, layer_g = hv.layers[0], hv.layers[1]
+    layer_g.colormap = "magenta"
+    layer_g.contrast_limits = (5.0, 42.0)
+
+    reused1 = hv.load_image(_loaded(50.0), preserve_display=True)
+    assert reused1 is True
+    assert hv.layers[0] is layer_p and hv.layers[1] is layer_g
+    # User's custom LUT and contrast window survived FOV switching
+    assert layer_g.colormap.name == "magenta"
+    assert tuple(layer_g.contrast_limits) == (5.0, 42.0)
+    assert float(layer_g.data[0, 0, 0].compute()) == 100.0

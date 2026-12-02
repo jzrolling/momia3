@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ImportTiffParams",
+    "ImportImageParams",
     "ImportSynthParams",
     "ImportLabelsParams",
     "ImportMaskDirParams",
@@ -520,5 +521,121 @@ def run_import_tiff(
         n_t,
         n_c,
         params.fov_id,
+    )
+    return {"experiment": store_path}
+
+
+# ---------------------------------------------------------------------------
+# Unified multi-format import (.tif / .ome.tif / .zarr + bioio)
+# ---------------------------------------------------------------------------
+
+
+class ImportImageParams(BaseModel):
+    """Parameters of the ``io.import_image`` operation."""
+
+    path: str = Field(
+        description="Image file (.tif/.tiff/.ome.tif/.nd2/.czi/.lif/...) or .zarr store"
+    )
+    pixel_microns: float | None = Field(
+        None,
+        gt=0,
+        description="Physical pixel size override (um); None reads file metadata or defaults to 1.0",
+    )
+    channels: list[str] | None = Field(
+        None, description="Optional channel name overrides; None uses file channel metadata"
+    )
+    z_plane: int = Field(0, ge=0, description="Z plane to extract when stack has Z > 1")
+    fov_start: int = Field(0, ge=0, description="Starting FOV id written into the store")
+    scenes: str | int = Field(
+        "all",
+        description="Scene selector: 'all' imports every scene/series as fov_*, or an integer index",
+    )
+    backend: str = Field("auto", description="Reader backend: 'auto', 'native', or 'bioio'")
+
+
+def _normalize_channel_txy(arr: np.ndarray, axes: str, z_plane: int) -> np.ndarray:
+    """Normalize a single channel array from ``LoadedImage`` to ``(t, y, x)``."""
+    work = np.asarray(arr)
+    ax = axes.upper()
+    if "Z" in ax:
+        zi = ax.index("Z")
+        if z_plane >= work.shape[zi]:
+            raise ValueError(
+                f"z_plane={z_plane} out of range for Z axis of size {work.shape[zi]}"
+            )
+        work = np.take(work, z_plane, axis=zi)
+        ax = ax[:zi] + ax[zi + 1 :]
+    for i in range(len(ax) - 1, -1, -1):
+        if ax[i] not in ("T", "Y", "X"):
+            if work.shape[i] != 1:
+                raise ValueError(f"unsupported extra axis {ax[i]!r} of size {work.shape[i]}")
+            work = np.squeeze(work, axis=i)
+            ax = ax[:i] + ax[i + 1 :]
+    if "T" not in ax:
+        work = work[np.newaxis]
+        ax = "T" + ax
+    perm = [ax.index(c) for c in ("T", "Y", "X")]
+    return np.transpose(work, perm)
+
+
+@register(
+    "io.import_image",
+    params_model=ImportImageParams,
+    inputs={},
+    outputs={"experiment": "store"},
+    shard=None,
+    description=(
+        "Import .tif/.tiff/.ome.tif (or any bioio-supported microscopy format like .nd2/.czi/.lif) "
+        "with multi-scene and metadata auto-discovery into an ExperimentStore."
+    ),
+)
+def run_import_image(
+    inputs: dict[str, Any], params: ImportImageParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``io.import_image``."""
+    del inputs
+    from momia3.io import list_scenes, open_image
+
+    src = Path(params.path).expanduser()
+    if not src.exists():
+        raise FileNotFoundError(f"image not found: {src}")
+
+    backend = str(params.backend)
+    all_scenes = list_scenes(src, backend=backend)  # type: ignore[arg-type]
+    if str(params.scenes).lower() == "all":
+        scene_indices = list(range(len(all_scenes)))
+    else:
+        scene_indices = [int(params.scenes)]
+
+    first = open_image(src, scene=scene_indices[0], backend=backend)  # type: ignore[arg-type]
+    ch_names = list(params.channels) if params.channels else [c.name for c in first.channels]
+    if len(ch_names) != len(first.channels):
+        raise ValueError(
+            f"got {len(ch_names)} channel name(s) for {len(first.channels)} channel(s)"
+        )
+    px_um = float(params.pixel_microns or first.pixel_microns or 1.0)
+    store_path = ctx.output_path("experiment")
+    store = ExperimentStore.create(
+        store_path,
+        pixel_microns=px_um,
+        channels=ch_names,
+        time_interval_s=first.time_interval_s,
+        provenance={"op": "io.import_image", "source": str(src), "backend": first.backend},
+    )
+
+    for offset, sc_idx in enumerate(scene_indices):
+        loaded = first if offset == 0 else open_image(src, scene=sc_idx, backend=backend)  # type: ignore[arg-type]
+        axes = "".join(loaded.axes)
+        for ch_idx, ch_name in enumerate(ch_names):
+            txy = _normalize_channel_txy(np.asarray(loaded.channels[ch_idx].data), axes, params.z_plane)
+            store.write_images(params.fov_start + offset, ch_name, txy)
+
+    logger.info(
+        "io.import_image: %s (%s) -> %s (%d scene(s), %.4f um/px)",
+        src,
+        first.backend,
+        store_path,
+        len(scene_indices),
+        px_um,
     )
     return {"experiment": store_path}

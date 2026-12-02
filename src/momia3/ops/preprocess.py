@@ -28,6 +28,10 @@ Pure functions on 2D/3D numpy arrays with pydantic v2 parameter models:
 - dual_bandpass - FFT dual-bandpass filter (momia2 port): keeps
   structures between min_structure_px and max_structure_px, removes
   larger illumination background and smaller dust/noise.
+- :func:`wavelet_background` — isotropic à trous Starlet B3-spline wavelet
+  background removal, ported from
+  ``momia2/external/mosaic_picasso_torch.py::wavelet_background`` with a
+  SciPy/NumPy path and optional PyTorch separable convolution path.
 - :func:`normalize` — unified percentile/gamma normalization with an
   explicit output dtype.
 - :func:`denoise` — skimage wrappers (NLM / gaussian / bilateral).
@@ -38,17 +42,18 @@ the module logger.
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Literal, Union
+from typing import Callable, Literal, Union
 
 import numpy as np
 from numba import njit, prange
 from pydantic import BaseModel, Field
 from scipy import ndimage, optimize, signal
-from skimage import restoration
+from skimage import exposure, filters, morphology, restoration
 from skimage.registration import phase_cross_correlation
 
-from ..backend import Ops
+from ..backend import HAS_TORCH, Ops
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +66,20 @@ __all__ = [
     "DenoiseParams",
     "BackgroundParams",
     "DualBandpassParams",
+    "WaveletBackgroundParams",
+    "GaussianBlurParams",
+    "MaskedGaussianParams",
+    "MedianFilterParams",
+    "LoGFilterParams",
+    "MultiLoGParams",
+    "DoGFilterParams",
+    "ConvolveParams",
+    "UnsharpMaskParams",
+    "EdgeFilterParams",
+    "RidgeFilterParams",
+    "ContrastEnhanceParams",
+    "InvertIntensityParams",
+    "GrayMorphParams",
     "illumination_correct",
     "dark_correct",
     "hot_pixel_correct",
@@ -73,6 +92,20 @@ __all__ = [
     "denoise",
     "background_correct",
     "dual_bandpass",
+    "wavelet_background",
+    "gaussian_blur",
+    "masked_gaussian",
+    "median_filter",
+    "log_filter",
+    "multi_log",
+    "dog_filter",
+    "convolve",
+    "unsharp_mask",
+    "edge_filter",
+    "ridge_filter",
+    "contrast_enhance",
+    "invert_intensity",
+    "morph_filter",
 ]
 
 _EPS = 1e-12
@@ -181,13 +214,16 @@ class BackgroundParams(BaseModel):
     - dual_bandpass: FFT band-pass filter (momia2 port), keeps structures
       between min_structure_px and max_structure_px; restore_mean is not
       applied in this mode.
+    - wavelet: isotropic à trous Starlet B3-spline wavelet decomposition
+      (momia2 wavelet_background port), subtracting the coarse approximation at
+      scale n_scales.
 
     post_blur_sigma applies a light Gaussian after the correction (0 = off;
     0.8-1.0 is useful before segmentation).
     """
 
     method: Literal[
-        "rolling_ball", "tophat", "tile_percentile", "tile_median", "dual_bandpass"
+        "rolling_ball", "tophat", "tile_percentile", "tile_median", "dual_bandpass", "wavelet"
     ] = Field("rolling_ball", description="Background estimator")
     radius: int = Field(
         50, ge=1, description="Rolling-ball radius / top-hat structuring-element radius (px)"
@@ -210,11 +246,31 @@ class BackgroundParams(BaseModel):
     max_structure_px: float = Field(
         100.0, gt=0, description="dual_bandpass largest kept structure (px)"
     )
+    n_scales: int = Field(
+        3, ge=1, le=10, description="Starlet decomposition scales when method is wavelet"
+    )
     post_blur_sigma: float = Field(
         0.0, ge=0, description="Gaussian sigma applied after correction (0 = off)"
     )
     restore_mean: bool = Field(
         True, description="Add back the image mean after background subtraction"
+    )
+
+
+class WaveletBackgroundParams(BaseModel):
+    """Parameters of :func:`wavelet_background` (momia2 Starlet wavelet port)."""
+
+    n_scales: int = Field(
+        3, ge=1, le=10, description="Number of à trous Starlet B3-spline decomposition scales"
+    )
+    restore_mean: bool = Field(
+        False, description="Add back input mean after subtracting the coarse wavelet background"
+    )
+    post_blur_sigma: float = Field(
+        0.0, ge=0, description="Optional post-correction Gaussian blur sigma (0 = off)"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (numpy/scipy or torch)"
     )
 
 
@@ -853,6 +909,92 @@ def dual_bandpass(
     )
 
 
+_STARLET_B3 = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32) / 16.0
+
+
+def _starlet_background_2d(
+    image: np.ndarray,
+    n_scales: int,
+    backend: Literal["auto", "numpy", "torch"] = "auto",
+) -> np.ndarray:
+    """Coarse Starlet (à trous B3-spline) approximation background of a 2D image."""
+    h, w = image.shape
+    max_pad = 2 * (2 ** (n_scales - 1))
+    use_torch = (
+        backend == "torch"
+        or (backend == "auto" and HAS_TORCH and min(h, w) > max_pad)
+    )
+    if use_torch and HAS_TORCH and min(h, w) > max_pad:
+        import torch
+        import torch.nn.functional as _F
+
+        ops = _resolve_ops(backend)
+        t = ops.xp(image.astype(np.float32, copy=False))
+        dev = t.device if hasattr(t, "device") else None
+        b3 = torch.tensor(_STARLET_B3, device=dev, dtype=torch.float32)
+        cur = t
+        for scale in range(n_scales):
+            step = 2 ** scale
+            ksize = 4 * step + 1
+            pad = ksize // 2
+            k = torch.zeros(ksize, device=dev, dtype=torch.float32)
+            k[0::step] = b3
+            batch = cur.unsqueeze(0).unsqueeze(0)
+            row_pad = _F.pad(batch, (pad, pad, 0, 0), mode="reflect")
+            out = _F.conv2d(row_pad, k.view(1, 1, 1, ksize))
+            col_pad = _F.pad(out, (0, 0, pad, pad), mode="reflect")
+            cur = _F.conv2d(col_pad, k.view(1, 1, ksize, 1)).squeeze(0).squeeze(0)
+        return np.asarray(cur.detach().cpu().numpy(), dtype=np.float32)
+
+    cur_np = np.asarray(image, dtype=np.float32)
+    for scale in range(n_scales):
+        step = 2 ** scale
+        k = np.zeros(4 * step + 1, dtype=np.float32)
+        k[0::step] = _STARLET_B3
+        cur_np = ndimage.convolve1d(cur_np, k, axis=1, mode="mirror")
+        cur_np = ndimage.convolve1d(cur_np, k, axis=0, mode="mirror")
+    return np.asarray(cur_np, dtype=np.float32)
+
+
+def wavelet_background(
+    image: np.ndarray, params: WaveletBackgroundParams | None = None
+) -> np.ndarray:
+    """Starlet (à trous B3-spline) wavelet background removal (momia2 port).
+
+    Decomposes the image with an isotropic undecimated B3-spline wavelet
+    transform across ``params.n_scales`` scales, takes the coarsest smooth
+    approximation as the background, and subtracts it from the input.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        2D image or ``(t, y, x)`` stack (processed per frame).
+    params : WaveletBackgroundParams, optional
+        Number of decomposition scales, mean restoration, and compute backend.
+
+    Returns
+    -------
+    numpy.ndarray
+        Background-subtracted ``float32`` image with the same shape as ``image``.
+    """
+    params = params or WaveletBackgroundParams()
+    work = np.asarray(image, dtype=np.float32)
+    if work.ndim == 3:
+        return np.stack([wavelet_background(plane, params) for plane in work])
+    if work.ndim != 2:
+        raise ValueError(f"wavelet_background expects 2D or (t, y, x), got {work.shape}")
+    if params.backend == "torch" and not HAS_TORCH:
+        raise RuntimeError("torch backend requested for wavelet_background, but torch is not installed")
+
+    bg = _starlet_background_2d(work, int(params.n_scales), backend=params.backend)
+    out = work - bg
+    if params.restore_mean:
+        out = out + float(work.mean())
+    if params.post_blur_sigma > 0:
+        out = ndimage.gaussian_filter(out, float(params.post_blur_sigma))
+    return np.asarray(out, dtype=np.float32)
+
+
 def background_correct(
     image: np.ndarray, params: BackgroundParams | None = None
 ) -> np.ndarray:
@@ -917,6 +1059,9 @@ def background_correct(
         residual = work - background
     elif method == "tile_median":
         background = _block_background(work, int(params.block_size), None)
+        residual = work - background
+    elif method == "wavelet":
+        background = _starlet_background_2d(work, int(params.n_scales), backend="auto")
         residual = work - background
     else:  # pragma: no cover - Literal validation guards this
         raise ValueError(f"unknown background method: {method}")
@@ -1185,3 +1330,520 @@ def vignetting_correct(
         g = _normalize_gain(np.asarray(gain, dtype=np.float32), params.gain_floor)
     out = work / g[None, ...]
     return out.astype(np.float32, copy=False)[0] if single else out.astype(np.float32, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# General 2D / stack image-processing & grayscale morphology operators
+# ---------------------------------------------------------------------------
+
+
+def _resolve_ops(backend: Literal["auto", "numpy", "torch"] = "auto") -> Ops:
+    """Resolve an :class:`Ops` backend from ``auto``/``numpy``/``torch``."""
+    if backend == "torch":
+        if not HAS_TORCH:
+            raise ImportError(
+                "torch backend requested but PyTorch is not installed; install "
+                "momia3[gpu] or use backend='auto'/'numpy'"
+            )
+        return Ops(prefer_torch=True)
+    if backend == "numpy":
+        return Ops(prefer_torch=False)
+    return Ops(prefer_torch=True)
+
+
+def _apply_2d_or_stack(
+    image: np.ndarray, fn: Callable[[np.ndarray], np.ndarray]
+) -> np.ndarray:
+    """Apply a 2D float32 transform to either one plane or each plane of a 3D stack."""
+    frames, single = _frames_of(np.asarray(image))
+    work = frames.astype(np.float32, copy=False)
+    if single:
+        return np.asarray(fn(work[0]), dtype=np.float32)
+    return np.stack([np.asarray(fn(plane), dtype=np.float32) for plane in work])
+
+
+def _morphology_footprint(
+    shape: Literal["disk", "square", "diamond", "star"], radius: int
+) -> np.ndarray:
+    """Construct a 2D structuring element using ``skimage.morphology``."""
+    r = max(1, int(radius))
+    if shape == "disk":
+        return morphology.disk(r)
+    if shape == "diamond":
+        return morphology.diamond(r)
+    if shape == "star":
+        return morphology.star(r)
+    if hasattr(morphology, "footprint_rectangle"):
+        return morphology.footprint_rectangle((2 * r + 1, 2 * r + 1))
+    return morphology.square(2 * r + 1)  # pragma: no cover
+
+
+class GaussianBlurParams(BaseModel):
+    """Parameters of gaussian_blur."""
+
+    sigma: float = Field(1.5, ge=0.0, le=50.0, description="Gaussian sigma (px)")
+    sigma_x: float = Field(0.0, ge=0.0, le=50.0, description="Horizontal sigma override (0 = isotropic)")
+    truncate: float = Field(4.0, gt=0.5, le=10.0, description="Kernel truncation in sigmas")
+    mode: Literal["reflect", "nearest", "mirror", "wrap", "constant"] = Field(
+        "reflect", description="Boundary extension mode"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def gaussian_blur(
+    image: np.ndarray, params: GaussianBlurParams | None = None
+) -> np.ndarray:
+    """Smooth a 2D image or (t, y, x) stack with a Gaussian kernel."""
+    params = params or GaussianBlurParams()
+    sy = float(params.sigma)
+    sx = float(params.sigma_x) if params.sigma_x > 0 else sy
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image,
+        lambda p: ops.gaussian_filter(
+            p, sigma=(sy, sx), truncate=float(params.truncate), mode=params.mode
+        ),
+    )
+
+
+class MaskedGaussianParams(BaseModel):
+    """Parameters of masked_gaussian."""
+
+    sigma: float = Field(2.0, gt=0.0, le=50.0, description="Normalized Gaussian sigma inside mask (px)")
+    truncate: float = Field(4.0, gt=0.5, le=10.0, description="Kernel truncation in sigmas")
+    outside_mode: Literal["zero", "nan"] = Field(
+        "zero", description="Fill value outside the valid mask"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def masked_gaussian(
+    image: np.ndarray,
+    mask: np.ndarray | None = None,
+    params: MaskedGaussianParams | None = None,
+) -> np.ndarray:
+    """Normalized convolution Gaussian smoothing restricted to valid mask pixels."""
+    params = params or MaskedGaussianParams()
+    ops = _resolve_ops(params.backend)
+    sigma = float(params.sigma)
+    trunc = float(params.truncate)
+    plane = np.asarray(image, dtype=np.float32)
+    if plane.ndim != 2:
+        raise ValueError(f"masked_gaussian expects a 2D image, got {plane.shape}")
+    if mask is None:
+        return ops.gaussian_filter(plane, sigma=sigma, truncate=trunc, mode="constant")
+    m = np.asarray(mask) != 0
+    if m.shape != plane.shape:
+        raise ValueError(f"mask shape {m.shape} does not match image {plane.shape}")
+    valid = m & np.isfinite(plane)
+    sig = ops.gaussian_filter(np.where(valid, plane, 0.0), sigma=sigma, truncate=trunc, mode="constant")
+    wt = ops.gaussian_filter(valid.astype(np.float32), sigma=sigma, truncate=trunc, mode="constant")
+    fill = np.nan if params.outside_mode == "nan" else 0.0
+    out = np.full(plane.shape, fill, dtype=np.float32)
+    np.divide(sig, wt, out=out, where=valid & (wt > 1e-6))
+    return out
+
+
+class MedianFilterParams(BaseModel):
+    """Parameters of median_filter."""
+
+    radius: int = Field(1, ge=1, le=25, description="Filter footprint radius (px)")
+    shape: Literal["square", "disk", "diamond"] = Field(
+        "square", description="Structuring footprint shape"
+    )
+    mode: Literal["nearest", "reflect", "mirror", "wrap", "constant"] = Field(
+        "nearest", description="Boundary extension mode"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def median_filter(
+    image: np.ndarray, params: MedianFilterParams | None = None
+) -> np.ndarray:
+    """Apply a 2D spatial median filter for salt-and-pepper / hot-pixel suppression."""
+    params = params or MedianFilterParams()
+    r = int(params.radius)
+    ops = _resolve_ops(params.backend)
+    if params.shape == "square" and not ops.use_torch:
+        size = 2 * r + 1
+        return _apply_2d_or_stack(
+            image, lambda p: ndimage.median_filter(p, size=size, mode=params.mode)
+        )
+    fp = _morphology_footprint(params.shape, r)
+    return _apply_2d_or_stack(
+        image, lambda p: ops.median_filter(p, footprint=fp, mode=params.mode)
+    )
+
+
+class LoGFilterParams(BaseModel):
+    """Parameters of log_filter (Laplacian of Gaussian)."""
+
+    sigma: float = Field(1.5, gt=0.0, le=50.0, description="Gaussian scale sigma (px)")
+    invert: bool = Field(
+        True, description="Negate response so bright blobs yield positive peaks"
+    )
+    mode: Literal["reflect", "nearest", "mirror", "wrap", "constant"] = Field(
+        "reflect", description="Boundary extension mode"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def log_filter(image: np.ndarray, params: LoGFilterParams | None = None) -> np.ndarray:
+    """Laplacian-of-Gaussian blob and ridge detector."""
+    params = params or LoGFilterParams()
+    sign = np.float32(-1.0 if params.invert else 1.0)
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image,
+        lambda p: sign * ops.gaussian_laplace(p, sigma=float(params.sigma), mode=params.mode),
+    )
+
+
+class MultiLoGParams(BaseModel):
+    """Parameters of multi_log (multi-scale LoG speckle detector)."""
+
+    sigma_min: float = Field(0.8, gt=0.1, le=20.0, description="Minimum speckle scale sigma (px)")
+    sigma_max: float = Field(2.4, gt=0.2, le=40.0, description="Maximum speckle scale sigma (px)")
+    sigma_step: float = Field(0.4, gt=0.05, le=10.0, description="Scale increment between LoG levels (px)")
+    scale_normalize: bool = Field(
+        True, description="Multiply each scale by sigma^2 (Lindeberg scale invariance)"
+    )
+    reduce: Literal["max", "abs_max", "mean"] = Field(
+        "max", description="Response aggregation across scales"
+    )
+    invert: bool = Field(
+        True, description="Negate LoG so bright speckles produce positive peaks"
+    )
+    clip_negative: bool = Field(
+        True, description="Clamp negative sidelobes to zero"
+    )
+    mode: Literal["mirror", "reflect", "nearest", "wrap", "constant"] = Field(
+        "mirror", description="Boundary extension mode"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def multi_log(image: np.ndarray, params: MultiLoGParams | None = None) -> np.ndarray:
+    """Scale-normalized Multi-Scale Laplacian of Gaussian for speckle enhancement."""
+    params = params or MultiLoGParams()
+    s_min = float(params.sigma_min)
+    s_max = max(float(params.sigma_max), s_min)
+    step = max(float(params.sigma_step), 0.05)
+    sigmas = np.arange(s_min, s_max + 1e-6, step)
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image,
+        lambda p: ops.multi_log(
+            p,
+            sigmas,
+            scale_normalize=params.scale_normalize,
+            reduce=params.reduce,
+            invert=params.invert,
+            clip_negative=params.clip_negative,
+            mode=params.mode,
+        ),
+    )
+
+
+class DoGFilterParams(BaseModel):
+    """Parameters of dog_filter (Difference of Gaussians)."""
+
+    low_sigma: float = Field(1.0, ge=0.0, le=50.0, description="Narrow Gaussian sigma (px)")
+    high_sigma: float = Field(3.0, gt=0.0, le=100.0, description="Wide Gaussian sigma (px)")
+    clip_negative: bool = Field(False, description="Clamp negative responses to zero")
+    mode: Literal["nearest", "reflect", "mirror", "wrap"] = Field(
+        "nearest", description="Boundary extension mode"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def dog_filter(image: np.ndarray, params: DoGFilterParams | None = None) -> np.ndarray:
+    """Difference-of-Gaussians band-pass filter."""
+    params = params or DoGFilterParams()
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image,
+        lambda p: ops.dog_filter(
+            p,
+            low_sigma=float(params.low_sigma),
+            high_sigma=float(params.high_sigma),
+            clip_negative=params.clip_negative,
+            mode=params.mode,
+        ),
+    )
+
+
+_CONVOLVE_PRESETS: dict[str, list[list[float]]] = {
+    "sharpen": [[0.0, -1.0, 0.0], [-1.0, 5.0, -1.0], [0.0, -1.0, 0.0]],
+    "laplacian_4": [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
+    "laplacian_8": [[1.0, 1.0, 1.0], [1.0, -8.0, 1.0], [1.0, 1.0, 1.0]],
+    "box_3": [[1.0 / 9.0] * 3 for _ in range(3)],
+    "box_5": [[1.0 / 25.0] * 5 for _ in range(5)],
+    "gaussian_5": [
+        [1.0, 4.0, 6.0, 4.0, 1.0],
+        [4.0, 16.0, 24.0, 16.0, 4.0],
+        [6.0, 24.0, 36.0, 24.0, 6.0],
+        [4.0, 16.0, 24.0, 16.0, 4.0],
+        [1.0, 4.0, 6.0, 4.0, 1.0],
+    ],
+    "emboss": [[-2.0, -1.0, 0.0], [-1.0, 1.0, 1.0], [0.0, 1.0, 2.0]],
+    "sobel_x": [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+    "sobel_y": [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]],
+}
+
+
+class ConvolveParams(BaseModel):
+    """Parameters of convolve."""
+
+    kernel_preset: Literal[
+        "sharpen",
+        "laplacian_4",
+        "laplacian_8",
+        "box_3",
+        "box_5",
+        "gaussian_5",
+        "emboss",
+        "sobel_x",
+        "sobel_y",
+        "custom",
+    ] = Field("sharpen", description="Built-in convolution kernel preset or 'custom'")
+    kernel_json: str = Field(
+        "[[0, -1, 0], [-1, 5, -1], [0, -1, 0]]",
+        description="2D JSON array used when kernel_preset='custom'",
+    )
+    normalize_kernel: bool = Field(
+        False, description="Normalize kernel entries by sum when non-zero"
+    )
+    mode: Literal["reflect", "nearest", "mirror", "wrap", "constant"] = Field(
+        "reflect", description="Boundary extension mode"
+    )
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def _resolve_convolve_kernel(params: ConvolveParams) -> np.ndarray:
+    if params.kernel_preset == "custom":
+        raw = json.loads(params.kernel_json)
+        kernel = np.asarray(raw, dtype=np.float32)
+    else:
+        kernel = np.asarray(_CONVOLVE_PRESETS[params.kernel_preset], dtype=np.float32)
+        if params.kernel_preset == "gaussian_5":
+            kernel = kernel / 256.0
+    if kernel.ndim != 2 or kernel.size == 0:
+        raise ValueError(f"convolve expects a non-empty 2D kernel, got shape {kernel.shape}")
+    if not np.all(np.isfinite(kernel)):
+        raise ValueError("convolve kernel contains non-finite values")
+    if params.normalize_kernel:
+        total = float(kernel.sum())
+        if abs(total) > _EPS:
+            kernel = kernel / total
+    return kernel
+
+
+def convolve(image: np.ndarray, params: ConvolveParams | None = None) -> np.ndarray:
+    """Convolve a 2D image or (t, y, x) stack with a preset or custom 2D kernel."""
+    params = params or ConvolveParams()
+    kernel = _resolve_convolve_kernel(params)
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image, lambda p: ops.convolve_any(p, kernel, mode=params.mode)
+    )
+
+
+class UnsharpMaskParams(BaseModel):
+    """Parameters of unsharp_mask."""
+
+    radius: float = Field(1.5, gt=0.0, le=25.0, description="Blur radius for high-frequency extraction (px)")
+    amount: float = Field(1.0, ge=0.0, le=10.0, description="Sharpening boost weight")
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def unsharp_mask(
+    image: np.ndarray, params: UnsharpMaskParams | None = None
+) -> np.ndarray:
+    """Sharpen edges and intracellular features with unsharp masking."""
+    params = params or UnsharpMaskParams()
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image,
+        lambda p: ops.unsharp_mask(p, radius=float(params.radius), amount=float(params.amount)),
+    )
+
+
+class EdgeFilterParams(BaseModel):
+    """Parameters of edge_filter."""
+
+    method: Literal["sobel", "scharr", "prewitt", "roberts", "laplace", "farid"] = Field(
+        "sobel", description="Gradient/edge operator"
+    )
+    ksize: int = Field(3, ge=3, le=15, description="Kernel size for laplace")
+    absolute: bool = Field(True, description="Return absolute magnitude for signed operators")
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def edge_filter(
+    image: np.ndarray, params: EdgeFilterParams | None = None
+) -> np.ndarray:
+    """Compute 2D edge magnitude using gradient/Laplace operators."""
+    params = params or EdgeFilterParams()
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image,
+        lambda p: ops.edge_filter(
+            p, method=params.method, ksize=int(params.ksize), absolute=params.absolute
+        ),
+    )
+
+
+class RidgeFilterParams(BaseModel):
+    """Parameters of ridge_filter."""
+
+    method: Literal["frangi", "meijering", "sato", "hessian"] = Field(
+        "frangi", description="Vessel/neurite/rod ridgeness filter"
+    )
+    sigma_min: float = Field(1.0, gt=0.1, le=20.0, description="Minimum scale sigma (px)")
+    sigma_max: float = Field(4.0, gt=0.2, le=40.0, description="Maximum scale sigma (px)")
+    sigma_step: float = Field(1.0, gt=0.1, le=10.0, description="Scale step (px)")
+    black_ridges: bool = Field(
+        True, description="Detect dark ridges (True for phase bacteria; False for fluorescence)"
+    )
+
+
+_RIDGE_DISPATCH: dict[str, Callable[..., np.ndarray]] = {
+    "frangi": filters.frangi,
+    "meijering": filters.meijering,
+    "sato": filters.sato,
+    "hessian": filters.hessian,
+}
+
+
+def ridge_filter(
+    image: np.ndarray, params: RidgeFilterParams | None = None
+) -> np.ndarray:
+    """Enhance tubular/rod cell structures with Hessian ridgeness filters."""
+    params = params or RidgeFilterParams()
+    s_min = float(params.sigma_min)
+    s_max = max(float(params.sigma_max), s_min)
+    sigmas = np.arange(s_min, s_max + 1e-6, max(float(params.sigma_step), 0.1))
+    fn = _RIDGE_DISPATCH[params.method]
+    return _apply_2d_or_stack(
+        image, lambda p: fn(p, sigmas=sigmas, black_ridges=params.black_ridges)
+    )
+
+
+class ContrastEnhanceParams(BaseModel):
+    """Parameters of contrast_enhance."""
+
+    method: Literal["clahe", "equalize_hist", "gamma", "log", "sigmoid", "rescale"] = Field(
+        "clahe", description="Contrast adjustment method"
+    )
+    clip_limit: float = Field(0.02, gt=0.0, le=1.0, description="CLAHE clip limit")
+    kernel_size: int = Field(0, ge=0, le=256, description="CLAHE tile size (0 = auto)")
+    gamma: float = Field(1.0, gt=0.0, le=10.0, description="Gamma exponent or log gain")
+    gain: float = Field(10.0, gt=0.0, le=50.0, description="Sigmoid contrast gain")
+    cutoff: float = Field(0.5, ge=0.0, le=1.0, description="Sigmoid cutoff in [0, 1]")
+
+
+def contrast_enhance(
+    image: np.ndarray, params: ContrastEnhanceParams | None = None
+) -> np.ndarray:
+    """Enhance image contrast with CLAHE, histogram equalization, or tone curves."""
+    params = params or ContrastEnhanceParams()
+
+    def _run(plane: np.ndarray) -> np.ndarray:
+        lo, hi = float(plane.min()), float(plane.max())
+        if hi - lo <= _EPS:
+            return np.zeros_like(plane, dtype=np.float32)
+        unit = (plane - lo) / (hi - lo)
+        if params.method == "clahe":
+            ksize = int(params.kernel_size) if params.kernel_size > 0 else None
+            return exposure.equalize_adapthist(
+                unit, kernel_size=ksize, clip_limit=float(params.clip_limit)
+            )
+        if params.method == "equalize_hist":
+            return exposure.equalize_hist(unit)
+        if params.method == "gamma":
+            return exposure.adjust_gamma(unit, gamma=float(params.gamma))
+        if params.method == "log":
+            return exposure.adjust_log(unit, gain=float(params.gamma))
+        if params.method == "sigmoid":
+            return exposure.adjust_sigmoid(
+                unit, cutoff=float(params.cutoff), gain=float(params.gain)
+            )
+        return exposure.rescale_intensity(plane, in_range="image", out_range=(0.0, 1.0))
+
+    return _apply_2d_or_stack(image, _run)
+
+
+class InvertIntensityParams(BaseModel):
+    """Parameters of invert_intensity."""
+
+    mode: Literal["range", "max"] = Field(
+        "range", description="range: (min+max)-I preserves range; max: max-I shifts min to 0"
+    )
+
+
+def invert_intensity(
+    image: np.ndarray, params: InvertIntensityParams | None = None
+) -> np.ndarray:
+    """Flip image polarity (e.g., dark phase cells <-> bright objects)."""
+    params = params or InvertIntensityParams()
+
+    def _run(plane: np.ndarray) -> np.ndarray:
+        if params.mode == "max":
+            return float(plane.max()) - plane
+        return float(plane.max() + plane.min()) - plane
+
+    return _apply_2d_or_stack(image, _run)
+
+
+class GrayMorphParams(BaseModel):
+    """Parameters of morph_filter (grayscale mathematical morphology)."""
+
+    operation: Literal[
+        "erosion",
+        "dilation",
+        "opening",
+        "closing",
+        "white_tophat",
+        "black_tophat",
+        "gradient",
+        "reconstruction_dilate",
+        "reconstruction_erode",
+    ] = Field("opening", description="Grayscale morphological operation")
+    shape: Literal["disk", "square", "diamond", "star"] = Field(
+        "disk", description="Structuring element shape"
+    )
+    radius: int = Field(2, ge=1, le=25, description="Structuring element radius (px)")
+    backend: Literal["auto", "numpy", "torch"] = Field(
+        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    )
+
+
+def morph_filter(
+    image: np.ndarray, params: GrayMorphParams | None = None
+) -> np.ndarray:
+    """Apply grayscale morphology (erosion, dilation, opening, closing, top-hat, gradient, reconstruction)."""
+    params = params or GrayMorphParams()
+    fp = _morphology_footprint(params.shape, int(params.radius))
+    ops = _resolve_ops(params.backend)
+    return _apply_2d_or_stack(
+        image, lambda p: ops.grey_morphology(p, params.operation, fp)
+    )
