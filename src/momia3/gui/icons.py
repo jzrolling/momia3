@@ -52,6 +52,13 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
         painter.setBrush(QColor(color))
         painter.drawRoundedRect(QRectF(4, 3, 2.5, 10), 0.8, 0.8)
         painter.drawRoundedRect(QRectF(9.5, 3, 2.5, 10), 0.8, 0.8)
+    elif kind == "wand":
+        painter.drawLine(3, 13, 11, 5)
+        painter.drawLine(10, 4, 12, 6)
+        painter.drawLine(3, 3, 3, 5)
+        painter.drawLine(2, 4, 4, 4)
+        painter.drawLine(12, 11, 12, 13)
+        painter.drawLine(11, 12, 13, 12)
     elif kind == "popout":
         painter.drawRoundedRect(2, 4, 8, 9, 1, 1)
         painter.drawLine(7, 8, 13, 3)

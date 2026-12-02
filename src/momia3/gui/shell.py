@@ -170,6 +170,8 @@ class _DatasetPanel(_Panel):
 
 
 class _ViewerPanel(_Panel):
+    magic_wand_requested = Signal()
+
     def __init__(self, tokens: Tokens, parent: QWidget | None = None) -> None:
         super().__init__(tokens, parent)
         self.setObjectName("ViewerPanel")
@@ -183,6 +185,12 @@ class _ViewerPanel(_Panel):
         tb.addWidget(self._source_label)
         tb.addWidget(_dim("T · C · Z · Y · X"))
         tb.addStretch(1)
+        self._magic_button = QPushButton("Magic Wand")
+        self._magic_button.setProperty("variant", "ghost")
+        self._magic_button.setIcon(line_icon("wand"))
+        self._magic_button.setIconSize(QSize(16, 16))
+        self._magic_button.clicked.connect(self.magic_wand_requested.emit)
+        tb.addWidget(self._magic_button)
         tb.addWidget(_chip("demo 5D"))
         self._layout.addWidget(toolbar)
         self._placeholder = QLabel("HyperView loads on first show")
@@ -220,7 +228,7 @@ class _InspectorPanel(_Panel):
     def __init__(self, tokens: Tokens, parent: QWidget | None = None) -> None:
         super().__init__(tokens, parent)
         self.setObjectName("InspectorPanel")
-        self.setMinimumWidth(tokens.px(300))
+        self.setMinimumWidth(tokens.px(360))
         self._layout.addWidget(_section("Context"))
         self.tabs = QTabWidget()
         self.tabs.setObjectName("InspectorTabs")
@@ -299,7 +307,7 @@ class MainShell(QWidget):
         initialize_application()
         self.setObjectName("ShellRoot")
         self.setWindowTitle("momia3")
-        self.setMinimumSize(self.tokens.px(1100), self.tokens.px(700))
+        self.setMinimumSize(self.tokens.px(1180), self.tokens.px(720))
         self.setStyleSheet(build_stylesheet(self.tokens))
         self._roi_window = None
         self._roi_session = None
@@ -310,6 +318,7 @@ class MainShell(QWidget):
         self._hyperview_dimensions = None
         self._hyperview_popout = None
         self._splitter_initialized = False
+        self._magic_wand_panel = None
         root = QVBoxLayout(self)
         root.setContentsMargins(self.tokens.space(1.0), self.tokens.space(1.0), self.tokens.space(1.0), self.tokens.space(1.0))
         root.setSpacing(self.tokens.space(0.8))
@@ -328,13 +337,14 @@ class MainShell(QWidget):
         dataset.project.image_selected.connect(self._load_project_image)
         self._dataset_panel = dataset
         viewer = _ViewerPanel(self.tokens)
+        viewer.magic_wand_requested.connect(self._open_magic_wand)
         self._viewer_panel = viewer
         inspector = _InspectorPanel(self.tokens)
         self._inspector = inspector
         splitter.addWidget(dataset)
         splitter.addWidget(viewer)
         splitter.addWidget(inspector)
-        splitter.setSizes([self.tokens.px(260), self.tokens.px(760), self.tokens.px(360)])
+        splitter.setSizes([self.tokens.px(250), self.tokens.px(750), self.tokens.px(440)])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
@@ -463,15 +473,33 @@ class MainShell(QWidget):
         width = self._splitter.width() or self.width()
         if width <= 0:
             return
-        left = min(self.tokens.px(420), max(self.tokens.px(220), int(width * 0.18)))
-        right = min(self.tokens.px(380), max(self.tokens.px(300), int(width * 0.22)))
-        center = max(self.tokens.px(240), width - left - right)
+        left = min(self.tokens.px(340), max(self.tokens.px(220), int(width * 0.17)))
+        right = min(self.tokens.px(520), max(self.tokens.px(380), int(width * 0.29)))
+        center = max(self.tokens.px(360), width - left - right)
         self._splitter.setSizes([left, center, right])
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         QTimer.singleShot(0, self._initialize_splitter)
         QTimer.singleShot(0, self._ensure_hyperview)
+
+    def closeEvent(self, event) -> None:
+        if self._magic_wand_panel is not None:
+            self._magic_wand_panel._mark_disposed()
+        if self._hyperview_popout is not None:
+            self._hyperview_popout.close()
+            self._hyperview_popout = None
+        if self._roi_window is not None:
+            self._roi_window.close()
+        if self._plugin_dialog is not None:
+            self._plugin_dialog.close()
+        hyperview = self._viewer_panel._hyperview
+        if hyperview is not None:
+            try:
+                hyperview.viewer.close()
+            except Exception:
+                pass
+        super().closeEvent(event)
 
     def open_plugins(self) -> None:
         from .plugins import PluginManagerDialog
@@ -483,6 +511,18 @@ class MainShell(QWidget):
         self._plugin_dialog.show()
         self._plugin_dialog.raise_()
         self._plugin_dialog.activateWindow()
+
+    def _open_magic_wand(self) -> None:
+        self._ensure_hyperview()
+        if self._magic_wand_panel is None:
+            from .magic_wand import MagicWandPanel
+
+            self._magic_wand_panel = MagicWandPanel(
+                self._viewer_panel._hyperview.viewer, self.tokens, self
+            )
+            self._inspector.add_tab("Wand", self._magic_wand_panel)
+        self._inspector.tabs.setCurrentWidget(self._magic_wand_panel)
+        self._magic_wand_panel.activate()
 
     def open_roi_manager(self) -> None:
         from .roi_manager import ROIManagerWindow

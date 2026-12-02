@@ -102,7 +102,7 @@ def initialize_application(app: QApplication | None = None) -> None:
 _QSS = Template(
     """
 * { font-size: ${base_size}px; font-family: "${family}"; }
-QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel { background-color: $bg; color: $text; }
+QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel { background-color: $bg; color: $text; }
 QDialog { background-color: $bg; color: $text; }
 QFrame#TopBar { background-color: $surface; border: 1px solid $border; border-radius: ${radius}px; }
 QLabel#BrandMark { background-color: $accent; color: white; border-radius: ${radius}px; font-weight: bold; }
@@ -139,14 +139,21 @@ QPushButton[variant="ghost"] { background-color: transparent; }
 QPushButton[variant="ghost"]:hover { background-color: $alt; }
 QPushButton[variant="primary"]:disabled, QPushButton:disabled { color: $disabled; background-color: $surface; border: none; }
 QPushButton[variant="ghost"]:disabled { background-color: transparent; color: $disabled; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background-color: #2b2b2b; color: $text; border: 1px solid $border; border-radius: ${radius}px; padding: ${input_v}px ${input_h}px; selection-background-color: $accent; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QLargeIntSpinBox { background-color: #2b2b2b; color: $text; border: 1px solid $border; border-radius: ${radius}px; padding: ${input_v}px ${input_h}px; selection-background-color: $accent; }
+QSpinBox QLineEdit, QDoubleSpinBox QLineEdit, QLargeIntSpinBox QLineEdit { background: transparent; color: $text; border: none; }
+QScrollArea { background: transparent; border: none; }
+QScrollArea > QWidget > QWidget, QWidget#WandFormHolder, QWidget#WandFormViewport { background: transparent; }
 QComboBox { padding-right: 22px; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border: none; background: transparent; }
 QComboBox::down-arrow { image: url("${chevron}"); width: 10px; height: 6px; }
 QComboBox QAbstractItemView { background-color: $surface; color: $text; border: 1px solid $border; outline: 0; selection-background-color: $accent; selection-color: #ffffff; }
 QComboBox QAbstractItemView::item { min-height: 22px; padding: 3px 8px; }
 QComboBox:disabled { color: $disabled; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: $accent; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLargeIntSpinBox:focus { border-color: $accent; }
+QCheckBox { color: $text; background: transparent; spacing: 6px; }
+QCheckBox:disabled { color: $disabled; }
+QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid $strong; border-radius: 3px; background-color: #2b2b2b; }
+QCheckBox::indicator:checked { background-color: $accent; border-color: $accent; }
 QToolButton { background: transparent; border: none; padding: 1px; }
 QToolButton:hover { background-color: $alt; border-radius: ${radius}px; }
 QToolButton::menu-indicator { image: none; }

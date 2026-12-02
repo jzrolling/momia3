@@ -55,3 +55,10 @@ right-side QTabWidget should be split into those regions.
 - Ghost/transparent buttons are reserved for low-emphasis toolbar text.
 - Focus is the only state that may draw an accent outline, for keyboard accessibility.
 - Do not introduce embossed or beveled dropdown/drop-down controls.
+
+## Qt form styling pitfalls
+
+- Replacing the widget inside a `QScrollArea` creates a fresh `QWidget` with the system palette. Set its stylesheet and the viewport background to transparent; do not assume the parent panel's background is inherited.
+- magicgui integer widgets use `QLargeIntSpinBox`, not plain `QSpinBox`; add an explicit QSS selector or they render with the light native background.
+- For dense parameter panels use a compact `QFormLayout` with fixed label and field widths. The magicgui vertical container spreads fields across the available height and produces large gaps.
+- After changing a dynamically rebuilt form, take a screenshot or widget grab before calling the layout finished; QSS and geometry issues are not visible in value-level tests.
