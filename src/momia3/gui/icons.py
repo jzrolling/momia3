@@ -23,6 +23,10 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
     if kind == "plus":
         painter.drawLine(size // 2, 3, size // 2, size - 3)
         painter.drawLine(3, size // 2, size - 3, size // 2)
+    elif kind == "save":
+        painter.drawRect(QRectF(2.5, 2.5, size - 5, size - 5))
+        painter.drawRect(QRectF(5, 2.5, size - 10, 4.5))
+        painter.drawRect(QRectF(4.5, size - 6.5, size - 9, 4))
     elif kind == "minus":
         painter.drawLine(3, size // 2, size - 3, size // 2)
     elif kind == "undo":
@@ -186,6 +190,39 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
             painter.setBrush(QColor(hx))
             painter.drawEllipse(QRectF(px - 1.15, py - 1.15, 2.3, 2.3))
         painter.restore()
+    elif kind == "layers":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        top = QPainterPath()
+        top.moveTo(8.0, 2.5)
+        top.lineTo(13.5, 5.5)
+        top.lineTo(8.0, 8.5)
+        top.lineTo(2.5, 5.5)
+        top.closeSubpath()
+        painter.drawPath(top)
+        painter.drawLine(QLineF(2.5, 8.5, 8.0, 11.5))
+        painter.drawLine(QLineF(8.0, 11.5, 13.5, 8.5))
+        painter.drawLine(QLineF(2.5, 11.2, 8.0, 14.0))
+        painter.drawLine(QLineF(8.0, 14.0, 13.5, 11.2))
+        painter.restore()
+    elif kind == "steps":
+        painter.save()
+        painter.scale(size / 16.0, size / 16.0)
+        painter.drawRoundedRect(QRectF(2.2, 3.0, 4.2, 4.2), 1.0, 1.0)
+        painter.drawRoundedRect(QRectF(9.6, 8.8, 4.2, 4.2), 1.0, 1.0)
+        path = QPainterPath()
+        path.moveTo(6.4, 5.1)
+        path.cubicTo(8.5, 5.1, 7.5, 10.9, 9.6, 10.9)
+        painter.drawPath(path)
+        painter.restore()
+    elif kind == "sidebar":
+        painter.drawRoundedRect(QRectF(2.2, 2.8, 11.6, 10.4), 1.5, 1.5)
+        painter.drawLine(QLineF(9.6, 3.0, 9.6, 13.0))
+    elif kind == "map":
+        painter.drawRoundedRect(QRectF(2.2, 2.6, 4.8, 4.8), 1.0, 1.0)
+        painter.drawRoundedRect(QRectF(9.0, 2.6, 4.8, 4.8), 1.0, 1.0)
+        painter.drawRoundedRect(QRectF(2.2, 8.6, 4.8, 4.8), 1.0, 1.0)
+        painter.drawRoundedRect(QRectF(9.0, 8.6, 4.8, 4.8), 1.0, 1.0)
     else:  # image
         painter.drawRoundedRect(2, 3, 12, 10, 2, 2)
         painter.drawEllipse(5, 5, 2, 2)

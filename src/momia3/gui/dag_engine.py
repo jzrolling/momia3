@@ -22,8 +22,8 @@ from typing import Any, Literal
 import numpy as np
 import polars as pl
 from pydantic import BaseModel, Field
-from qtpy.QtCore import QObject, QRunnable, Signal
-from qtpy.QtGui import QImage
+from qtpy.QtCore import QObject, QPointF, QRunnable, Signal
+from qtpy.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from skimage.measure import label as cc_label
 
 from momia3.ops import measure as measure_ops
@@ -471,6 +471,8 @@ def _estimate_bytes(obj: Any) -> int:
         return max(1024, int(obj.estimated_size()))
     if isinstance(obj, list):
         return max(256, len(obj) * 128)
+    if isinstance(obj, Mapping):
+        return max(512, len(obj) * 512)
     return 1024
 
 
@@ -576,6 +578,43 @@ def render_micro_thumbnail(
             fg = lbl > 0
             idx = (lbl[fg] % (len(_LABEL_PALETTE) - 1)) + 1
             rgb[fg] = _LABEL_PALETTE[idx]
+    elif kind in ("outlines", "midlines") and isinstance(data, list) and len(data) > 0:
+        # Compute normalized thumbnail aspect matching the shapes' bounding box
+        pts_all = [np.asarray(poly, dtype=float) for poly in data if len(poly) >= 2]
+        if not pts_all:
+            tw, th = min(max_w, 96), min(max_h, 54)
+            rgb = np.full((th, tw, 3), 20, dtype=np.uint8)
+            qimg = QImage(rgb.data, tw, th, tw * 3, QImage.Format_RGB888)
+            return qimg.copy()
+        stacked = np.vstack(pts_all)
+        y_min, x_min = float(stacked[:, 0].min()), float(stacked[:, 1].min())
+        y_span = max(1.0, float(stacked[:, 0].max()) - y_min)
+        x_span = max(1.0, float(stacked[:, 1].max()) - x_min)
+        scale = min((max_w - 8) / x_span, (max_h - 8) / y_span)
+        tw = max(32, min(max_w, int(round(x_span * scale)) + 8))
+        th = max(24, min(max_h, int(round(y_span * scale)) + 8))
+        img = QImage(tw, th, QImage.Format_RGB888)
+        img.fill(QColor(20, 20, 20))
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        color = QColor("#4caf50") if kind == "outlines" else QColor("#8bc34a")
+        painter.setPen(QPen(color, 1.25))
+        for poly in pts_all[:120]:
+            qpoly = QPolygonF(
+                [
+                    QPointF(
+                        float(px - x_min) * scale + 4.0,
+                        float(py - y_min) * scale + 4.0,
+                    )
+                    for py, px in poly
+                ]
+            )
+            if kind == "outlines":
+                painter.drawPolygon(qpoly)
+            else:
+                painter.drawPolyline(qpoly)
+        painter.end()
+        return img
     elif kind == "points" and isinstance(data, np.ndarray) and len(data) > 0:
         tw, th = min(max_w, 96), min(max_h, 54)
         rgb = np.full((th, tw, 3), 20, dtype=np.uint8)
@@ -667,6 +706,29 @@ def _extract_source_slice(
     return np.ascontiguousarray(arr[y0:y1, x0:x1], dtype=np.float32)
 
 
+def _wire_to_display(
+    out_kind: PortType,
+    wire_val: Any,
+    y0: int,
+    x0: int,
+    bounds: tuple[int, int, int, int],
+) -> tuple[Any, str | None]:
+    """Convert canonical wire output into display-ready Napari shapes/summary."""
+    if out_kind == "outlines":
+        if isinstance(wire_val, Mapping):
+            shapes = _outlines_to_shapes(wire_val, y0, x0, bounds)
+        else:
+            shapes = list(wire_val) if isinstance(wire_val, (list, tuple)) else []
+        return shapes, f"{len(shapes)} outlines"
+    if out_kind == "midlines":
+        if isinstance(wire_val, Mapping):
+            paths = _midlines_to_shapes(wire_val, y0, x0, bounds)
+        else:
+            paths = list(wire_val) if isinstance(wire_val, (list, tuple)) else []
+        return paths, f"{len(paths)} branches"
+    return wire_val, None
+
+
 def execute_dag(
     workflow: DagWorkflow,
     sources: Mapping[str, np.ndarray],
@@ -677,6 +739,7 @@ def execute_dag(
     context_key: str = "",
     focused_node_id: str | None = None,
     is_full_frame: bool = False,
+    allow_full_frame_cache: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     tolerate_incomplete: bool = True,
 ) -> DagExecutionResult:
@@ -696,7 +759,9 @@ def execute_dag(
     # Retain only ROI-bound outputs or the focused node in memory; free intermediates eagerly in full-frame runs
     y0, y1, x0, x1 = bounds
     focus_id = focused_node_id or workflow.active_node or (order[-1] if order else None)
-    work_cache = cache if (cache is not None and not is_full_frame) else None
+    work_cache = (
+        cache if (cache is not None and (not is_full_frame or allow_full_frame_cache)) else None
+    )
     if work_cache is not None:
         work_cache.prune_to(set(order))
 
@@ -768,20 +833,34 @@ def execute_dag(
                     raise ValueError(f"Bypassed node {nid!r} has no connected input.")
                 val = live_values[first_edge.src_node]
                 out_kind = node_kinds[first_edge.src_node]
+                display_val, _ = _wire_to_display(out_kind, val, y0, x0, bounds)
                 elapsed_ms = 0.0
                 summary = "bypassed"
             elif was_cached:
                 val = cached_val
                 out_kind = desc.outputs[0].kind
                 elapsed_ms = 0.0
-                summary = "cached"
-                if isinstance(val, pl.DataFrame):
+                display_val, cached_sum = _wire_to_display(out_kind, val, y0, x0, bounds)
+                if cached_sum:
+                    summary = cached_sum
+                elif isinstance(val, pl.DataFrame):
                     cells_df = val
                     latest_cells = val
-                    summary = f"{val.height} cells (cached)"
+                    summary = f"{val.height} cells"
+                elif out_kind == "image" and isinstance(val, np.ndarray) and val.ndim >= 2:
+                    summary = f"{val.shape[-1]}×{val.shape[-2]}"
+                elif out_kind == "mask" and isinstance(val, np.ndarray):
+                    summary = f"{int(np.count_nonzero(val))} px"
+                elif out_kind == "labels" and isinstance(val, np.ndarray):
+                    summary = f"{int(np.count_nonzero(np.unique(val)))} cells"
+                elif out_kind == "points" and isinstance(val, np.ndarray):
+                    summary = f"{len(val)} pts"
+                else:
+                    summary = "cached"
             elif node.op == "gui.channel_source":
                 p = ChannelSourceParams.model_validate(node.params)
                 val = _extract_source_slice(sources, p.channel, bounds, p.z_project)
+                display_val = val
                 out_kind = "image"
                 latest_image_ref = val
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -824,6 +903,7 @@ def execute_dag(
                     )
                 )
                 val = cells_df
+                display_val = val
                 out_kind = "table"
                 latest_cells = cells_df
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -923,33 +1003,39 @@ def execute_dag(
 
                 if out_kind == "image":
                     val = np.asarray(raw_out, dtype=np.float32)
+                    display_val = val
                     latest_image_ref = val
                     summary = f"{val.shape[1]}×{val.shape[0]}"
                 elif out_kind == "mask":
                     val = np.asarray(raw_out) != 0
+                    display_val = val
                     summary = f"{int(np.count_nonzero(val))} px"
                 elif out_kind == "labels":
                     arr = np.asarray(raw_out)
                     val = arr if np.issubdtype(arr.dtype, np.integer) else arr.astype(np.int32)
+                    display_val = val
                     n_inst = int(np.count_nonzero(np.unique(val)))
                     summary = f"{n_inst} cells"
                 elif out_kind == "points":
                     val = _filter_points_in_bounds(np.asarray(raw_out), y0, x0, bounds)
+                    display_val = val
                     summary = f"{len(val)} pts"
-                elif out_kind == "outlines":
-                    val = _outlines_to_shapes(raw_out, y0, x0, bounds)
-                    summary = f"{len(val)} outlines"
-                elif out_kind == "midlines":
-                    val = _midlines_to_shapes(raw_out, y0, x0, bounds)
-                    summary = f"{len(val)} branches"
+                elif out_kind in ("outlines", "midlines"):
+                    # Keep canonical JSON dict in wire/cache for downstream ops;
+                    # materialize Napari-shifted shape polylines for preview/thumbnail.
+                    val = raw_out
+                    display_val, shape_sum = _wire_to_display(out_kind, val, y0, x0, bounds)
+                    summary = shape_sum or ""
                 elif out_kind == "table":
                     val = _to_polars(raw_out)
+                    display_val = val
                     cells_df = val
                     latest_cells = val
                     summary = f"{val.height} cells"
                 else:  # metrics
                     m_sum, m_details = _summarize_metrics(node.op, raw_out)
                     val = m_details
+                    display_val = val
                     node_metrics = [{"op": node.op, "summary": m_sum, "details": m_details}]
                     all_metrics.extend(node_metrics)
                     summary = m_sum
@@ -959,7 +1045,7 @@ def execute_dag(
 
             node_kinds[nid] = out_kind
             live_values[nid] = val
-            thumb = render_micro_thumbnail(out_kind, val)
+            thumb = render_micro_thumbnail(out_kind, display_val)
 
             # Retain array data for focused node, or all nodes in ROI mode (small <= 512x512).
             # In full-frame mode, drop non-focused buffers to enforce strict memory bounds.
@@ -968,7 +1054,7 @@ def execute_dag(
                 node_id=nid,
                 op=node.op,
                 kind=out_kind,
-                data=val if keep_data else None,
+                data=display_val if keep_data else None,
                 thumbnail=thumb,
                 elapsed_ms=elapsed_ms,
                 summary=summary,
@@ -1153,6 +1239,7 @@ class DagWorker(QRunnable):
         focused_node_id: str | None,
         is_full_frame: bool,
         cancel_check: Callable[[], bool],
+        allow_full_frame_cache: bool = False,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -1165,6 +1252,7 @@ class DagWorker(QRunnable):
         self.context_key = context_key
         self.focused_node_id = focused_node_id
         self.is_full_frame = is_full_frame
+        self.allow_full_frame_cache = bool(allow_full_frame_cache)
         self.cancel_check = cancel_check
         self.signals = _DagWorkerSignals()
 
@@ -1179,6 +1267,7 @@ class DagWorker(QRunnable):
                 context_key=self.context_key,
                 focused_node_id=self.focused_node_id,
                 is_full_frame=self.is_full_frame,
+                allow_full_frame_cache=self.allow_full_frame_cache,
                 cancel_check=self.cancel_check,
             )
             self.signals.finished.emit(self.request_id, res, "", self.is_full_frame)

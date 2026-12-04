@@ -657,3 +657,128 @@ def test_workflow_floating_cache_json_icon_and_channel_settings_compositor():
         dag.dispose()
         dag.close()
         QThreadPool.globalInstance().waitForDone(5000)
+
+
+def test_dag_outlines_to_midlines_and_cache_preserve_wire_dicts():
+    """extract_outlines -> extract_midlines -> fill_cells_midline keeps canonical dicts in cache/wires."""
+    _app()
+    from skimage.draw import ellipse
+
+    img = np.full((120, 120), 100.0, dtype=np.float32)
+    rr, cc = ellipse(60, 60, 5, 16, shape=img.shape)
+    img[rr, cc] = 20.0
+    sources = {"Phase": img}
+    catalog = build_dag_catalog()
+
+    wf = DagWorkflow(
+        name="outlines_midlines",
+        nodes=[
+            DagNodeSpec("src", "gui.channel_source", "Phase", {"channel": "Phase", "z_project": "slice"}),
+            DagNodeSpec(
+                "thresh",
+                "segment.threshold_segment",
+                "thresh",
+                {"method": "isodata", "dark_foreground": True, "min_size": 15},
+            ),
+            DagNodeSpec("declump", "segment.declump", "declump", {"min_distance": 4, "min_cell_size": 15}),
+            DagNodeSpec("outlines", "outline.extract_outlines", "outlines", {}),
+            DagNodeSpec("midlines", "midline.extract_midlines", "midlines", {}),
+            DagNodeSpec("meas", "gui.multi_measure", "measure", {"pixel_microns": 0.065}),
+            DagNodeSpec("fill_m", "midline.fill_cells_midline", "fill_midline", {}),
+        ],
+        edges=[
+            DagEdgeSpec("src", "image", "thresh", "image"),
+            DagEdgeSpec("thresh", "mask", "declump", "mask"),
+            DagEdgeSpec("declump", "labels", "outlines", "labels"),
+            DagEdgeSpec("src", "image", "outlines", "intensity"),
+            DagEdgeSpec("declump", "labels", "midlines", "labels"),
+            DagEdgeSpec("outlines", "outlines", "midlines", "outlines"),
+            DagEdgeSpec("declump", "labels", "meas", "labels"),
+            DagEdgeSpec("meas", "cells", "fill_m", "cells"),
+            DagEdgeSpec("midlines", "midlines", "fill_m", "midlines"),
+        ],
+        active_node="midlines",
+    )
+
+    cache = BoundedDagCache()
+    # Pass 1 (uncached): must produce outlines shapes, midline branches, and filled cells
+    res1 = execute_dag(
+        wf,
+        sources,
+        bounds=(10, 110, 10, 110),
+        catalog=catalog,
+        cache=cache,
+        tolerate_incomplete=False,
+    )
+    out_out = res1.node_outputs["outlines"]
+    mid_out = res1.node_outputs["midlines"]
+    assert isinstance(out_out.data, list) and len(out_out.data) >= 1
+    assert isinstance(mid_out.data, list) and len(mid_out.data) >= 1
+    assert "outlines" in out_out.summary and not mid_out.summary.startswith("err:")
+    assert res1.node_outputs["fill_m"].cells_table is not None
+    assert res1.node_outputs["fill_m"].cells_table["length_um"].null_count() == 0
+
+    # Thumbnails for outlines & midlines should render visible vector strokes (not flat dark blank)
+    qimg_out = out_out.thumbnail
+    qimg_mid = mid_out.thumbnail
+    assert qimg_out is not None and qimg_mid is not None
+    ptr_out = np.frombuffer(bytes(qimg_out.constBits().asarray(qimg_out.sizeInBytes())), dtype=np.uint8)
+    ptr_mid = np.frombuffer(bytes(qimg_mid.constBits().asarray(qimg_mid.sizeInBytes())), dtype=np.uint8)
+    assert int(ptr_out.max()) > 40
+    assert int(ptr_mid.max()) > 40
+
+    # Pass 2 (cache hit): wire values from BoundedDagCache must still work downstream
+    res2 = execute_dag(
+        wf,
+        sources,
+        bounds=(10, 110, 10, 110),
+        catalog=catalog,
+        cache=cache,
+        tolerate_incomplete=False,
+    )
+    assert res2.node_outputs["outlines"].cached is True
+    assert res2.node_outputs["midlines"].cached is True
+    assert isinstance(res2.node_outputs["outlines"].data, list) and len(res2.node_outputs["outlines"].data) >= 1
+    assert isinstance(res2.node_outputs["midlines"].data, list) and len(res2.node_outputs["midlines"].data) >= 1
+
+
+def test_apply_frame_then_select_declump_overlays_multilabel_on_canvas():
+    """After Apply Frame while another node is focused, clicking declump overlays full-frame Labels."""
+    _app()
+    vol = demo_volume()
+    viewer = _FakeViewer()
+    viewer.add_image(vol[:, 0, 0], name="Phase")
+    viewer.add_image(vol[:, 1, 0], name="Fluorescence")
+
+    dag = WorkflowDagPanel(viewer)
+    try:
+        # Focus downstream multi_measure node before clicking Apply Frame
+        dag.workflow.active_node = "measure"
+        dag.graph_view.load_workflow(dag.workflow)
+
+        dag.run_workflow(full_frame=True)
+        QThreadPool.globalInstance().waitForDone(5000)
+        QApplication.processEvents()
+        assert dag._last_result is not None
+        assert dag._last_was_full_frame is True
+        # Off-focus declump was evicted during full-frame run
+        assert dag._last_result.node_outputs["declump"].data is None
+
+        # User clicks declump node -> must re-resolve in full-frame scope (via cache) & overlay Labels
+        dag.graph_view._on_node_clicked("declump")
+        QThreadPool.globalInstance().waitForDone(5000)
+        QApplication.processEvents()
+
+        assert dag.workflow.active_node == "declump"
+        assert dag._last_was_full_frame is True
+        declump_out = dag._last_result.node_outputs["declump"]
+        assert declump_out.data is not None
+        assert declump_out.data.shape == vol.shape[-2:]
+        assert dag._preview_layer is not None
+        assert dag._preview_layer.name == f"{DAG_PREVIEW_LAYER}:declump"
+        assert tuple(dag._preview_layer.translate) == (0, 0)
+        assert dag._preview_layer.data.shape == vol.shape[-2:]
+    finally:
+        dag.dispose()
+        dag.close()
+        QThreadPool.globalInstance().waitForDone(5000)

@@ -40,6 +40,7 @@ from momia3.ops import outline as outline_ops
 from momia3.ops import preprocess as preprocess_ops
 from momia3.ops import segment as segment_ops
 from momia3.ops import track as track_ops
+from momia3.ops import track_global as track_global_ops
 from momia3.pipeline.registry import StepContext, register
 from momia3.storage.zarr_store import ExperimentStore
 
@@ -441,7 +442,9 @@ def run_cells(
     """Runner of ``measure.cells`` (see registry description)."""
     store_path = Path(inputs["experiment"])
     store = ExperimentStore.open(store_path, mode="r")
-    channel = params.channel or store.channels[0]
+    channel = params.channel or (store.channels[0] if store.channels else "")
+    if params.include_intensity and not channel:
+        raise ValueError("measure.cells: include_intensity=True requires a store channel")
     pixel_microns = params.pixel_microns or store.pixel_microns
     items = [
         (str(store_path), fov_id, t, channel, params.include_intensity, pixel_microns)
@@ -800,6 +803,432 @@ def run_track_link(
     stacks = {fov_id: np.asarray(store.labels(fov_id)[:]) for fov_id in store.fov_ids}
     edges, tracks = track_ops.link_timelapse(stacks, inputs["cells"], params)
     return {"edges": edges, "tracks": tracks}
+
+
+# ---------------------------------------------------------------------------
+# chain step: track.colonies (independent colony tracking, shard = fov)
+# ---------------------------------------------------------------------------
+
+
+@register(
+    "track.colonies",
+    params_model=track_global_ops.ColonyTrackParams,
+    inputs={"experiment": "store"},
+    outputs={"colonies": "table:colonies", "colony_edges": "table:colony_edges"},
+    shard="fov",
+    description=(
+        "Standalone microcolony/cluster tracking directly from binary or instance "
+        "segmentation masks via global HiGHS MILP (supports continue, merge, split, "
+        "gap-closing, and per-colony radial expansion estimation)."
+    ),
+    func=track_global_ops.track_colonies,
+)
+def run_track_colonies(
+    inputs: dict[str, Any], params: track_global_ops.ColonyTrackParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``track.colonies`` (see registry description)."""
+    del ctx
+    import polars as pl
+
+    store_path = Path(inputs["experiment"])
+    store = ExperimentStore.open(store_path, mode="r")
+    col_tables: list[pa.Table] = []
+    edge_tables: list[pa.Table] = []
+    for fov_id in store.fov_ids:
+        stack = np.asarray(store.labels(fov_id)[:])
+        res = track_global_ops.track_colonies(stack, params, fov_id=fov_id)
+        if res.colonies.height > 0:
+            col_tables.append(res.colonies.to_arrow())
+        if res.colony_edges.height > 0:
+            edge_tables.append(res.colony_edges.to_arrow())
+    colonies = (
+        pa.concat_tables(col_tables, promote_options="none")
+        if col_tables
+        else _schema.empty_colonies_table()
+    )
+    colony_edges = (
+        pa.concat_tables(edge_tables, promote_options="none")
+        if edge_tables
+        else _schema.empty_colony_edges_table()
+    )
+    del pl
+    return {"colonies": colonies, "colony_edges": colony_edges}
+
+
+# ---------------------------------------------------------------------------
+# chain step: track.cells_global (global MILP cell tracking, optional colony prior)
+# ---------------------------------------------------------------------------
+
+
+@register(
+    "track.cells_global",
+    params_model=track_global_ops.GlobalCellTrackParams,
+    inputs={
+        "experiment": "store",
+        "cells": "table:cells?",
+        "colonies": "table:colonies?",
+        "colony_edges": "table:colony_edges?",
+    },
+    outputs={
+        "edges": "table:edges",
+        "tracks": "table:tracks",
+        "cells": "table:cells",
+    },
+    shard="fov",
+    description=(
+        "Global HiGHS MILP single-cell tracking with 1-step k-NN neighborhood "
+        "topology consistency and V-snapping-tolerant division scoring. Runs "
+        "independently or optionally coupled with colony motion priors "
+        "(colonies + colony_edges), and reconciles lineage columns onto cells."
+    ),
+    func=track_global_ops.track_cells_global,
+)
+def run_track_cells_global(
+    inputs: dict[str, Any], params: track_global_ops.GlobalCellTrackParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``track.cells_global`` (see registry description)."""
+    del ctx
+    import polars as pl
+
+    store_path = Path(inputs["experiment"])
+    store = ExperimentStore.open(store_path, mode="r")
+    cells_in = inputs.get("cells")
+    cells_pl = (
+        pl.from_arrow(cells_in.combine_chunks())
+        if isinstance(cells_in, pa.Table)
+        else (cells_in if isinstance(cells_in, pl.DataFrame) else None)
+    )
+    col_in = inputs.get("colonies")
+    cedge_in = inputs.get("colony_edges")
+    col_pl = (
+        pl.from_arrow(col_in)
+        if isinstance(col_in, pa.Table)
+        else (col_in if isinstance(col_in, pl.DataFrame) else None)
+    )
+    cedge_pl = (
+        pl.from_arrow(cedge_in)
+        if isinstance(cedge_in, pa.Table)
+        else (cedge_in if isinstance(cedge_in, pl.DataFrame) else None)
+    )
+
+    edge_tables: list[pa.Table] = []
+    track_tables: list[pa.Table] = []
+    cell_frames: list[pl.DataFrame] = []
+    for fov_id in store.fov_ids:
+        stack = np.asarray(store.labels(fov_id)[:])
+        sub_cells = (
+            cells_pl.filter(pl.col("fov_id") == int(fov_id)).rechunk()
+            if (cells_pl is not None and cells_pl.height > 0)
+            else None
+        )
+        prior = None
+        if col_pl is not None and col_pl.height > 0:
+            sub_col = col_pl.filter(pl.col("fov_id") == int(fov_id))
+            if sub_col.height > 0:
+                sub_cedge = (
+                    cedge_pl
+                    if cedge_pl is not None
+                    else pl.from_arrow(_schema.empty_colony_edges_table())
+                )
+                cmasks = track_global_ops.extract_colony_masks(stack)
+                prior = track_global_ops.ColonyTrackResult(
+                    colonies=sub_col,
+                    colony_edges=sub_cedge,
+                    colony_masks=cmasks,
+                )
+        res = track_global_ops.track_cells_global(
+            stack,
+            sub_cells,
+            params,
+            fov_id=fov_id,
+            colony_prior=prior,
+        )
+        if res.edges.height > 0:
+            edge_tables.append(res.edges.to_arrow())
+        if res.tracks.height > 0:
+            track_tables.append(res.tracks.to_arrow())
+        if res.cells.height > 0:
+            cell_frames.append(res.cells)
+
+    edges = (
+        pa.concat_tables(edge_tables, promote_options="none")
+        if edge_tables
+        else _schema.empty_edges_table()
+    )
+    tracks = (
+        pa.concat_tables(track_tables, promote_options="none")
+        if track_tables
+        else _schema.empty_tracks_table()
+    )
+    cells_out = (
+        _schema.validate_cells(
+            track_global_ops._safe_to_arrow(pl.concat(cell_frames))  # noqa: SLF001
+        )
+        if cell_frames
+        else _schema.empty_cells_table()
+    )
+    return {"edges": edges, "tracks": tracks, "cells": cells_out}
+
+
+# ---------------------------------------------------------------------------
+# chain step: track.reconcile (backfill lineage columns onto cells)
+# ---------------------------------------------------------------------------
+
+
+class ReconcileParams(BaseModel):
+    """``track.reconcile`` step parameters (no tuning knobs required)."""
+
+
+@register(
+    "track.reconcile",
+    params_model=ReconcileParams,
+    inputs={
+        "cells": "table:cells",
+        "edges": "table:edges",
+        "tracks": "table:tracks",
+    },
+    outputs={"cells": "table:cells"},
+    shard=None,
+    description=(
+        "Backfill canonical track_id, parent_track, generation, cell_age, "
+        "birth_frame, division_frame, and clonal_root_id onto a cells table."
+    ),
+    func=track_global_ops.reconcile_cells_tracking,
+)
+def run_track_reconcile(
+    inputs: dict[str, Any], params: ReconcileParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``track.reconcile`` (see registry description)."""
+    del params, ctx
+    reconciled = track_global_ops.reconcile_cells_tracking(
+        inputs["cells"], inputs["edges"], inputs["tracks"]
+    )
+    return {"cells": reconciled.to_arrow()}
+
+
+# ---------------------------------------------------------------------------
+# P0: Project-native pipeline steps (project.open, project.segment_threshold,
+#     project.persist_tables)
+# ---------------------------------------------------------------------------
+
+
+class ProjectOpenParams(BaseModel):
+    """``project.open`` step parameters."""
+
+    path: str | None = Field(
+        None,
+        description="Optional path to a .momia3 Project directory; None uses pipeline/run project.",
+    )
+
+
+@register(
+    "project.open",
+    params_model=ProjectOpenParams,
+    inputs={},
+    outputs={"experiment": "store"},
+    shard=None,
+    description=(
+        "Open a momia3.Project and expose its derived.zarr ExperimentStore to "
+        "downstream measure/outline/midline/track steps without copying raw images."
+    ),
+    func=None,
+)
+def run_project_open(
+    inputs: dict[str, Any], params: ProjectOpenParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``project.open``."""
+    del inputs
+    from momia3.project import Project
+
+    if params.path:
+        proj = Project.open(params.path)
+    else:
+        proj = ctx.open_project()
+    # Ensure derived.zarr exists
+    _ = proj.store
+    return {"experiment": proj.derived_zarr_path}
+
+
+class ProjectSegmentThresholdParams(segment_ops.ThresholdParams):
+    """``project.segment_threshold`` step parameters."""
+
+    channel: str | None = Field(
+        None, description="Channel to segment; None uses the Project's first/segmentation channel."
+    )
+    fov_ids: list[int] | None = Field(
+        None, description="Subset of FOV IDs to segment; None processes all included FOVs."
+    )
+    apply_basic: bool = Field(True, description="Replay saved BaSiC calibration on-the-fly.")
+    apply_drift: bool = Field(True, description="Replay saved drift calibration on-the-fly.")
+    apply_picasso: bool = Field(True, description="Replay saved PICASSO unmixing on-the-fly.")
+
+
+def _project_segment_fov_shard(
+    args: tuple[str, int, str | None, dict[str, Any], bool, bool, bool],
+) -> tuple[int, int]:
+    """Stream one FOV from read-only raw root -> replay calibrations -> write compressed labels."""
+    from momia3.project import Project
+
+    project_path, fov_id, channel, thresh_dict, apply_basic, apply_drift, apply_picasso = args
+    proj = Project.open(project_path)
+    row = proj._fov_row(fov_id)  # noqa: SLF001
+    n_t = max(1, int(row.get("n_frames") or 1))
+    ch = channel or (proj.channels[0] if proj.channels else None)
+    seg_params = segment_ops.ThresholdParams(**thresh_dict)
+    frames: list[np.ndarray] = []
+    max_lbl = 0
+    for t in range(n_t):
+        img = proj.get_calibrated_frame(
+            fov_id,
+            ch,
+            t=t,
+            apply_basic=apply_basic,
+            apply_drift=apply_drift,
+            apply_picasso=apply_picasso,
+        )
+        norm = _normalized_frame(img)
+        mask = segment_ops.threshold_segment(norm, seg_params)
+        lab = ski_measure.label(mask).astype(np.uint32)
+        if lab.size:
+            max_lbl = max(max_lbl, int(lab.max()))
+        frames.append(lab)
+    stack = np.stack(frames, axis=0)
+    proj.write_labels(fov_id, stack)
+    return fov_id, max_lbl
+
+
+@register(
+    "project.segment_threshold",
+    params_model=ProjectSegmentThresholdParams,
+    inputs={},
+    outputs={"experiment": "store", "summary": "json"},
+    shard="fov",
+    description=(
+        "Stream read-only raw FOVs from the active momia3.Project, replay saved "
+        "calibrations in RAM, threshold-segment, and persist Zstd-5 adaptive "
+        "compressed labels into derived.zarr."
+    ),
+    func=None,
+)
+def run_project_segment_threshold(
+    inputs: dict[str, Any], params: ProjectSegmentThresholdParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``project.segment_threshold``."""
+    del inputs
+    proj = ctx.open_project()
+    fov_df = proj.fovs
+    if params.fov_ids is not None:
+        target_fovs = [int(f) for f in params.fov_ids]
+    else:
+        target_fovs = [
+            int(row["fov_id"])
+            for row in fov_df.select(["fov_id", "include"]).iter_rows(named=True)
+            if row["include"]
+        ]
+    thresh_dict = {
+        k: v
+        for k, v in params.model_dump(mode="json").items()
+        if k not in {"channel", "fov_ids", "apply_basic", "apply_drift", "apply_picasso"}
+    }
+    items = [
+        (
+            str(proj.root),
+            fid,
+            params.channel,
+            thresh_dict,
+            params.apply_basic,
+            params.apply_drift,
+            params.apply_picasso,
+        )
+        for fid in target_fovs
+    ]
+    results = ctx.map_shards(_project_segment_fov_shard, items)
+    return {
+        "experiment": proj.derived_zarr_path,
+        "summary": {
+            "n_fovs": len(results),
+            "max_labels_by_fov": {str(fid): mx for fid, mx in results},
+        },
+    }
+
+
+class ProjectPersistTablesParams(BaseModel):
+    """``project.persist_tables`` step parameters."""
+
+    partition_prefix: str = Field(
+        "fov", description="Prefix used when partitioning tables by fov_id."
+    )
+
+
+@register(
+    "project.persist_tables",
+    params_model=ProjectPersistTablesParams,
+    inputs={
+        "cells": "table:cells?",
+        "edges": "table:edges?",
+        "tracks": "table:tracks?",
+        "colonies": "table:colonies?",
+        "colony_edges": "table:colony_edges?",
+    },
+    outputs={"summary": "json"},
+    shard=None,
+    description=(
+        "Atomically persist canonical pipeline tables (cells, edges, tracks, "
+        "colonies, colony_edges) into the active momia3.Project's partitioned "
+        "tables/ directory."
+    ),
+    func=None,
+)
+def run_project_persist_tables(
+    inputs: dict[str, Any], params: ProjectPersistTablesParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``project.persist_tables``."""
+    import polars as pl
+
+    proj = ctx.open_project()
+    written: dict[str, int] = {}
+
+    def _to_pl(val: Any) -> pl.DataFrame:
+        return pl.from_arrow(val) if isinstance(val, pa.Table) else val
+
+    for kind in ("cells", "edges", "tracks", "colonies", "colony_edges"):
+        tbl = inputs.get(kind)
+        if tbl is None:
+            continue
+        df = _to_pl(tbl)
+        if df.height == 0:
+            written[kind] = 0
+            continue
+        writer = getattr(proj, f"write_{kind}")
+        if "fov_id" in df.columns:
+            fov_ids = sorted(int(x) for x in df["fov_id"].unique().to_list())
+            for fid in fov_ids:
+                sub = df.filter(pl.col("fov_id") == fid)
+                pkey = f"{params.partition_prefix}_{fid:04d}"
+                if kind == "cells":
+                    chans = _infer_channels_from_df(sub)
+                    writer(sub, partition_key=pkey, channels=chans)
+                else:
+                    writer(sub, partition_key=pkey)
+            written[kind] = len(fov_ids)
+        else:
+            pkey = f"{params.partition_prefix}_all"
+            writer(df, partition_key=pkey)
+            written[kind] = 1
+    return {"summary": {"written_shards": written}}
+
+
+def _infer_channels_from_df(df: Any) -> tuple[str, ...]:
+    """Infer intensity channel names from a cells Polars DataFrame."""
+    names = set(df.columns)
+    channels: set[str] = set()
+    for col in names:
+        if not col.endswith("_mean"):
+            continue
+        ch = col[: -len("_mean")]
+        if all(f"{ch}_{s}" in names for s in ("max", "min", "std", "p25", "p75", "integrated")):
+            channels.add(ch)
+    return tuple(sorted(channels))
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,68 @@
+# `momia3` Development TODO & Roadmap
+
+> Last updated: 2026-12-03
+> Context: Post-`momia3.Project` core + GUI `ProjectSidebar` integration.
+
+---
+
+## Completed Foundation
+- [x] **Multi-format Lazy IO & StageMap**: Default `.tif/.tiff/.ome.tif/.zarr` + optional `bioio` (`.nd2/.czi/.lif/...`), multi-scene selector, spatial/grid `StageMapWidget` with async thumbnails, and display-preserving FOV switching.
+- [x] **Historical Workflow Audit**: Surveyed 208 `momia2` notebooks (178 unique) across 8 workflow families — see [momia2_historical_workflows_report.md](momia2_historical_workflows_report.md).
+- [x] **`momia3.Project` Data Layer**: Relocatable read-only raw roots (`${RAW_ROOT}`), `fovs.parquet` metadata registry + external table join (`attach_metadata`), project-level `calibrations/` (`BaSiC`, `PICASSO`, `Drift/Tile`) with on-the-fly replay, Zstd-5 adaptive `uint16`/`uint32` compressed `labels` in `derived.zarr`, and atomic partitioned Parquet tables (`cells/`, `edges/`, `tracks/`, `custom/`).
+- [x] **GUI `ProjectSidebar` Integration**: Dual-mode sidebar supporting both plain image folders (with one-click `Init Project`) and `.momia3` Projects (batch/well FOV tree, `[seg]` badge, `Raw / Calibrated` preview toggle, and automatic `Labels (Project)` overlay).
+
+---
+
+## P0 — Project Pipeline & CLI Integration (Completed)
+- [x] **Wire `momia3.Project` into `pipeline.engine` & `StepContext`**:
+  - `pipeline.json` supports `"project": "my_exp.momia3"` and `engine.run(..., project=...)` with `StepContext.project_path` / `ctx.open_project()`.
+  - Registered Project-native steps (`project.open`, `project.segment_threshold`, `project.persist_tables`) that stream read-only raw FOVs -> replay calibrations in RAM -> write Zstd-5 compressed `labels` to `derived.zarr` -> persist per-FOV partitioned Parquet shards to `tables/`.
+- [x] **CLI `momia3 project` Subcommands**:
+  - `momia3 project create` (link read-only raw directory, register FOVs, attach optional `.csv`/`.xlsx` layout)
+  - `momia3 project info [--json]` & `momia3 project verify` (check raw links, registered FOV files, labeled coverage, shard counts)
+  - `momia3 project run <project_dir> <pipeline.json> --workers N` (headless resumable offline execution)
+- [x] **GUI <-> Project Save-Back**:
+  - `ProjectSidebar` (`save_labels_button`, `save_labels_to_project`, `save_pipeline_to_project`) + `MainShell.save_active_labels_to_project()` persist interactive label edits and DAG workflow JSONs directly back into the active `Project`.
+
+---
+
+## P1 — Cell Tracking, Colony Tracking & Relational Table Completeness (Completed)
+- [x] **Decoupled & Optionally-Coupled Global MILP Tracking (`momia3.ops.track_global`)**:
+  - Exact global flow-conservation MILP solver (`scipy.optimize.milp` / HiGHS) with pluggable `EdgeScorer` protocol (`GeometryGraphScorer` with 1-step k-NN neighborhood topology consistency and V-snapping-tolerant pole-aware division scoring).
+  - Registered pipeline steps: `track.colonies`, `track.cells_global` (independent or optionally coupled with `colonies` + `colony_edges` advection prior), and `track.reconcile`.
+- [x] **Tracking-to-Cells Reconciliation**:
+  - Backfills `track_id`, `parent_track`, `generation`, `cell_age`, `birth_frame`, `division_frame`, `clonal_root_id`, and nullable `spatial_colony_id` directly onto `cells` tables (`reconcile_cells_tracking` / `track.reconcile`).
+- [x] **Colony Tracking Data Model & Operators**:
+  - Canonical `colonies.parquet` and `colony_edges.parquet` schemas (`continue`, `merge`, `split`, `gap`, `appear`, `disappear` + `(dx, dy, radial_scale)`), integrated into `Project` (`write_colonies`, `write_colony_edges`, `scan_colonies`, `scan_colony_edges`) and `pipeline.engine`.
+  - Dual colony identities on `cells`: spatial physical microcolony (`spatial_colony_id`) and lineage-derived clonal root (`clonal_root_id`).
+- [x] **Hierarchical / Multi-Compartment Object Support**:
+  - Optional nullable `parent_key` (uint64) and `object_class` (utf8) columns supported in `cells_schema(include_hierarchy=True)` & `validate_cells()`, plus `assign_parent_objects()` in `momia3.ops.track_global` for arbitrary multi-level hierarchies (Chain -> Cell, Host Cell -> Nucleus -> IB -> IBAG).
+
+---
+
+## P2 — Hot-Pluggable `external/plugin` Operator Framework
+- [ ] **JSON-Declared External Operator Loader** (`momia3.pipeline.plugins` / `registry.py`):
+  - Load project-local (`<project>/plugins/<name>/`) and user-global (`~/.momia3/plugins/`) operators declared via `plugin.json` (`op`, `version`, `entrypoint`, `shard`, `inputs`/`outputs`, JSON-Schema `params`) + pure-Python `.py` runner.
+  - Dynamically synthesize Pydantic parameter models so external ops share identical GUI DAG forms, cache hashing, `to_mcp()` export, and `ProcessPoolExecutor` offline sharding without updating the app.
+  - Record `external_plugins` hashes in `pipeline.json` for strict offline reproducibility.
+
+---
+
+## P3 — High-Value Domain Operators & Downstream Non-Image Analytics
+- [ ] **Remaining High-Priority Image / Geometry Ops from `momia2`**:
+  - Register `basicpy_torch` flatfield fitting as a `calibrate.basic` pipeline step.
+  - Migrate `masked_mosaic_picasso` (spectral unmixing) & multi-channel `drift_corr_global`.
+  - Migrate `InShaDe` (Fourier curvature descriptors) + contour geometry (`Roughness`, `Bending_energy`, `Mirror_symmetry`).
+  - Add **Spot-vs-Donut** local photometry + Hungarian barcode decoding for FISH / puncta workflows.
+  - Add **Demograph + Length-Binned Septal/Polar Localization** operator (with Wilson 95% CI).
+- [ ] **Non-Image Tabular Analytics (built on `Project.scan_cells(with_fov_meta=True)`)**:
+  - QC & outlier filtering (`remove_outliers_batch`), well/condition aggregation (`MEAN/MEDIAN/IQR/CV/SKEW`), batch normalization (`pycombat` / DMSO Robust MAD Z-score), manifold embedding & clustering (`PCA/UMAP/PaCMAP/HDBSCAN`), dose-trajectory `DTW`, and effect-size ranking (`Cohen's d`, `Cliff's delta`, Mann-Whitney U).
+
+---
+
+## P4 — Agent-Native GUI & Microscope Tile-Scan Co-Adaptation
+- [ ] **Constrained In-App Agent + `GuiActionController` + MCP Bridge**:
+  - Let students describe their organism/assay -> Agent inspects `Project.summary()`, proposes a recipe/parameter preset, runs live ROI/FOV verification in GUI, optionally synthesizes a project-local `external/plugin`, and compiles a deterministic `pipeline.json` for offline batch execution.
+  - Optional MCP server wrapping `registry.to_mcp()` + `Project` inspection tools.
+- [ ] **Tile Scan Stitching & Microscope Co-Adaptation**:
+  - Integrate `torch_stitch` / Tile-Graph BFS stitching with `calibrations/alignment/tile_layout.parquet` and `StageMapWidget` live tile-scan navigation.

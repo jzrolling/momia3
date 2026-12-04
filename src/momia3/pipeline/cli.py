@@ -36,6 +36,14 @@ app = typer.Typer(
     add_completion=False,
 )
 
+project_app = typer.Typer(
+    name="project",
+    help="Create, inspect, verify, and run momia3 Projects.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+app.add_typer(project_app, name="project")
+
 
 @app.command("list-ops")
 def list_ops_cmd() -> None:
@@ -139,6 +147,170 @@ def query_cmd(
 
     frame = pl.from_arrow(arrow)
     typer.echo(frame)
+
+
+# ---------------------------------------------------------------------------
+# momia3 project subcommands (P0)
+# ---------------------------------------------------------------------------
+
+
+@project_app.command("create")
+def project_create_cmd(
+    project_dir: Path = typer.Argument(..., help="Target .momia3 project directory."),
+    name: str | None = typer.Option(None, "--name", help="Human-readable project name."),
+    raw_dir: Path | None = typer.Option(
+        None, "--raw-dir", "-r", help="Read-only raw microscopy folder to link and scan."
+    ),
+    raw_root: str = typer.Option(
+        "raw0", "--raw-root", help="Logical root alias for --raw-dir."
+    ),
+    metadata: Path | None = typer.Option(
+        None, "--metadata", "-m", help="Optional CSV/TSV/XLSX metadata table to attach."
+    ),
+    join_on: str = typer.Option(
+        "well", "--join-on", help="Column name used when joining --metadata."
+    ),
+    pixel_microns: float = typer.Option(
+        0.065, "--pixel-microns", min=1e-6, help="Physical pixel size (um/px)."
+    ),
+    time_interval_s: float = typer.Option(
+        60.0, "--time-interval-s", min=1e-6, help="Frame interval (seconds)."
+    ),
+    overwrite: bool = typer.Option(
+        False, "--overwrite", help="Overwrite an existing project directory."
+    ),
+) -> None:
+    """Create a new momia3 Project and optionally link a read-only raw folder."""
+    from momia3.project import Project
+
+    try:
+        proj = Project.create(
+            project_dir,
+            name=name,
+            pixel_microns=pixel_microns,
+            time_interval_s=time_interval_s,
+            overwrite=overwrite,
+        )
+        n_added = 0
+        if raw_dir is not None:
+            proj.register_raw_root(raw_root, raw_dir)
+            added = proj.register_fovs(raw_dir, root_name=raw_root)
+            n_added = int(added.height)
+        if metadata is not None:
+            proj.attach_metadata(metadata, on=join_on)
+    except Exception as exc:
+        typer.secho(f"project create failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+    typer.secho(
+        f"Created project {proj.name!r} at {proj.root} (FOVs registered: {n_added})",
+        fg=typer.colors.GREEN,
+    )
+
+
+@project_app.command("info")
+def project_info_cmd(
+    project_dir: Path = typer.Argument(..., help="Path to .momia3 project directory.", exists=True),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON summary."),
+) -> None:
+    """Display summary information for a momia3 Project."""
+    from momia3.project import Project
+
+    try:
+        proj = Project.open(project_dir, read_only=True)
+        info = proj.summary()
+    except Exception as exc:
+        typer.secho(f"project info failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+    if as_json:
+        typer.echo(json.dumps(info, indent=2))
+        return
+    typer.secho(f"Project: {info['name']} ({info['root']})", fg=typer.colors.CYAN, bold=True)
+    typer.echo(
+        f"  FOVs: {info['n_fovs']} registered, {info['n_labeled_fovs']} labeled | "
+        f"channels: {info['channels']} | {info['pixel_microns']} um/px"
+    )
+    typer.echo(f"  Raw roots: {info['raw_roots']}")
+    typer.echo(f"  Calibrations: {info['calibrations']}")
+    typer.echo(f"  Table shards: {info['table_shards']}")
+    typer.echo(f"  Pipelines: {info['pipelines']}")
+
+
+@project_app.command("verify")
+def project_verify_cmd(
+    project_dir: Path = typer.Argument(..., help="Path to .momia3 project directory.", exists=True),
+) -> None:
+    """Verify raw links, registered FOV files, calibrations, and derived artifacts."""
+    from momia3.project import Project
+
+    try:
+        proj = Project.open(project_dir, read_only=True)
+    except Exception as exc:
+        typer.secho(f"cannot open project: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+    issues: list[str] = []
+    for alias, root_path in proj.raw_roots.items():
+        if not root_path.exists():
+            issues.append(f"raw root {alias!r} missing: {root_path}")
+
+    fov_df = proj.fovs
+    missing_files = 0
+    for row in fov_df.select(["fov_id", "source_uri"]).iter_rows(named=True):
+        try:
+            resolved = proj.resolve_source_uri(str(row["source_uri"]))
+            if not resolved.exists():
+                missing_files += 1
+        except Exception as exc:
+            issues.append(f"fov {row['fov_id']}: cannot resolve URI ({exc})")
+    if missing_files:
+        issues.append(f"{missing_files} registered FOV raw file(s) not found on disk")
+
+    info = proj.summary()
+    if issues:
+        typer.secho(f"Verification FAILED ({len(issues)} issue(s)):", fg=typer.colors.RED, err=True)
+        for msg in issues:
+            typer.secho(f"  - {msg}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    typer.secho(
+        f"OK: {info['n_fovs']} FOV(s) verified, {info['n_labeled_fovs']} labeled, "
+        f"shards={info['table_shards']}",
+        fg=typer.colors.GREEN,
+    )
+
+
+@project_app.command("run")
+def project_run_cmd(
+    project_dir: Path = typer.Argument(..., help="Path to .momia3 project directory.", exists=True),
+    pipeline: Path = typer.Argument(..., help="Pipeline JSON file.", exists=True),
+    workers: int = typer.Option(1, "--workers", "-n", min=1, help="Worker processes."),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the content cache."),
+) -> None:
+    """Execute a pipeline JSON directly against a momia3 Project."""
+    try:
+        result = _engine.run(
+            pipeline,
+            project=project_dir,
+            n_workers=workers,
+            use_cache=not no_cache,
+        )
+    except _engine.PipelineError as exc:
+        typer.secho("project pipeline failed:", fg=typer.colors.RED, err=True)
+        for error in exc.errors:
+            typer.secho(f"  - {error}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+    typer.secho(
+        f"project pipeline {result.name!r} finished -> {result.workspace}",
+        fg=typer.colors.GREEN,
+    )
+    for record in result.steps:
+        typer.echo(
+            f"  {record.step_id:16s} {record.op:26s} {record.status:8s} "
+            f"{record.duration_s:6.2f}s  key={record.cache_key[:12]}"
+        )
+    typer.echo(
+        f"stats: {result.stats['computed']} computed, {result.stats['cached']} cached"
+    )
 
 
 def main() -> None:

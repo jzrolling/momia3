@@ -167,3 +167,84 @@ def test_hyperview_preserve_display_reuses_layers_on_fov_switch(tmp_path: Path):
     assert layer_g.colormap.name == "magenta"
     assert tuple(layer_g.contrast_limits) == (5.0, 42.0)
     assert float(layer_g.data[0, 0, 0].compute()) == 100.0
+
+
+def test_project_sidebar_momia3_project_mode_and_calibration_toggle(tmp_path: Path):
+    import numpy as np
+    import tifffile
+
+    from momia3 import Project
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    img = np.full((2, 32, 32), 120, dtype=np.uint16)
+    tifffile.imwrite(str(raw_dir / "A01.tif"), img, metadata={"axes": "CYX"})
+    tifffile.imwrite(str(raw_dir / "A02.tif"), img, metadata={"axes": "CYX"})
+
+    proj_dir = tmp_path / "screen.momia3"
+    proj = Project.create(proj_dir, name="screen_test", raw_roots={"RAW_ROOT": raw_dir})
+    proj.register_fovs(
+        raw_dir,
+        batch_id="Batch01",
+        metadata_fn=lambda p, _sm: {"well": p.stem},
+    )
+    lab = np.zeros((32, 32), dtype=np.uint16)
+    lab[5:15, 5:15] = 1
+    proj.write_labels(0, lab)
+    proj.save_basic_calibration("Batch01", flatfield=np.ones((2, 32, 32), dtype=np.float32))
+    proj.save_pipeline("seg", {"name": "seg", "steps": []})
+
+    sidebar = ProjectSidebar(proj_dir)
+    assert sidebar.active_project is not None
+    assert sidebar.active_project.name == "screen_test"
+    assert "2 FOVs" in sidebar.path_label.text()
+    assert sidebar.calibrated_checkbox.isChecked() is True
+    assert sidebar.init_project_button.isVisible() is False
+
+    top_labels = [sidebar.tree.topLevelItem(i).text(0) for i in range(sidebar.tree.topLevelItemCount())]
+    assert any(t.startswith("FOVs (2)") for t in top_labels)
+    assert any(t.startswith("Calibrations (1)") for t in top_labels)
+    assert any(t.startswith("Pipelines (1)") for t in top_labels)
+
+    fovs_root = sidebar.tree.topLevelItem(0)
+    batch_node = fovs_root.child(0)
+    assert batch_node.text(0) == "Batch01"
+    fov0_item = batch_node.child(0)
+    assert "[seg]" in fov0_item.text(0)
+
+    emitted = []
+    sidebar.fov_selected.connect(lambda p, fid, cal: emitted.append((p.name, fid, cal)))
+    sidebar._on_clicked(fov0_item, 0)
+    assert emitted == [("screen_test", 0, True)]
+
+    # Toggling calibrated view re-emits for the active FOV
+    sidebar.calibrated_checkbox.setChecked(False)
+    assert emitted[-1] == ("screen_test", 0, False)
+
+
+def test_project_sidebar_init_project_from_plain_folder_and_add_images(tmp_path: Path):
+    import numpy as np
+    import tifffile
+
+    from momia3 import Project
+
+    raw_dir = tmp_path / "experiment_raw"
+    raw_dir.mkdir()
+    img = np.zeros((1, 24, 24), dtype=np.uint16)
+    tifffile.imwrite(str(raw_dir / "fov_0.tif"), img, metadata={"axes": "CYX"})
+
+    sidebar = ProjectSidebar(raw_dir)
+    assert sidebar.active_project is None
+    assert sidebar.init_project_button.isVisible() is True or not sidebar.init_project_button.isHidden()
+
+    created = sidebar.init_project_from_folder(tmp_path / "experiment_raw.momia3", batch_id="B0")
+    assert Project.is_project(created.root)
+    assert sidebar.active_project is not None
+    assert sidebar.active_project.fovs.height == 1
+
+    # Adding another image while in Project mode registers it into fovs.parquet
+    extra = raw_dir / "fov_1.tif"
+    tifffile.imwrite(str(extra), img, metadata={"axes": "CYX"})
+    sidebar.add_images([extra])
+    assert sidebar.active_project.fovs.height == 2
+

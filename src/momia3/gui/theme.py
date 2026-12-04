@@ -1,8 +1,12 @@
-"""Design tokens and QSS for the momia3 GUI shell.
+"""Design tokens, multi-theme presets, and QSS for the momia3 GUI shell.
 
-The palette, Inter typography and 4 px spacing / scale presets are aligned with
-``dummy_microscope_control``.  This module deliberately contains no layout
-logic: the shell composes widgets from :mod:`momia3.gui.shell`.
+Supports three curated dark workstation themes:
+- ``obsidian``: **Obsidian Precision** — cool obsidian slate with tonal
+  elevation and restrained cyan precision accents.
+- ``graphite``: **Studio Graphite** — color-neutral darkroom charcoal engineered
+  to avoid color-cast distortion when inspecting fluorescence LUTs.
+- ``classic``: **Classic Slate** — the original flat dark gray palette (kept
+  as :data:`DARK` for backwards compatibility).
 """
 
 from __future__ import annotations
@@ -11,15 +15,21 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from string import Template
 
-from qtpy.QtGui import QFont, QFontDatabase
+from qtpy.QtGui import QColor, QFont, QFontDatabase, QPalette
 from qtpy.QtWidgets import QApplication
 
 __all__ = [
+    "CLASSIC",
     "DARK",
+    "GRAPHITE",
+    "OBSIDIAN",
     "SCALE_PRESETS",
+    "THEME_PRESETS",
     "Palette",
     "Tokens",
+    "apply_app_palette",
     "build_stylesheet",
+    "get_theme_tokens",
     "initialize_application",
 ]
 
@@ -40,9 +50,30 @@ class Palette:
     success: str
     danger: str
     warning: str
+    # Extended surface & DAG tokens (optional defaults preserve positional/12-arg compatibility)
+    surface_hover: str = "#474747"
+    input_bg: str = "#2b2b2b"
+    viewer_bg: str = "#232323"
+    accent_soft: str = "#1d3448"
+    accent_border: str = "#2b5b83"
+    accent_hover: str = "#2aa7ff"
+    chip_bg: str = "#2b2b2b"
+    ok_bg: str = "#233323"
+    ok_border: str = "#355635"
+    dag_canvas: str = "#16181d"
+    dag_grid: str = "#232732"
+    dag_node: str = "#252932"
+    dag_header: str = "#1e222a"
+    dag_node_border: str = "#3d4452"
+    show_dag_grid: bool = True
+    # Clean borderless/tonal chrome tokens (True in classic, quiet/borderless in obsidian/graphite)
+    tonal_chrome: bool = False
+    card_bg: str = "#2b2b2b"
+    slider_track: str = "#3c3c3c"
+    slider_fill: str = "#4c7896"
 
 
-DARK = Palette(
+CLASSIC = Palette(
     bg="#2b2b2b",
     surface="#333333",
     surface_alt="#3c3c3c",
@@ -55,7 +86,115 @@ DARK = Palette(
     success="#4caf50",
     danger="#f44336",
     warning="#ffb300",
+    surface_hover="#474747",
+    input_bg="#2b2b2b",
+    viewer_bg="#232323",
+    accent_soft="#1d3448",
+    accent_border="#2b5b83",
+    accent_hover="#2aa7ff",
+    chip_bg="#2b2b2b",
+    ok_bg="#233323",
+    ok_border="#355635",
+    dag_canvas="#16181d",
+    dag_grid="#212530",
+    dag_node="#252932",
+    dag_header="#1e222a",
+    dag_node_border="#3d4452",
+    show_dag_grid=False,
+    tonal_chrome=False,
+    card_bg="#2b2b2b",
+    slider_track="#3c3c3c",
+    slider_fill="#4c7896",
 )
+
+OBSIDIAN = Palette(
+    bg="#0e1116",
+    surface="#151922",
+    surface_alt="#1e2430",
+    border="#222938",
+    border_strong="#374151",
+    text="#e6edf3",
+    text_dim="#8b949e",
+    text_disabled="#555e6b",
+    accent="#38bdf8",
+    success="#34d399",
+    danger="#f87171",
+    warning="#fbbf24",
+    surface_hover="#272f40",
+    input_bg="#10131a",
+    viewer_bg="#090b0f",
+    accent_soft="#153246",
+    accent_border="#256389",
+    accent_hover="#60ccfa",
+    chip_bg="#11151d",
+    ok_bg="#122b23",
+    ok_border="#1f5342",
+    dag_canvas="#0b0d12",
+    dag_grid="#1b212e",
+    dag_node="#161b24",
+    dag_header="#11151d",
+    dag_node_border="#2a3244",
+    show_dag_grid=True,
+    tonal_chrome=True,
+    card_bg="#1a202c",
+    slider_track="#252c3b",
+    slider_fill="#256389",
+)
+
+GRAPHITE = Palette(
+    bg="#161616",
+    surface="#1e1e1e",
+    surface_alt="#272727",
+    border="#2c2c2c",
+    border_strong="#444444",
+    text="#ededed",
+    text_dim="#969696",
+    text_disabled="#5e5e5e",
+    accent="#60a5fa",
+    success="#4ade80",
+    danger="#f87171",
+    warning="#f59e0b",
+    surface_hover="#313131",
+    input_bg="#141414",
+    viewer_bg="#101010",
+    accent_soft="#1e2c3f",
+    accent_border="#36557e",
+    accent_hover="#7fb6fc",
+    chip_bg="#171717",
+    ok_bg="#182b1e",
+    ok_border="#2b5438",
+    dag_canvas="#111111",
+    dag_grid="#222222",
+    dag_node="#1c1c1c",
+    dag_header="#151515",
+    dag_node_border="#323232",
+    show_dag_grid=True,
+    tonal_chrome=True,
+    card_bg="#232323",
+    slider_track="#303030",
+    slider_fill="#36557e",
+)
+
+DARK = CLASSIC
+"""Default / backwards-compatible alias of the Classic Slate palette."""
+
+THEME_PRESETS: dict[str, tuple[str, str, Palette]] = {
+    "obsidian": (
+        "Obsidian Precision",
+        "Cool slate obsidian with tonal layering & precision cyan highlights",
+        OBSIDIAN,
+    ),
+    "graphite": (
+        "Studio Graphite",
+        "Color-neutral darkroom charcoal for zero color-cast fluorescence review",
+        GRAPHITE,
+    ),
+    "classic": (
+        "Classic Slate",
+        "Original flat dark gray workstation theme",
+        CLASSIC,
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -65,7 +204,8 @@ class Tokens:
     base_size: float = 12.0
     palette: Palette = DARK
     space_unit: float = 4.0
-    radius: float = 4.0
+    radius: float = 6.0
+    theme_id: str = "classic"
 
     def px(self, value: float) -> int:
         return max(1, round(value * self.scale))
@@ -81,9 +221,56 @@ class Tokens:
         return replace(self, scale=factor)
 
 
-def initialize_application(app: QApplication | None = None) -> None:
+def get_theme_tokens(
+    theme_id: str = "obsidian",
+    scale: float | str = 1.0,
+) -> Tokens:
+    """Construct :class:`Tokens` for a named theme preset and UI scale."""
+    tid = theme_id if theme_id in THEME_PRESETS else "obsidian"
+    _, _, pal = THEME_PRESETS[tid]
+    if isinstance(scale, str):
+        factor = SCALE_PRESETS.get(scale, 1.0)
+    else:
+        factor = float(scale)
+    radius = 4.0 if tid == "classic" else 6.0
+    return Tokens(scale=factor, palette=pal, radius=radius, theme_id=tid)
+
+
+def apply_app_palette(app: QApplication | None, tokens: Tokens) -> None:
+    """Sync Qt's application QPalette with ``tokens`` so Fusion controls stay dark."""
+    app = app or QApplication.instance()
+    if app is None:
+        return
+    p = tokens.palette
+    qpal = QPalette()
+    qpal.setColor(QPalette.Window, QColor(p.surface))
+    qpal.setColor(QPalette.WindowText, QColor(p.text))
+    qpal.setColor(QPalette.Base, QColor(p.input_bg))
+    qpal.setColor(QPalette.AlternateBase, QColor(p.slider_track))
+    qpal.setColor(QPalette.ToolTipBase, QColor(p.surface))
+    qpal.setColor(QPalette.ToolTipText, QColor(p.text))
+    qpal.setColor(QPalette.Text, QColor(p.text))
+    qpal.setColor(QPalette.Button, QColor(p.surface_alt))
+    qpal.setColor(QPalette.ButtonText, QColor(p.text))
+    qpal.setColor(QPalette.BrightText, QColor("#ffffff"))
+    qpal.setColor(QPalette.Highlight, QColor(p.slider_fill))
+    qpal.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    qpal.setColor(QPalette.Link, QColor(p.accent))
+    qpal.setColor(QPalette.Light, QColor(p.surface_alt))
+    qpal.setColor(QPalette.Midlight, QColor(p.slider_track))
+    qpal.setColor(QPalette.Mid, QColor(p.border))
+    qpal.setColor(QPalette.Dark, QColor(p.bg))
+    qpal.setColor(QPalette.Disabled, QPalette.Text, QColor(p.text_disabled))
+    qpal.setColor(QPalette.Disabled, QPalette.WindowText, QColor(p.text_disabled))
+    qpal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(p.text_disabled))
+    app.setPalette(qpal)
+
+
+def initialize_application(app: QApplication | None = None, tokens: Tokens | None = None) -> None:
     app = app or QApplication.instance()
     if app is None or app.property("momia3Typography"):
+        if tokens is not None and app is not None:
+            apply_app_palette(app, tokens)
         return
     folder = Path(__file__).with_name("fonts")
     for name in ("Inter-Regular.otf", "Inter-SemiBold.otf", "Inter-Bold.otf"):
@@ -96,31 +283,34 @@ def initialize_application(app: QApplication | None = None) -> None:
     font.setPixelSize(12)
     app.setFont(font)
     app.setStyle("Fusion")
+    apply_app_palette(app, tokens or Tokens())
     app.setProperty("momia3Typography", True)
 
 
 _QSS = Template(
     """
 * { font-size: ${base_size}px; font-family: "${family}"; }
-QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog { background-color: $bg; color: $text; }
-QPlainTextEdit#WorkflowJsonEditor { background-color: #1f2127; color: $text; border: 1px solid $border; border-radius: ${radius}px; font-family: "Menlo", "Monaco", monospace; padding: ${input_h}px; }
+QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog, QDialog#ThemeSettingsDialog { background-color: $bg; color: $text; }
+QPlainTextEdit#WorkflowJsonEditor { background-color: $input_bg; color: $text; border: 1px solid $border; border-radius: ${radius}px; font-family: "Menlo", "Monaco", monospace; padding: ${input_h}px; }
 QDialog { background-color: $bg; color: $text; }
-QFrame#TopBar { background-color: $surface; border: 1px solid $border; border-radius: ${radius}px; }
-QLabel#BrandMark { background-color: $accent; color: white; border-radius: ${radius}px; font-weight: bold; }
-QLabel#BrandName { font-weight: bold; }
-QLabel[role="chip"] { color: $dim; background-color: #2b2b2b; border: 1px solid $border; border-radius: ${radius}px; padding: ${badge_v}px ${badge_h}px; font-size: ${badge_size}px; }
-QLabel[role="chip-ok"] { color: $success; background-color: #233323; border: 1px solid #355635; border-radius: ${radius}px; padding: ${badge_v}px ${badge_h}px; font-size: ${badge_size}px; }
-QFrame[role="panel"] { background-color: $surface; border: 1px solid $border; border-radius: ${radius}px; }
-QFrame[role="strip"] { background-color: $surface; border: 1px solid $border; border-radius: ${radius}px; }
-QFrame[role="viewer"] { background-color: #232323; border: 1px solid $border; border-radius: ${radius}px; }
+QFrame#AppToolBar { background-color: $surface; border: $panel_border; border-radius: ${panel_radius}px; }
+QFrame#TopBar { background-color: $surface; border: $panel_border; border-radius: ${panel_radius}px; }
+QLabel#BrandMark { background-color: $accent; color: #0b1220; border-radius: ${radius}px; font-weight: bold; padding: 1px 6px; font-size: 11px; }
+QLabel#BrandName { font-weight: bold; color: $text; letter-spacing: 0.3px; }
+QLabel[role="chip"] { color: $dim; background-color: $chip_bg; border: $card_border; border-radius: ${radius}px; padding: ${badge_v}px ${badge_h}px; font-size: ${badge_size}px; }
+QLabel[role="chip-ok"] { color: $success; background-color: $ok_bg; border: 1px solid $ok_border; border-radius: ${radius}px; padding: ${badge_v}px ${badge_h}px; font-size: ${badge_size}px; }
+QFrame[role="panel"] { background-color: $surface; border: $panel_border; border-radius: ${panel_radius}px; }
+QFrame[role="strip"] { background-color: $surface; border: $panel_border; border-radius: ${panel_radius}px; }
+QFrame[role="viewer"] { background-color: $viewer_bg; border: $panel_border; border-radius: ${panel_radius}px; }
 QFrame[role="rule"] { background-color: $border; border: none; }
+QFrame#ToolDivider { background-color: $border; border: none; max-width: 1px; }
 QSplitter::handle { background-color: $bg; width: ${gap}px; height: ${gap}px; }
-QTabWidget::pane { background-color: $surface; border: 1px solid $border; border-radius: ${radius}px; }
-QTabBar::tab { background: transparent; color: $dim; padding: ${tab_v}px ${tab_h}px; border: none; border-bottom: 2px solid transparent; }
-QTabBar::tab:selected { color: $text; border-bottom-color: $accent; }
+QTabWidget::pane { background-color: transparent; border: none; border-top: 1px solid $border; }
+QTabBar::tab { background: transparent; color: $dim; padding: ${tab_v}px ${tab_h}px; border: none; border-bottom: 2px solid transparent; font-weight: 500; }
+QTabBar::tab:selected { color: $text; border-bottom-color: $accent; font-weight: bold; }
 QTabBar::tab:hover { color: $text; }
 QLabel { background: transparent; color: $text; }
-QLabel[role="section"] { color: $dim; font-size: ${section_size}px; font-weight: bold; }
+QLabel[role="section"] { color: $dim; font-size: ${section_size}px; font-weight: bold; letter-spacing: 0.4px; }
 QLabel[role="dim"] { color: $dim; }
 QLabel[role="title"] { font-weight: bold; }
 QLabel[role="value"] { color: $text; font-weight: bold; }
@@ -130,18 +320,23 @@ QLabel[role="stage"][state="current"] { color: $accent; background-color: ${acce
 QLabel[role="stage"][state="future"] { color: $disabled; }
 QLabel[role="badge"] { color: $accent; background-color: ${accent_soft}; border: 1px solid ${accent_border}; border-radius: ${radius}px; padding: ${badge_v}px ${badge_h}px; font-size: ${badge_size}px; }
 QLabel[role="ok"] { color: $success; }
-QPushButton { background-color: $alt; color: $text; border: none; border-radius: 6px; padding: ${btn_v}px ${btn_h}px; }
+QPushButton { background-color: $alt; color: $text; border: 1px solid transparent; border-radius: 6px; padding: ${btn_v}px ${btn_h}px; }
 QPushButton:hover { background-color: $alt_hover; }
 QPushButton:pressed { background-color: ${accent_soft}; }
 QPushButton:focus { border: 1px solid $accent; }
-QPushButton[variant="primary"] { background-color: $accent; color: white; font-weight: bold; }
-QPushButton[variant="primary"]:hover { background-color: #2aa7ff; }
-QPushButton[variant="ghost"] { background-color: transparent; }
+QPushButton[variant="primary"] { background-color: $accent; color: #081018; font-weight: bold; }
+QPushButton[variant="primary"]:hover { background-color: $accent_hover; }
+QPushButton[variant="ghost"] { background-color: transparent; border: 1px solid transparent; }
 QPushButton[variant="ghost"]:hover { background-color: $alt; }
 QPushButton[variant="primary"]:disabled, QPushButton:disabled { color: $disabled; background-color: $surface; border: none; }
 QPushButton[variant="ghost"]:disabled { background-color: transparent; color: $disabled; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QLargeIntSpinBox { background-color: #2b2b2b; color: $text; border: 1px solid $border; border-radius: ${radius}px; padding: ${input_v}px ${input_h}px; selection-background-color: $accent; }
+QPushButton#ThemeCardButton { background-color: $surface; color: $text; border: 1px solid $border; border-radius: 8px; padding: 10px 12px; text-align: left; }
+QPushButton#ThemeCardButton:hover { background-color: $alt; border-color: $strong; }
+QPushButton#ThemeCardButton:checked { background-color: ${accent_soft}; border: 1.5px solid $accent; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QLargeIntSpinBox { background-color: $input_bg; color: $text; border: 1px solid $input_border; border-radius: ${radius}px; padding: ${input_v}px ${input_h}px; selection-background-color: $accent; }
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLargeIntSpinBox:hover { border-color: $strong; }
 QSpinBox QLineEdit, QDoubleSpinBox QLineEdit, QLargeIntSpinBox QLineEdit { background: transparent; color: $text; border: none; }
+QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button, QLargeIntSpinBox::up-button, QLargeIntSpinBox::down-button { border: none; background: transparent; width: 14px; }
 QScrollArea { background: transparent; border: none; }
 QScrollArea > QWidget > QWidget, QWidget#WandFormHolder, QWidget#WandFormViewport { background: transparent; }
 QComboBox { padding-right: 22px; }
@@ -153,25 +348,27 @@ QComboBox:disabled { color: $disabled; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLargeIntSpinBox:focus { border-color: $accent; }
 QCheckBox { color: $text; background: transparent; spacing: 6px; }
 QCheckBox:disabled { color: $disabled; }
-QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid $strong; border-radius: 3px; background-color: #2b2b2b; }
+QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid $strong; border-radius: 3px; background-color: $input_bg; }
 QCheckBox::indicator:checked { background-color: $accent; border-color: $accent; }
-QToolButton { background: transparent; border: none; padding: 1px; }
-QToolButton:hover { background-color: $alt; border-radius: ${radius}px; }
+QToolButton { background: transparent; color: $text; border: none; padding: 2px 6px; border-radius: 5px; }
+QToolButton:hover { background-color: $alt; border-radius: 5px; }
+QToolButton:checked { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $text; }
 QToolButton::menu-indicator { image: none; }
 QToolButton#ROIToolButton, QToolButton#ProjectToolButton, QToolButton#PanelToolButton { background: $alt; border: none; border-radius: 6px; padding: 0; }
 QToolButton#ROIToolButton:hover, QToolButton#ProjectToolButton:hover, QToolButton#PanelToolButton:hover { background: $alt_hover; }
 QToolButton#ROIToolButton:pressed, QToolButton#ProjectToolButton:pressed, QToolButton#PanelToolButton:pressed { background: ${accent_soft}; }
-QToolButton#ROIToolButton:checked, QToolButton#PanelToolButton:checked { background: ${accent_soft}; }
+QToolButton#ROIToolButton:checked, QToolButton#PanelToolButton:checked { background: ${accent_soft}; border: 1px solid ${accent_border}; }
 QToolButton#CategoryButton { background: $alt; color: $dim; border: 1px solid transparent; border-radius: 5px; padding: 3px 6px; font-size: ${badge_size}px; }
 QToolButton#CategoryButton:hover { background: $alt_hover; color: $text; }
 QToolButton#CategoryButton:checked { background: ${accent_soft}; color: $text; border-color: ${accent_border}; }
 QPushButton#DrawerToggleButton { background: transparent; border: none; color: $dim; font-size: ${section_size}px; font-weight: bold; text-align: left; padding: 2px 0; }
 QPushButton#DrawerToggleButton:hover { color: $text; }
-QPushButton#MagicWandToggle:checked, QPushButton#WorkflowToggle:checked, QPushButton#StageMapToggle:checked { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $text; }
+QPushButton#MagicWandToggle:checked, QPushButton#WorkflowToggle:checked, QPushButton#StageMapToggle:checked, QPushButton#InspectorToggle:checked { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $text; }
 QPushButton#ChainRemoveButton { background: transparent; border: none; color: $dim; padding: 0; border-radius: 4px; }
 QPushButton#ChainRemoveButton:hover { background: #5a2a2a; color: #ffffff; }
-QFrame#OpDrawerBox, QFrame#QuickTuneCard { background-color: #2b2b2b; border: 1px solid $border; border-radius: ${radius}px; }
-QListWidget#ChainDropList, QListWidget#OpPaletteList { background-color: #2b2b2b; border: 1px solid $border; border-radius: ${radius}px; }
+QFrame#OpDrawerBox, QFrame#QuickTuneCard { background-color: $card_bg; border: $card_border; border-radius: ${panel_radius}px; }
+QWidget#QuickTuneCard { background-color: $card_bg; border: none; border-radius: ${panel_radius}px; }
+QListWidget#ChainDropList, QListWidget#OpPaletteList { background-color: $input_bg; border: $card_border; border-radius: ${radius}px; }
 QToolButton#DimensionToolButton { background: transparent; border: none; color: $text; padding: 0; font-size: 10px; }
 QToolButton#DimensionToolButton:hover { background: $alt; border-radius: 4px; }
 QToolButton#DimensionToolButton:checked { background: ${accent_soft}; border-radius: 4px; }
@@ -180,8 +377,8 @@ QToolButton#ROIToolButton:disabled, QToolButton#ProjectToolButton:disabled, QToo
 QPushButton#ROISecondaryButton { background: transparent; border: none; color: $dim; padding: ${btn_v}px ${btn_h}px; }
 QPushButton#ROISecondaryButton:hover { background: $alt; color: $text; }
 QPushButton#ROISecondaryButton:disabled { background: transparent; color: $disabled; }
-QPushButton#ROIPrimaryButton { background: $accent; border: none; color: white; font-weight: bold; padding: ${btn_v}px ${btn_h}px; }
-QPushButton#ROIPrimaryButton:hover { background: #2aa7ff; }
+QPushButton#ROIPrimaryButton { background: $accent; border: none; color: #081018; font-weight: bold; padding: ${btn_v}px ${btn_h}px; }
+QPushButton#ROIPrimaryButton:hover { background: $accent_hover; }
 QPushButton#ROIPrimaryButton:disabled { background: $surface; color: $disabled; }
 QPushButton#ROICloseButton { background: transparent; border: none; color: $text; padding: 4px 10px; }
 QPushButton#ROICloseButton:hover { background: $alt; }
@@ -194,34 +391,34 @@ QToolButton#OverlayPill:checked { background: ${accent_soft}; color: $text; bord
 QToolButton#ChannelSoloBtn { background: $alt; color: $dim; border: 1px solid transparent; border-radius: 5px; padding: 1px 5px; font-size: 9px; font-weight: bold; }
 QToolButton#ChannelSoloBtn:hover { background: $alt_hover; color: $text; }
 QToolButton#ChannelSoloBtn:checked { background: #3b2d14; color: #f5b942; border-color: #8c651d; }
-QToolButton#BlendPill { background: #1e222b; color: #94a3b8; border: 1px solid #353c4a; border-radius: 4px; padding: 1px 6px; font-size: 9px; }
-QToolButton#BlendPill:hover { color: $text; border-color: #4f596e; }
+QToolButton#BlendPill { background: $input_bg; color: $dim; border: 1px solid $border; border-radius: 4px; padding: 1px 6px; font-size: 9px; }
+QToolButton#BlendPill:hover { color: $text; border-color: $strong; }
 QFrame#LutGridPopup { background: $surface; border: 1px solid $strong; border-radius: 8px; }
-QToolButton#LutTileButton { background: #22262f; color: $dim; border: 1px solid #323744; border-radius: 5px; padding: 3px; font-size: 9px; }
-QToolButton#LutTileButton:hover { background: #2c313d; color: $text; border-color: #556178; }
+QToolButton#LutTileButton { background: $input_bg; color: $dim; border: 1px solid $border; border-radius: 5px; padding: 3px; font-size: 9px; }
+QToolButton#LutTileButton:hover { background: $alt; color: $text; border-color: $strong; }
 QToolButton#LutTileButton:checked { background: ${accent_soft}; color: $text; border-color: $accent; }
-QSlider { min-height: 18px; background: transparent; border: none; }
-QSlider::groove:horizontal { height: 4px; background: $bg; border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #4c7896; border-radius: 2px; }
-QSlider::add-page:horizontal { background: $bg; border-radius: 2px; }
-QSlider::handle:horizontal { width: 10px; margin: -4px 0; border-radius: 5px; background: #cfcfcf; border: 1px solid #6b6b6b; }
+QSlider { min-height: 18px; max-height: 20px; background: transparent; border: none; }
+QSlider::groove:horizontal { border: none; height: 4px; background: $slider_track; border-radius: 2px; margin: 0px; }
+QSlider::sub-page:horizontal { border: none; height: 4px; background: $slider_fill; border-radius: 2px; }
+QSlider::add-page:horizontal { border: none; height: 4px; background: $slider_track; border-radius: 2px; }
+QSlider::handle:horizontal { width: 10px; height: 10px; margin: -3px 0px; border-radius: 5px; background: #d4d4d8; border: 1px solid $bg; }
 QSlider::handle:horizontal:hover { background: $text; border-color: $accent; }
-QSlider:disabled::groove:horizontal { background: $bg; }
-QSlider:disabled::sub-page:horizontal { background: $strong; }
-QSlider:disabled::add-page:horizontal { background: $bg; }
-QSlider:disabled::handle:horizontal { background: #cfcfcf; border-color: #6b6b6b; }
-QToolTip { background-color: $surface; color: $text; border: 1px solid $border; padding: 4px 6px; }
-QMenu { background-color: $surface; color: $text; border: 1px solid $border; padding: 4px; }
-QMenu::item { padding: 4px 18px; border-radius: ${radius}px; }
-QMenu::item:selected { background-color: $accent; color: #ffffff; }
+QSlider::groove:horizontal:disabled { border: none; height: 4px; background: $slider_track; border-radius: 2px; }
+QSlider::sub-page:horizontal:disabled { border: none; height: 4px; background: $strong; border-radius: 2px; }
+QSlider::add-page:horizontal:disabled { border: none; height: 4px; background: $slider_track; border-radius: 2px; }
+QSlider::handle:horizontal:disabled { width: 10px; height: 10px; margin: -3px 0px; border-radius: 5px; background: #8e95a3; border: 1px solid $bg; }
+QToolTip { background-color: $surface; color: $text; border: 1px solid $strong; padding: 4px 7px; border-radius: 5px; }
+QMenu { background-color: $surface; color: $text; border: 1px solid $border; padding: 4px; border-radius: 6px; }
+QMenu::item { padding: 5px 18px; border-radius: 4px; }
+QMenu::item:selected { background-color: ${accent_soft}; color: $text; }
 QScrollArea { background: transparent; border: none; }
 QTreeWidget, QListWidget { background-color: $surface; color: $text; border: none; outline: none; }
-QTreeWidget::item, QListWidget::item { color: $text; padding: ${item_v}px ${item_h}px; border-radius: 2px; }
+QTreeWidget::item, QListWidget::item { color: $text; padding: ${item_v}px ${item_h}px; border-radius: 3px; }
 QTreeWidget::item:selected, QListWidget::item:selected { background-color: ${accent_soft}; color: $text; }
 QTreeWidget::item:hover, QListWidget::item:hover { background-color: $alt_hover; }
 QHeaderView::section { background-color: $alt; color: $dim; border: 0; border-right: 1px solid $border; padding: ${input_v}px ${input_h}px; }
 QTableView { background-color: $surface; alternate-background-color: $alt; color: $text; border: none; gridline-color: $border; }
-QScrollBar:vertical, QScrollBar:horizontal { background: $bg; border: none; margin: 0; }
+QScrollBar:vertical, QScrollBar:horizontal { background: transparent; border: none; margin: 0; }
 QScrollBar:vertical { width: ${scroll}px; }
 QScrollBar:horizontal { height: ${scroll}px; }
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: $strong; border-radius: ${scroll_radius}px; }
@@ -232,7 +429,7 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { background: transparent; border: none; width: 0; height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
-QAbstractScrollArea::corner { background: $bg; border: none; }
+QAbstractScrollArea::corner { background: transparent; border: none; }
 QStatusBar { background: $surface; color: $dim; border-top: 1px solid $border; }
 QSplitter::handle:hover { background-color: $border; }
 """
@@ -241,27 +438,44 @@ QSplitter::handle:hover { background-color: $border; }
 
 def build_stylesheet(tokens: Tokens = Tokens()) -> str:
     p = tokens.palette
+    tonal = bool(getattr(p, "tonal_chrome", False))
+    panel_border = "none" if tonal else f"1px solid {p.border}"
+    card_border = "none" if tonal else f"1px solid {p.border}"
+    input_border = "transparent" if tonal else p.border
     return _QSS.safe_substitute(
         bg=p.bg,
         surface=p.surface,
         alt=p.surface_alt,
-        alt_hover="#474747",
+        alt_hover=p.surface_hover,
         border=p.border,
         strong=p.border_strong,
         text=p.text,
         dim=p.text_dim,
         disabled=p.text_disabled,
         accent=p.accent,
-        accent_soft="#1d3448",
-        accent_border="#2b5b83",
+        accent_soft=p.accent_soft,
+        accent_border=p.accent_border,
+        accent_hover=p.accent_hover,
+        input_bg=p.input_bg,
+        card_bg=p.card_bg,
+        viewer_bg=p.viewer_bg,
+        chip_bg=p.chip_bg,
+        ok_bg=p.ok_bg,
+        ok_border=p.ok_border,
+        slider_track=p.slider_track,
+        slider_fill=p.slider_fill,
+        panel_border=panel_border,
+        card_border=card_border,
+        input_border=input_border,
         success=p.success,
         danger=p.danger,
         warning=p.warning,
         family=tokens.family,
         radius=tokens.px(tokens.radius),
+        panel_radius=tokens.px(max(4.0, tokens.radius + 1.0)),
         base_size=round(tokens.size("md")),
         section_size=round(tokens.size("xs")),
-        gap=tokens.px(4),
+        gap=tokens.px(5),
         tab_v=tokens.px(8),
         tab_h=tokens.px(12),
         stage_pad_v=tokens.px(4),
@@ -270,13 +484,13 @@ def build_stylesheet(tokens: Tokens = Tokens()) -> str:
         badge_h=tokens.px(5),
         badge_size=round(tokens.size("xs")),
         btn_v=tokens.px(5),
-        btn_h=tokens.px(9),
+        btn_h=tokens.px(10),
         input_v=tokens.px(4),
-        input_h=tokens.px(6),
+        input_h=tokens.px(7),
         item_v=tokens.px(3),
         item_h=tokens.px(5),
-        scroll=tokens.px(10),
-        scroll_radius=tokens.px(3),
+        scroll=tokens.px(8),
+        scroll_radius=tokens.px(4),
         scroll_handle=tokens.px(24),
         chevron=(Path(__file__).resolve().parent / "assets" / "chevron-down.svg").as_posix(),
     )

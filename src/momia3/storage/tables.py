@@ -10,6 +10,8 @@ metadata (units/semantics) is preserved in the parquet file. Reads return
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -25,23 +27,34 @@ _VALIDATORS = {
     "cells": _schema.validate_cells,
     "edges": _schema.validate_edges,
     "tracks": _schema.validate_tracks,
+    "fovs": _schema.validate_fovs,
+    "colonies": _schema.validate_colonies,
+    "colony_edges": _schema.validate_colony_edges,
 }
 
 _DEFAULT_SUBSET = {
     "cells": ("cell_key",),
     "edges": ("parent_key", "child_key", "event"),
     "tracks": ("track_id",),
+    "fovs": ("fov_id",),
+    "colonies": ("colony_key",),
+    "colony_edges": ("parent_key", "child_key", "event"),
 }
 
 __all__ = [
     "write_table",
     "read_table",
+    "scan_table",
+    "write_partition",
+    "read_partitioned",
     "write_cells",
     "write_edges",
     "write_tracks",
+    "write_fovs",
     "read_cells",
     "read_edges",
     "read_tracks",
+    "read_fovs",
     "partition_by_fov",
     "merge_frames",
     "append_table",
@@ -52,7 +65,17 @@ def _to_arrow(df: pl.DataFrame | pa.Table) -> pa.Table:
     if isinstance(df, pa.Table):
         return df
     if isinstance(df, pl.DataFrame):
-        return df.to_arrow()
+        try:
+            return df.to_arrow()
+        except pa.ArrowInvalid:
+            fix_exprs = [
+                pl.lit(None, dtype=dtype).alias(col)
+                for col, dtype in df.schema.items()
+                if isinstance(dtype, pl.Struct) and df[col].null_count() == df.height
+            ]
+            if fix_exprs:
+                return df.with_columns(fix_exprs).to_arrow()
+            raise
     raise TypeError(f"expected polars.DataFrame or pyarrow.Table, got {type(df).__name__}")
 
 
@@ -98,7 +121,15 @@ def write_table(
     )
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(validated, str(path), compression="zstd")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".parquet", dir=str(path.parent))
+    os.close(fd)
+    try:
+        pq.write_table(validated, tmp_name, compression="zstd")
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
     logger.info("wrote %s table (%d rows) to %s", kind, validated.num_rows, path)
     return path
 
@@ -139,6 +170,11 @@ def write_tracks(df: pl.DataFrame | pa.Table, path: str | Path) -> Path:
     return write_table(df, path, "tracks")
 
 
+def write_fovs(df: pl.DataFrame | pa.Table, path: str | Path) -> Path:
+    """Validate and write ``fovs.parquet``. See :func:`write_table`."""
+    return write_table(df, path, "fovs")
+
+
 def read_cells(path: str | Path) -> pl.DataFrame:
     """Read ``cells.parquet`` into polars."""
     return read_table(path)
@@ -152,6 +188,86 @@ def read_edges(path: str | Path) -> pl.DataFrame:
 def read_tracks(path: str | Path) -> pl.DataFrame:
     """Read ``tracks.parquet`` into polars."""
     return read_table(path)
+
+
+def read_fovs(path: str | Path) -> pl.DataFrame:
+    """Read ``fovs.parquet`` into polars."""
+    return read_table(path)
+
+
+def write_partition(
+    df: pl.DataFrame | pa.Table,
+    root_dir: str | Path,
+    kind: str,
+    *,
+    partition_key: str,
+    channels: Sequence[str] = (),
+) -> Path:
+    """Atomically write one shard parquet file inside a partitioned table directory.
+
+    Parameters
+    ----------
+    df : polars.DataFrame or pyarrow.Table
+        Shard rows.
+    root_dir : str or pathlib.Path
+        Directory holding all shards for this table (e.g. ``tables/cells``).
+    kind : {"cells", "edges", "tracks", "fovs", "generic"}
+        Schema validator to apply, or ``"generic"`` for unconstrained tables.
+    partition_key : str
+        Shard filename stem (e.g. ``"fov_000042"`` or ``"batch_01"``).
+    channels : sequence of str, optional
+        Channel names forwarded when ``kind == "cells"``.
+    """
+    safe_key = str(partition_key).strip().replace(os.sep, "_")
+    if not safe_key:
+        raise ValueError("partition_key must be a non-empty string")
+    root = Path(root_dir)
+    target = root / f"{safe_key}.parquet"
+    if kind == "generic":
+        table = _to_arrow(df)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp_", suffix=".parquet", dir=str(target.parent)
+        )
+        os.close(fd)
+        try:
+            pq.write_table(table, tmp_name, compression="zstd")
+            os.replace(tmp_name, target)
+        except BaseException:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        return target
+    return write_table(df, target, kind, channels=channels)
+
+
+def scan_table(path_or_dir: str | Path) -> pl.LazyFrame:
+    """Return a lazy polars scan over a single parquet file or shard directory.
+
+    Supports predicate pushdown and column pruning so scalar queries over
+    millions of cells skip nested geometry columns (``outline``/``midline``).
+    """
+    target = Path(path_or_dir)
+    if target.is_dir():
+        shards = sorted(
+            p for p in target.rglob("*.parquet") if not p.name.startswith(".tmp_")
+        )
+        if not shards:
+            raise FileNotFoundError(f"no parquet shards found in {target}")
+        return pl.scan_parquet(shards)
+    if not target.exists():
+        raise FileNotFoundError(f"parquet table not found: {target}")
+    return pl.scan_parquet(target)
+
+
+def read_partitioned(
+    root_dir: str | Path, *, columns: Sequence[str] | None = None
+) -> pl.DataFrame:
+    """Read all shards inside a partitioned table directory into one DataFrame."""
+    lf = scan_table(root_dir)
+    if columns is not None:
+        lf = lf.select(list(columns))
+    return lf.collect()
 
 
 def partition_by_fov(df: pl.DataFrame) -> Iterator[tuple[int, pl.DataFrame]]:

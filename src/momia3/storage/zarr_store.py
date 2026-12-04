@@ -27,8 +27,33 @@ logger = logging.getLogger(__name__)
 
 CHUNK_Y: int = 512
 CHUNK_X: int = 512
+LABEL_ZSTD_LEVEL: int = 5
 
-__all__ = ["ExperimentStore", "CHUNK_Y", "CHUNK_X", "CHANNEL_ROLES"]
+__all__ = [
+    "ExperimentStore",
+    "CHUNK_Y",
+    "CHUNK_X",
+    "CHANNEL_ROLES",
+    "LABEL_ZSTD_LEVEL",
+]
+
+
+def _label_compressors(level: int = LABEL_ZSTD_LEVEL) -> tuple[Any, ...]:
+    """Return Zarr v3 Zstd compressors tuned for 2D integer label maps.
+
+    Plain Zstd without bitshuffle preserves spatial label runs and compresses
+    typical bacterial segmentation masks ~3x smaller than Blosc+bitshuffle.
+    """
+    return (zarr.codecs.ZstdCodec(level=int(level)),)
+
+
+def _select_label_dtype(labels: np.ndarray, adaptive_dtype: bool) -> np.dtype[Any]:
+    """Pick uint16 when all labels fit (<= 65535) and adaptive_dtype is enabled."""
+    if not adaptive_dtype:
+        return np.dtype(np.uint32)
+    if labels.size == 0 or int(labels.max()) <= 65535:
+        return np.dtype(np.uint16)
+    return np.dtype(np.uint32)
 
 CHANNEL_ROLES: tuple[str, ...] = (
     "brightfield",
@@ -314,15 +339,27 @@ class ExperimentStore:
         )
         return arr
 
-    def write_labels(self, fov_id: int, labels: np.ndarray) -> zarr.Array:
-        """Write (or replace) the instance-label stack ``(t, y, x)`` uint32.
+    def write_labels(
+        self,
+        fov_id: int,
+        labels: np.ndarray,
+        *,
+        adaptive_dtype: bool = False,
+        zstd_level: int = LABEL_ZSTD_LEVEL,
+    ) -> zarr.Array:
+        """Write (or replace) the instance-label stack ``(t, y, x)``.
 
         Parameters
         ----------
         fov_id : int
             Field-of-view index.
         labels : numpy.ndarray
-            ``(t, y, x)`` integer stack; cast to uint32.
+            ``(t, y, x)`` integer stack.
+        adaptive_dtype : bool, default False
+            When True, stores ``uint16`` if ``labels.max() <= 65535`` and
+            ``uint32`` otherwise; when False (default), always stores ``uint32``.
+        zstd_level : int, default 5
+            Zstd compression level for the Zarr v3 array.
 
         Returns
         -------
@@ -332,7 +369,8 @@ class ExperimentStore:
         labels = np.asarray(labels)
         if labels.ndim != 3:
             raise ValueError(f"labels must be (t, y, x), got shape {labels.shape}")
-        labels = labels.astype(np.uint32, copy=False)
+        target_dtype = _select_label_dtype(labels, adaptive_dtype)
+        labels = labels.astype(target_dtype, copy=False)
         group = self._fov_group(fov_id, create=True)
         if "labels" in group:
             del group["labels"]
@@ -340,10 +378,13 @@ class ExperimentStore:
             "labels",
             shape=labels.shape,
             chunks=self._spatial_chunks(labels.shape),
-            dtype=np.uint32,
+            dtype=target_dtype,
+            compressors=_label_compressors(zstd_level),
         )
         arr[...] = labels
-        logger.info("wrote labels fov=%d shape=%s", fov_id, labels.shape)
+        logger.info(
+            "wrote labels fov=%d shape=%s dtype=%s", fov_id, labels.shape, target_dtype
+        )
         return arr
 
     def write_prob(self, fov_id: int, prob: np.ndarray) -> zarr.Array:
@@ -378,7 +419,15 @@ class ExperimentStore:
         logger.info("wrote prob fov=%d shape=%s", fov_id, prob.shape)
         return arr
 
-    def set_labels_frame(self, fov_id: int, t: int, frame_labels: np.ndarray) -> None:
+    def set_labels_frame(
+        self,
+        fov_id: int,
+        t: int,
+        frame_labels: np.ndarray,
+        *,
+        adaptive_dtype: bool = False,
+        zstd_level: int = LABEL_ZSTD_LEVEL,
+    ) -> None:
         """Write one time point of the labels stack in place.
 
         If the labels array does not exist yet it is created with shape
@@ -393,12 +442,18 @@ class ExperimentStore:
         t : int
             Time point (non-negative).
         frame_labels : numpy.ndarray
-            ``(y, x)`` label image, cast to uint32.
+            ``(y, x)`` label image.
+        adaptive_dtype : bool, default False
+            When True and creating a new labels stack, picks ``uint16`` if
+            ``frame_labels.max() <= 65535``; transparently promotes to
+            ``uint32`` if a later frame exceeds 65535.
+        zstd_level : int, default 5
+            Zstd compression level used when creating a new labels array.
         """
         t = int(t)
         if t < 0:
             raise ValueError(f"t must be non-negative, got {t}")
-        frame_labels = np.asarray(frame_labels).astype(np.uint32, copy=False)
+        frame_labels = np.asarray(frame_labels)
         if frame_labels.ndim != 2:
             raise ValueError(
                 f"frame_labels must be (y, x), got shape {frame_labels.shape}"
@@ -408,24 +463,40 @@ class ExperimentStore:
         except KeyError:
             group = self._fov_group(fov_id, create=True)
             shape = (t + 1, frame_labels.shape[0], frame_labels.shape[1])
+            target_dtype = _select_label_dtype(frame_labels, adaptive_dtype)
             arr = group.create_array(
                 "labels",
                 shape=shape,
                 chunks=self._spatial_chunks(shape),
-                dtype=np.uint32,
+                dtype=target_dtype,
                 fill_value=0,
+                compressors=_label_compressors(zstd_level),
             )
-            logger.info("created labels array fov=%d shape=%s", fov_id, shape)
+            logger.info(
+                "created labels array fov=%d shape=%s dtype=%s",
+                fov_id,
+                shape,
+                target_dtype,
+            )
         if arr.shape[1:] != frame_labels.shape:
             raise ValueError(
                 f"frame shape {frame_labels.shape} does not match labels "
                 f"spatial shape {arr.shape[1:]}"
             )
+        if (
+            arr.dtype == np.uint16
+            and frame_labels.size > 0
+            and int(frame_labels.max()) > 65535
+        ):
+            existing = np.asarray(arr[:], dtype=np.uint32)
+            arr = self.write_labels(
+                fov_id, existing, adaptive_dtype=False, zstd_level=zstd_level
+            )
         if t >= arr.shape[0]:
             new_shape = (t + 1, arr.shape[1], arr.shape[2])
             logger.info("resizing labels fov=%d %s -> %s", fov_id, arr.shape, new_shape)
             arr.resize(new_shape)
-        arr[t] = frame_labels
+        arr[t] = frame_labels.astype(arr.dtype, copy=False)
 
     # ------------------------------------------------------------------
     # lazy reads
@@ -480,12 +551,21 @@ class ExperimentStore:
     # shapes
     # ------------------------------------------------------------------
     def shape(self, fov_id: int, channel: str | None = None) -> tuple[int, int, int]:
-        """``(t, y, x)`` shape of one channel (default: first registered)."""
+        """``(t, y, x)`` shape of one channel (or labels when no images are stored)."""
         if channel is None:
             channels = self.channels
-            if not channels:
-                raise KeyError(f"no channels registered for fov={fov_id}")
-            channel = channels[0]
+            if channels:
+                try:
+                    arr = self.images(fov_id, channels[0])
+                    return int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
+                except KeyError:
+                    pass
+            try:
+                lab = self.labels(fov_id)
+                return int(lab.shape[0]), int(lab.shape[1]), int(lab.shape[2])
+            except KeyError:
+                pass
+            raise KeyError(f"no channels or labels stored for fov={fov_id}")
         arr = self.images(fov_id, channel)
         return int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
 

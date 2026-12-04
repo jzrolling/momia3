@@ -38,21 +38,33 @@ __all__ = [
     "PUNCTA_T",
     "EVENT_T",
     "FATE_T",
+    "COLONY_EVENT_T",
     "EVENT_VALUES",
     "FATE_VALUES",
+    "COLONY_EVENT_VALUES",
     "INTENSITY_STATS",
     "IDENTITY_COLUMNS",
     "GEOMETRY_COLUMNS",
     "SCALAR_MORPHOLOGY_COLUMNS",
+    "HIERARCHY_COLUMNS",
     "cells_schema",
     "edges_schema",
     "tracks_schema",
+    "fovs_schema",
+    "colonies_schema",
+    "colony_edges_schema",
     "empty_cells_table",
     "empty_edges_table",
     "empty_tracks_table",
+    "empty_fovs_table",
+    "empty_colonies_table",
+    "empty_colony_edges_table",
     "validate_cells",
     "validate_edges",
     "validate_tracks",
+    "validate_fovs",
+    "validate_colonies",
+    "validate_colony_edges",
 ]
 
 
@@ -108,11 +120,24 @@ EVENT_VALUES: tuple[str, ...] = (
 FATE_VALUES: tuple[str, ...] = ("divide", "disappear", "edge", "incomplete")
 """Allowed values of the ``tracks.fate`` column."""
 
+COLONY_EVENT_VALUES: tuple[str, ...] = (
+    "continue",
+    "merge",
+    "split",
+    "appear",
+    "disappear",
+    "gap",
+)
+"""Allowed values of the ``colony_edges.event`` column."""
+
 EVENT_T: pa.DataType = pa.dictionary(pa.int32(), pa.string())
 """Categorical type of the ``edges.event`` column."""
 
 FATE_T: pa.DataType = pa.dictionary(pa.int32(), pa.string())
 """Categorical type of the ``tracks.fate`` column."""
+
+COLONY_EVENT_T: pa.DataType = pa.dictionary(pa.int32(), pa.string())
+"""Categorical type of the ``colony_edges.event`` column."""
 
 INTENSITY_STATS: tuple[str, ...] = (
     "mean",
@@ -196,6 +221,9 @@ _SCALAR_MORPHOLOGY: tuple[tuple[str, str, str], ...] = (
 SCALAR_MORPHOLOGY_COLUMNS: tuple[str, ...] = tuple(n for n, _, _ in _SCALAR_MORPHOLOGY)
 """Names of all scalar morphology (float32) columns."""
 
+HIERARCHY_COLUMNS: tuple[str, ...] = ("parent_key", "object_class")
+"""Optional hierarchical / multi-compartment columns on ``cells`` tables."""
+
 
 def _meta(**entries: str) -> dict[bytes, bytes]:
     """Build pyarrow field metadata from string key/value pairs."""
@@ -231,7 +259,33 @@ def _intensity_fields(channels: Iterable[str]) -> list[pa.Field]:
 # ---------------------------------------------------------------------------
 
 
-def cells_schema(channels: Sequence[str] = ()) -> pa.Schema:
+def _hierarchy_fields() -> list[pa.Field]:
+    """Optional nullable hierarchy columns for multi-compartment objects."""
+    return [
+        pa.field(
+            "parent_key",
+            pa.uint64(),
+            nullable=True,
+            metadata=_meta(
+                semantic="hierarchy.parent_key",
+                description="enclosing parent object cell_key (e.g. chain, host_cell, nucleus)",
+            ),
+        ),
+        pa.field(
+            "object_class",
+            pa.string(),
+            nullable=True,
+            metadata=_meta(
+                semantic="hierarchy.object_class",
+                description="object compartment class (e.g. cell, chain, host_cell, nucleus, ib, ibag)",
+            ),
+        ),
+    ]
+
+
+def cells_schema(
+    channels: Sequence[str] = (), *, include_hierarchy: bool = False
+) -> pa.Schema:
     """Canonical schema of ``cells.parquet``.
 
     Parameters
@@ -330,6 +384,8 @@ def cells_schema(channels: Sequence[str] = ()) -> pa.Schema:
             "annotation", pa.int8(), metadata=_meta(semantic="annotation.manual")
         )
     )
+    if include_hierarchy:
+        fields.extend(_hierarchy_fields())
     fields.extend(_intensity_fields(channels))
     return pa.schema(
         fields,
@@ -438,6 +494,251 @@ def tracks_schema() -> pa.Schema:
     )
 
 
+def fovs_schema() -> pa.Schema:
+    """Canonical schema of ``fovs.parquet`` (Project FOV & metadata registry).
+
+    Each row represents one logical field of view (FOV) / scene referenced
+    without duplicating raw image data. Extra experimental columns (e.g.
+    ``plate``, ``compound``, ``fold_mic``, ``strain``, ``moi``, ``time_h``)
+    are preserved unchanged on validation.
+    """
+    return pa.schema(
+        [
+            pa.field(
+                "fov_id",
+                pa.uint32(),
+                metadata=_meta(semantic="identity.fov_id"),
+            ),
+            pa.field(
+                "source_uri",
+                pa.string(),
+                metadata=_meta(semantic="io.source_uri"),
+            ),
+            pa.field(
+                "scene_index",
+                pa.uint32(),
+                metadata=_meta(semantic="io.scene_index"),
+            ),
+            pa.field(
+                "scene_name",
+                pa.string(),
+                metadata=_meta(semantic="io.scene_name"),
+            ),
+            pa.field(
+                "pixel_microns",
+                pa.float32(),
+                metadata=_meta(semantic="calibration.pixel_microns", unit="um/px"),
+            ),
+            pa.field(
+                "time_interval_s",
+                pa.float32(),
+                metadata=_meta(semantic="calibration.time_interval", unit="s"),
+            ),
+            pa.field(
+                "n_frames",
+                pa.uint32(),
+                metadata=_meta(semantic="geometry.n_frames", unit="frame"),
+            ),
+            pa.field(
+                "height",
+                pa.uint32(),
+                metadata=_meta(semantic="geometry.height", unit="px"),
+            ),
+            pa.field(
+                "width",
+                pa.uint32(),
+                metadata=_meta(semantic="geometry.width", unit="px"),
+            ),
+            pa.field(
+                "batch_id",
+                pa.string(),
+                metadata=_meta(semantic="experiment.batch_id"),
+            ),
+            pa.field(
+                "well",
+                pa.string(),
+                metadata=_meta(semantic="experiment.well"),
+            ),
+            pa.field(
+                "stage_x_um",
+                pa.float32(),
+                metadata=_meta(semantic="stage.x", unit="um"),
+            ),
+            pa.field(
+                "stage_y_um",
+                pa.float32(),
+                metadata=_meta(semantic="stage.y", unit="um"),
+            ),
+            pa.field(
+                "stage_z_um",
+                pa.float32(),
+                metadata=_meta(semantic="stage.z", unit="um"),
+            ),
+            pa.field(
+                "file_size",
+                pa.int64(),
+                metadata=_meta(semantic="io.file_size", unit="bytes"),
+            ),
+            pa.field(
+                "include",
+                pa.bool_(),
+                metadata=_meta(semantic="qc.include"),
+            ),
+        ],
+        metadata=_meta(
+            description="momia3 Project FOV registry and experimental metadata",
+            schema_version=SCHEMA_VERSION,
+        ),
+    )
+
+
+def colonies_schema() -> pa.Schema:
+    """Canonical schema of ``colonies.parquet`` (spatial microcolony table).
+
+    Each row represents one connected spatial microcolony in ``(fov_id, frame)``.
+    Can be produced independently of single-cell tracking (from binary or
+    instance masks) or linked with single-cell tables via ``spatial_colony_id``.
+    """
+    return pa.schema(
+        [
+            pa.field(
+                "colony_key",
+                pa.uint64(),
+                metadata=_meta(semantic="identity.colony_key"),
+            ),
+            pa.field(
+                "fov_id",
+                pa.uint32(),
+                metadata=_meta(semantic="identity.partition_key"),
+            ),
+            pa.field(
+                "frame",
+                pa.uint32(),
+                metadata=_meta(semantic="identity.frame", unit="frame"),
+            ),
+            pa.field(
+                "colony_label",
+                pa.uint32(),
+                metadata=_meta(semantic="identity.colony_label"),
+            ),
+            pa.field(
+                "colony_track_id",
+                pa.uint32(),
+                metadata=_meta(semantic="identity.colony_track"),
+            ),
+            pa.field(
+                "area_px",
+                pa.float32(),
+                metadata=_meta(semantic="colony.area", unit="px^2"),
+            ),
+            pa.field(
+                "area_um2",
+                pa.float32(),
+                metadata=_meta(semantic="colony.area", unit="um^2"),
+            ),
+            pa.field(
+                "perimeter_px",
+                pa.float32(),
+                metadata=_meta(semantic="colony.perimeter", unit="px"),
+            ),
+            pa.field(
+                "centroid_x",
+                pa.float32(),
+                metadata=_meta(semantic="geometry.centroid_x", unit="px"),
+            ),
+            pa.field(
+                "centroid_y",
+                pa.float32(),
+                metadata=_meta(semantic="geometry.centroid_y", unit="px"),
+            ),
+            pa.field(
+                "equiv_radius_px",
+                pa.float32(),
+                metadata=_meta(semantic="colony.radius", unit="px"),
+            ),
+            pa.field(
+                "n_cells",
+                pa.uint32(),
+                metadata=_meta(semantic="colony.cell_count"),
+            ),
+            pa.field(
+                "bbox",
+                BBOX_T,
+                metadata=_meta(semantic="geometry.bbox", unit="px"),
+            ),
+            pa.field(
+                "touching_edge",
+                pa.bool_(),
+                metadata=_meta(semantic="qc.touching_edge"),
+            ),
+            pa.field(
+                "include",
+                pa.bool_(),
+                metadata=_meta(semantic="qc.include"),
+            ),
+        ],
+        metadata=_meta(
+            description="momia3 spatial microcolony table",
+            schema_version=SCHEMA_VERSION,
+        ),
+    )
+
+
+def colony_edges_schema() -> pa.Schema:
+    """Canonical schema of ``colony_edges.parquet`` (colony evolution graph).
+
+    Explicitly supports physical colony collision/merging (``event == 'merge'``)
+    as well as ``continue``, ``split``, ``appear``, ``disappear``, and ``gap``,
+    plus fitted per-edge motion/expansion parameters ``(dx, dy, radial_scale)``.
+    """
+    return pa.schema(
+        [
+            pa.field(
+                "parent_key",
+                pa.uint64(),
+                metadata=_meta(semantic="colony_lineage.parent"),
+            ),
+            pa.field(
+                "child_key",
+                pa.uint64(),
+                metadata=_meta(semantic="colony_lineage.child"),
+            ),
+            pa.field(
+                "event",
+                COLONY_EVENT_T,
+                metadata=_meta(
+                    semantic="colony_lineage.event",
+                    values="|".join(COLONY_EVENT_VALUES),
+                ),
+            ),
+            pa.field(
+                "confidence",
+                pa.float32(),
+                metadata=_meta(semantic="colony_lineage.confidence", unit="1"),
+            ),
+            pa.field(
+                "dx",
+                pa.float32(),
+                metadata=_meta(semantic="colony_motion.dx", unit="px"),
+            ),
+            pa.field(
+                "dy",
+                pa.float32(),
+                metadata=_meta(semantic="colony_motion.dy", unit="px"),
+            ),
+            pa.field(
+                "radial_scale",
+                pa.float32(),
+                metadata=_meta(semantic="colony_motion.radial_scale", unit="1"),
+            ),
+        ],
+        metadata=_meta(
+            description="momia3 spatial microcolony evolution edge table",
+            schema_version=SCHEMA_VERSION,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Empty table builders
 # ---------------------------------------------------------------------------
@@ -450,20 +751,24 @@ def _empty_table(schema: pa.Schema) -> pa.Table:
     )
 
 
-def empty_cells_table(channels: Sequence[str] = ()) -> pa.Table:
+def empty_cells_table(
+    channels: Sequence[str] = (), *, include_hierarchy: bool = False
+) -> pa.Table:
     """Zero-row cells table with the canonical schema.
 
     Parameters
     ----------
     channels : sequence of str, optional
         Channel names forwarded to :func:`cells_schema`.
+    include_hierarchy : bool, default False
+        Include nullable ``parent_key`` and ``object_class`` columns.
 
     Returns
     -------
     pyarrow.Table
         Empty table conforming to :func:`cells_schema`.
     """
-    return _empty_table(cells_schema(channels))
+    return _empty_table(cells_schema(channels, include_hierarchy=include_hierarchy))
 
 
 def empty_edges_table() -> pa.Table:
@@ -474,6 +779,21 @@ def empty_edges_table() -> pa.Table:
 def empty_tracks_table() -> pa.Table:
     """Zero-row tracks table with the canonical schema."""
     return _empty_table(tracks_schema())
+
+
+def empty_fovs_table() -> pa.Table:
+    """Zero-row FOV registry table with the canonical schema."""
+    return _empty_table(fovs_schema())
+
+
+def empty_colonies_table() -> pa.Table:
+    """Zero-row spatial colonies table with the canonical schema."""
+    return _empty_table(colonies_schema())
+
+
+def empty_colony_edges_table() -> pa.Table:
+    """Zero-row colony evolution edges table with the canonical schema."""
+    return _empty_table(colony_edges_schema())
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +890,15 @@ def validate_cells(table: pa.Table, channels: Sequence[str] = ()) -> pa.Table:
     TypeError
         If ``table`` is not a :class:`pyarrow.Table`.
     """
-    return _validate(table, cells_schema(channels), "cells")
+    out = _validate(table, cells_schema(channels), "cells")
+    # If optional hierarchy columns are present, canonicalize their types & metadata
+    h_fields = {f.name: f for f in _hierarchy_fields()}
+    for h_name, h_field in h_fields.items():
+        if h_name in out.column_names:
+            idx = out.schema.get_field_index(h_name)
+            casted = _cast_column(out.column(h_name), h_field.type, h_name)
+            out = out.set_column(idx, h_field, casted)
+    return out
 
 
 def validate_edges(table: pa.Table) -> pa.Table:
@@ -593,3 +921,24 @@ def validate_tracks(table: pa.Table) -> pa.Table:
         If required columns are missing or not castable.
     """
     return _validate(table, tracks_schema(), "tracks")
+
+
+def validate_fovs(table: pa.Table) -> pa.Table:
+    """Validate a FOV registry table; return a canonicalized copy.
+
+    Raises
+    ------
+    SchemaError
+        If required columns are missing or not castable.
+    """
+    return _validate(table, fovs_schema(), "fovs")
+
+
+def validate_colonies(table: pa.Table) -> pa.Table:
+    """Validate a spatial colonies table; return a canonicalized copy."""
+    return _validate(table, colonies_schema(), "colonies")
+
+
+def validate_colony_edges(table: pa.Table) -> pa.Table:
+    """Validate a colony evolution edges table; return a canonicalized copy."""
+    return _validate(table, colony_edges_schema(), "colony_edges")

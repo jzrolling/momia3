@@ -211,6 +211,18 @@ class StepContext:
     outputs: dict[str, Path] = field(default_factory=dict)
     n_workers: int = 1
     cache: Any = None
+    project_path: Path | None = None
+
+    def open_project(self, *, read_only: bool = False):
+        """Open the active :class:`momia3.Project` attached to this run."""
+        if self.project_path is None:
+            raise RuntimeError(
+                f"step {self.step_id!r} requires a momia3.Project (pass project=... "
+                "or set 'project' in pipeline.json)"
+            )
+        from momia3.project import Project
+
+        return Project.open(self.project_path, read_only=read_only)
 
     def output_path(self, name: str) -> Path:
         """Resolved workspace path of declared output ``name``."""

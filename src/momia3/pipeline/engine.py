@@ -80,7 +80,14 @@ __all__ = [
     "validate",
 ]
 
-_TABLE_KINDS = ("table", "table:cells", "table:edges", "table:tracks")
+_TABLE_KINDS = (
+    "table",
+    "table:cells",
+    "table:edges",
+    "table:tracks",
+    "table:colonies",
+    "table:colony_edges",
+)
 _DEFAULT_EXT = {
     "store": "",
     "json": ".json",
@@ -89,6 +96,8 @@ _DEFAULT_EXT = {
     "table:cells": ".parquet",
     "table:edges": ".parquet",
     "table:tracks": ".parquet",
+    "table:colonies": ".parquet",
+    "table:colony_edges": ".parquet",
 }
 
 
@@ -246,6 +255,8 @@ def validate(pipeline: Mapping[str, Any]) -> list[str]:
         return ["pipeline must be a JSON object"]
     if "workspace" in pipeline and not isinstance(pipeline["workspace"], str):
         errors.append("'workspace' must be a string path")
+    if "project" in pipeline and not isinstance(pipeline["project"], str):
+        errors.append("'project' must be a string path")
     steps = pipeline.get("steps")
     if not isinstance(steps, list) or not steps:
         return errors + ["pipeline 'steps' must be a non-empty list"]
@@ -437,6 +448,10 @@ def _materialize(name: str, kind: str, value: Any, path: Path) -> None:
         write_table(value, path, "edges")
     elif kind == "table:tracks":
         write_table(value, path, "tracks")
+    elif kind == "table:colonies":
+        write_table(value, path, "colonies")
+    elif kind == "table:colony_edges":
+        write_table(value, path, "colony_edges")
     elif kind == "table":
         pq.write_table(value, str(path), compression="zstd")
     elif kind == "json":
@@ -575,6 +590,8 @@ def run(
     workspace: str | Path | None = None,
     n_workers: int = 1,
     use_cache: bool = True,
+    *,
+    project: str | Path | None = None,
 ) -> RunResult:
     """Execute a pipeline in topological order.
 
@@ -611,12 +628,22 @@ def run(
     if errors:
         raise PipelineError(errors)
 
+    project_dir: Path | None = None
+    if project is not None:
+        project_dir = Path(project).resolve()
+    elif pipeline.get("project"):
+        project_dir = Path(str(pipeline["project"]))
+        if not project_dir.is_absolute():
+            project_dir = (base_dir / project_dir).resolve()
+
     if workspace is not None:
         ws = Path(workspace).resolve()
     elif pipeline.get("workspace"):
         ws = Path(str(pipeline["workspace"]))
         if not ws.is_absolute():
             ws = (base_dir / ws).resolve()
+    elif project_dir is not None:
+        ws = project_dir
     else:
         ws = (base_dir / "workspace").resolve()
     ws.mkdir(parents=True, exist_ok=True)
@@ -661,6 +688,7 @@ def run(
                 outputs=out_paths,
                 n_workers=max(1, int(n_workers)),
                 cache=cache if use_cache else None,
+                project_path=project_dir,
             )
             started = time.perf_counter()
             try:

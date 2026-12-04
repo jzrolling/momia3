@@ -10,9 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from qtpy.QtCore import QSize, QTimer, Qt, Signal
+from qtpy.QtCore import QSettings, QSize, QTimer, Qt, Signal
 from qtpy.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFrame,
@@ -29,11 +30,19 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from .icons import line_icon
+from .icons import color_square_icon, line_icon
 from .results import ResultsPanel
-from .theme import Tokens, build_stylesheet, initialize_application
+from .theme import (
+    SCALE_PRESETS,
+    THEME_PRESETS,
+    Tokens,
+    apply_app_palette,
+    build_stylesheet,
+    get_theme_tokens,
+    initialize_application,
+)
 
-__all__ = ["MainShell"]
+__all__ = ["MainShell", "ThemeSettingsDialog"]
 
 
 class _Panel(QFrame):
@@ -399,13 +408,228 @@ class _InspectorPanel(_Panel):
         self.tabs.addTab(widget, title)
 
 
+class ThemeSettingsDialog(QDialog):
+    """Live theme & UI scale switcher for momia3."""
+
+    appearance_changed = Signal(str, str)  # (theme_id, scale_id)
+
+    def __init__(
+        self,
+        theme_id: str,
+        scale_id: str,
+        tokens: Tokens,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ThemeSettingsDialog")
+        self.setWindowTitle("Appearance & Theme Settings")
+        self.setMinimumWidth(tokens.px(420))
+        self._theme_id = theme_id if theme_id in THEME_PRESETS else "obsidian"
+        self._scale_id = scale_id if scale_id in SCALE_PRESETS else "normal"
+        self.setStyleSheet(build_stylesheet(tokens))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(tokens.space(1.4), tokens.space(1.4), tokens.space(1.4), tokens.space(1.4))
+        root.setSpacing(tokens.space(1.0))
+
+        hdr = QLabel("WORKSTATION THEME")
+        hdr.setProperty("role", "section")
+        root.addWidget(hdr)
+
+        self._theme_group = QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+        self._cards: dict[str, QPushButton] = {}
+        for tid, (label, desc, pal) in THEME_PRESETS.items():
+            btn = QPushButton(f"  {label}\n  {desc}")
+            btn.setObjectName("ThemeCardButton")
+            btn.setCheckable(True)
+            btn.setChecked(tid == self._theme_id)
+            btn.setIcon(color_square_icon(pal.accent, 18))
+            btn.setIconSize(QSize(18, 18))
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(lambda _c=False, t=tid: self._select_theme(t))
+            self._theme_group.addButton(btn)
+            self._cards[tid] = btn
+            root.addWidget(btn)
+
+        scale_row = QHBoxLayout()
+        scale_row.setSpacing(tokens.space(0.8))
+        scale_lbl = QLabel("UI Scale")
+        scale_lbl.setProperty("role", "title")
+        scale_row.addWidget(scale_lbl)
+        self.scale_combo = QComboBox()
+        for sid, factor in SCALE_PRESETS.items():
+            self.scale_combo.addItem(f"{sid.capitalize()} ({int(round(factor * 100))}%)", sid)
+        idx = self.scale_combo.findData(self._scale_id)
+        if idx >= 0:
+            self.scale_combo.setCurrentIndex(idx)
+        self.scale_combo.currentIndexChanged.connect(self._on_scale_changed)
+        scale_row.addWidget(self.scale_combo, 1)
+        root.addLayout(scale_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Done")
+        close_btn.setProperty("variant", "primary")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        root.addLayout(btn_row)
+
+    def _select_theme(self, theme_id: str) -> None:
+        self._theme_id = theme_id
+        self.appearance_changed.emit(self._theme_id, self._scale_id)
+
+    def _on_scale_changed(self, _index: int) -> None:
+        sid = self.scale_combo.currentData()
+        if sid:
+            self._scale_id = str(sid)
+            self.appearance_changed.emit(self._theme_id, self._scale_id)
+
+    def sync_tokens(self, theme_id: str, scale_id: str, tokens: Tokens) -> None:
+        self._theme_id = theme_id
+        self._scale_id = scale_id
+        self.setStyleSheet(build_stylesheet(tokens))
+        for tid, btn in self._cards.items():
+            btn.blockSignals(True)
+            btn.setChecked(tid == theme_id)
+            btn.blockSignals(False)
+
+
+class _AppToolBar(QFrame):
+    """Slim top application toolbar for Project actions, modes, Inspector & Theme Settings."""
+
+    open_folder_requested = Signal()
+    init_project_requested = Signal()
+    save_labels_requested = Signal()
+    magic_wand_toggled = Signal(bool)
+    workflow_toggled = Signal(bool)
+    inspector_toggled = Signal(bool)
+    roi_manager_requested = Signal()
+    plugins_requested = Signal()
+    theme_settings_requested = Signal()
+    theme_quick_selected = Signal(str)
+
+    def __init__(self, theme_id: str, tokens: Tokens, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("AppToolBar")
+        self.setFixedHeight(tokens.px(38))
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(tokens.space(1.0), tokens.space(0.4), tokens.space(1.0), tokens.space(0.4))
+        lay.setSpacing(tokens.space(0.6))
+
+        mark = QLabel("m3")
+        mark.setObjectName("BrandMark")
+        lay.addWidget(mark)
+        brand = QLabel("momia3")
+        brand.setObjectName("BrandName")
+        lay.addWidget(brand)
+        self.project_badge = QLabel("Folder")
+        self.project_badge.setProperty("role", "chip")
+        lay.addWidget(self.project_badge)
+
+        lay.addWidget(self._divider())
+
+        self.open_btn = self._tb_btn("folder", "Open", "Open image folder or .momia3 Project", self.open_folder_requested.emit)
+        lay.addWidget(self.open_btn)
+        self.init_proj_btn = self._tb_btn("layers", "Init Project", "Initialize .momia3 Project from folder", self.init_project_requested.emit)
+        lay.addWidget(self.init_proj_btn)
+        self.save_labels_btn = self._tb_btn("save", "Save Labels", "Save active Labels layer back into Project", self.save_labels_requested.emit)
+        self.save_labels_btn.setEnabled(False)
+        lay.addWidget(self.save_labels_btn)
+
+        lay.addStretch(1)
+
+        self.wand_btn = self._tb_btn("wand", "Magic Wand", "Toggle ROI live preview", None, checkable=True)
+        self.wand_btn.toggled.connect(self.magic_wand_toggled.emit)
+        lay.addWidget(self.wand_btn)
+
+        self.workflow_btn = self._tb_btn("steps", "Workflow", "Toggle ComfyUI-style Workflow DAG", None, checkable=True)
+        self.workflow_btn.toggled.connect(self.workflow_toggled.emit)
+        lay.addWidget(self.workflow_btn)
+
+        self.roi_btn = self._tb_btn("image", "ROI", "Open ROI Manager", self.roi_manager_requested.emit)
+        lay.addWidget(self.roi_btn)
+        self.plugins_btn = self._tb_btn("plugin", "Plugins", "Open Plugin Manager", self.plugins_requested.emit)
+        lay.addWidget(self.plugins_btn)
+
+        lay.addWidget(self._divider())
+
+        self.inspector_btn = self._tb_btn("sidebar", "Inspector", "Show / hide Right Inspector Panel", None, checkable=True, checked=True)
+        self.inspector_btn.setObjectName("InspectorToggle")
+        self.inspector_btn.toggled.connect(self.inspector_toggled.emit)
+        lay.addWidget(self.inspector_btn)
+
+        self.theme_btn = QToolButton()
+        self.theme_btn.setObjectName("ThemeSettingsButton")
+        self.theme_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.theme_btn.setIcon(line_icon("palette", tokens.palette.text, 15))
+        self.theme_btn.setIconSize(QSize(15, 15))
+        self.theme_btn.setFocusPolicy(Qt.NoFocus)
+        self.theme_btn.setToolTip("Theme & Appearance Settings (right-click or click for quick presets)")
+        self.theme_btn.clicked.connect(self.theme_settings_requested.emit)
+        menu = QMenu(self.theme_btn)
+        for tid, (tname, _desc, _pal) in THEME_PRESETS.items():
+            menu.addAction(tname, lambda _c=False, t=tid: self.theme_quick_selected.emit(t))
+        menu.addSeparator()
+        menu.addAction("Theme Settings…", self.theme_settings_requested.emit)
+        self.theme_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.theme_btn.customContextMenuRequested.connect(
+            lambda pos: menu.exec(self.theme_btn.mapToGlobal(pos))
+        )
+        self.update_theme_label(theme_id, tokens)
+        lay.addWidget(self.theme_btn)
+
+    @staticmethod
+    def _divider() -> QFrame:
+        line = QFrame()
+        line.setObjectName("ToolDivider")
+        line.setFixedWidth(1)
+        line.setFixedHeight(18)
+        return line
+
+    @staticmethod
+    def _tb_btn(
+        icon: str,
+        text: str,
+        tooltip: str,
+        callback,
+        *,
+        checkable: bool = False,
+        checked: bool = False,
+    ) -> QToolButton:
+        btn = QToolButton()
+        btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        btn.setIcon(line_icon(icon, "#cbd5e1", 14))
+        btn.setIconSize(QSize(14, 14))
+        btn.setText(text)
+        btn.setToolTip(tooltip)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setCheckable(checkable)
+        if checkable:
+            btn.setChecked(checked)
+        if callback is not None:
+            btn.clicked.connect(callback)
+        return btn
+
+    def update_theme_label(self, theme_id: str, tokens: Tokens) -> None:
+        title = THEME_PRESETS.get(theme_id, ("Obsidian Precision",))[0].split()[0]
+        self.theme_btn.setText(f"Theme · {title}")
+        self.theme_btn.setIcon(line_icon("palette", tokens.palette.text, 15))
+        self.setFixedHeight(tokens.px(38))
+
+
 class MainShell(QWidget):
     """Minimalist 3-column workstation shell for momia3."""
 
+    theme_changed = Signal(str, str)  # (theme_id, scale_id)
+
     def __init__(self, tokens: Tokens | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.tokens = tokens or Tokens()
-        initialize_application()
+        self._theme_id, self._scale_id = self._load_saved_appearance()
+        self.tokens = tokens if tokens is not None else get_theme_tokens(self._theme_id, self._scale_id)
+        if tokens is not None:
+            self._theme_id = getattr(tokens, "theme_id", "classic")
+        initialize_application(tokens=self.tokens)
         self.setObjectName("ShellRoot")
         self.setWindowTitle("momia3")
         self.setMinimumSize(self.tokens.px(1100), self.tokens.px(680))
@@ -418,6 +642,7 @@ class MainShell(QWidget):
         self._hyperview_controls = None
         self._hyperview_dimensions = None
         self._hyperview_popout = None
+        self._theme_dialog: ThemeSettingsDialog | None = None
         self._splitter_initialized = False
         self._composer = None
         self._workflow_mode = False
@@ -429,7 +654,11 @@ class MainShell(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(self.tokens.space(0.8), self.tokens.space(0.8), self.tokens.space(0.8), self.tokens.space(0.8))
-        root.setSpacing(0)
+        root.setSpacing(self.tokens.space(0.6))
+
+        toolbar = _AppToolBar(self._theme_id, self.tokens, self)
+        self._app_toolbar = toolbar
+        root.addWidget(toolbar)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("MainSplitter")
@@ -439,6 +668,9 @@ class MainShell(QWidget):
         dataset = _DatasetPanel(self.tokens)
         dataset.hyperview_popout_requested.connect(self._popout_hyperview_controls)
         dataset.project.image_selected.connect(self._load_project_image)
+        dataset.project.fov_selected.connect(self._load_project_fov)
+        dataset.project.save_labels_requested.connect(self.save_active_labels_to_project)
+        dataset.project.project_changed.connect(self._on_project_changed)
         self._dataset_panel = dataset
 
         viewer = _ViewerPanel(self.tokens)
@@ -452,6 +684,19 @@ class MainShell(QWidget):
         inspector = _InspectorPanel(self.tokens)
         self._inspector = inspector
 
+        # Wire AppToolBar controls cleanly to existing panels & actions
+        toolbar.open_folder_requested.connect(dataset.project._choose_project)
+        toolbar.init_project_requested.connect(dataset.project._init_project_dialog)
+        toolbar.save_labels_requested.connect(self.save_active_labels_to_project)
+        toolbar.magic_wand_toggled.connect(self._on_magic_wand_toggled)
+        toolbar.workflow_toggled.connect(self.set_workflow_mode)
+        toolbar.roi_manager_requested.connect(self.open_roi_manager)
+        toolbar.plugins_requested.connect(self.open_plugins)
+        toolbar.inspector_toggled.connect(self.set_inspector_visible)
+        toolbar.theme_settings_requested.connect(self.open_theme_settings)
+        toolbar.theme_quick_selected.connect(lambda tid: self.apply_theme(tid, self._scale_id))
+        self._sync_project_toolbar_state(dataset.project.active_project)
+
         splitter.addWidget(dataset)
         splitter.addWidget(viewer)
         splitter.addWidget(inspector)
@@ -462,6 +707,89 @@ class MainShell(QWidget):
         root.addWidget(splitter, 1)
 
         self._load_plugins()
+
+    @staticmethod
+    def _load_saved_appearance() -> tuple[str, str]:
+        try:
+            settings = QSettings("momia3", "Appearance")
+            tid = str(settings.value("theme_id", "obsidian"))
+            sid = str(settings.value("scale_id", "normal"))
+            return (
+                tid if tid in THEME_PRESETS else "obsidian",
+                sid if sid in SCALE_PRESETS else "normal",
+            )
+        except Exception:
+            return "obsidian", "normal"
+
+    def set_inspector_visible(self, visible: bool) -> None:
+        """Show or collapse the right Inspector drawer for maximum canvas space."""
+        target = bool(visible)
+        self._inspector.setVisible(target)
+        btn = self._app_toolbar.inspector_btn
+        if btn.isChecked() != target:
+            btn.blockSignals(True)
+            btn.setChecked(target)
+            btn.blockSignals(False)
+
+    def apply_theme(self, theme_id: str, scale_id: str | None = None) -> Tokens:
+        """Switch workstation theme & UI scale live across every panel and dialog."""
+        tid = theme_id if theme_id in THEME_PRESETS else "obsidian"
+        sid = (scale_id or self._scale_id) if (scale_id or self._scale_id) in SCALE_PRESETS else "normal"
+        self._theme_id = tid
+        self._scale_id = sid
+        self.tokens = get_theme_tokens(tid, sid)
+        apply_app_palette(QApplication.instance(), self.tokens)
+        qss = build_stylesheet(self.tokens)
+        self.setStyleSheet(qss)
+        self._app_toolbar.update_theme_label(tid, self.tokens)
+
+        for widget in (
+            self._dataset_panel,
+            self._dataset_panel.project,
+            self._viewer_panel,
+            self._inspector,
+            self._inspector.results_panel,
+            self._composer,
+            self._node_inspector,
+            self._hyperview_controls,
+            self._hyperview_dimensions,
+            self._dag_popout,
+            self._hyperview_popout,
+            self._plugin_dialog,
+            self._roi_window,
+        ):
+            if widget is not None:
+                try:
+                    widget.tokens = self.tokens
+                except Exception:
+                    pass
+                widget.setStyleSheet(qss)
+
+        if self._workflow_dag is not None:
+            self._workflow_dag.set_tokens(self.tokens)
+        if self._theme_dialog is not None:
+            self._theme_dialog.sync_tokens(tid, sid, self.tokens)
+
+        try:
+            settings = QSettings("momia3", "Appearance")
+            settings.setValue("theme_id", tid)
+            settings.setValue("scale_id", sid)
+        except Exception:
+            pass
+        self.theme_changed.emit(tid, sid)
+        return self.tokens
+
+    def open_theme_settings(self) -> None:
+        """Open the live Appearance & Theme Settings dialog."""
+        if self._theme_dialog is None:
+            dlg = ThemeSettingsDialog(self._theme_id, self._scale_id, self.tokens, self)
+            dlg.appearance_changed.connect(self.apply_theme)
+            self._theme_dialog = dlg
+        else:
+            self._theme_dialog.sync_tokens(self._theme_id, self._scale_id, self.tokens)
+        self._theme_dialog.show()
+        self._theme_dialog.raise_()
+        self._theme_dialog.activateWindow()
 
     def _ensure_roi_session(self):
         from .roi_manager import demo_roi_session
@@ -572,11 +900,11 @@ class MainShell(QWidget):
     def set_workflow_mode(self, enabled: bool) -> None:
         """Toggle between minimalist Simple mode and 50/50 ComfyUI Workflow DAG mode."""
         target = bool(enabled)
-        btn = self._viewer_panel._workflow_button
-        if btn.isChecked() != target:
-            btn.blockSignals(True)
-            btn.setChecked(target)
-            btn.blockSignals(False)
+        for btn in (self._viewer_panel._workflow_button, self._app_toolbar.workflow_btn):
+            if btn.isChecked() != target:
+                btn.blockSignals(True)
+                btn.setChecked(target)
+                btn.blockSignals(False)
         self._workflow_mode = target
         if target:
             self._ensure_hyperview()
@@ -651,13 +979,14 @@ class MainShell(QWidget):
         self._ensure_composer()
 
     def _sync_magic_button(self, enabled: bool) -> None:
-        btn = self._viewer_panel._magic_button
-        if btn.isChecked() != enabled:
-            btn.blockSignals(True)
-            btn.setChecked(enabled)
-            btn.blockSignals(False)
+        for btn in (self._viewer_panel._magic_button, self._app_toolbar.wand_btn):
+            if btn.isChecked() != enabled:
+                btn.blockSignals(True)
+                btn.setChecked(enabled)
+                btn.blockSignals(False)
 
     def _on_magic_wand_toggled(self, enabled: bool) -> None:
+        self._sync_magic_button(bool(enabled))
         self._ensure_hyperview()
         if self._composer is None:
             return
@@ -744,6 +1073,138 @@ class MainShell(QWidget):
             QMessageBox.warning(self, "Load failed", f"{path}\n\n{exc}")
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _sync_project_toolbar_state(self, project: Any) -> None:
+        is_proj = project is not None
+        self._app_toolbar.save_labels_btn.setEnabled(is_proj)
+        self._app_toolbar.init_proj_btn.setVisible(not is_proj)
+        if is_proj:
+            self._app_toolbar.project_badge.setText(f"Project · {project.name}")
+            self._app_toolbar.project_badge.setProperty("role", "chip-ok")
+        else:
+            self._app_toolbar.project_badge.setText("Folder")
+            self._app_toolbar.project_badge.setProperty("role", "chip")
+        self._app_toolbar.project_badge.style().unpolish(self._app_toolbar.project_badge)
+        self._app_toolbar.project_badge.style().polish(self._app_toolbar.project_badge)
+
+    def _on_project_changed(self, project: Any) -> None:
+        self._active_project = project
+        self._sync_project_toolbar_state(project)
+
+    def _overlay_project_labels(self, project: Any, fov_id: int) -> None:
+        if self._viewer_panel._hyperview is None:
+            return
+        viewer = self._viewer_panel._hyperview.viewer
+        layer_name = "Labels (Project)"
+        if not project.has_labels(fov_id):
+            if layer_name in viewer.layers:
+                viewer.layers.remove(layer_name)
+            return
+        labels = project.get_labels(fov_id)
+        if labels.ndim == 3 and labels.shape[0] == 1:
+            labels = labels[0]
+        if layer_name in viewer.layers:
+            viewer.layers[layer_name].data = labels
+            viewer.layers[layer_name].visible = True
+        else:
+            viewer.add_labels(labels, name=layer_name, opacity=0.45)
+
+    def save_active_labels_to_project(self) -> bool:
+        """Save the active Napari Labels layer back into the open momia3.Project."""
+        sidebar = self._dataset_panel.project
+        if sidebar.active_project is None or sidebar.active_fov_id is None:
+            return False
+        hv = self._viewer_panel._hyperview
+        viewer = hv.viewer if hv is not None else None
+        if viewer is None:
+            return False
+        label_layer = None
+        if "Labels (Project)" in viewer.layers:
+            label_layer = viewer.layers["Labels (Project)"]
+        else:
+            for layer in reversed(list(viewer.layers)):
+                if type(layer).__name__ == "Labels":
+                    label_layer = layer
+                    break
+        if label_layer is None:
+            return False
+        sidebar.save_labels_to_project(label_layer.data)
+        return True
+
+    def _load_project_fov(self, project: Any, fov_id: int, calibrated: bool = False) -> None:
+        from ..io import ChannelData, DEFAULT_LUTS, LoadedImage
+
+        try:
+            row = project._fov_row(int(fov_id))
+            resolved_path = project.resolve_source_uri(row["source_uri"])
+            scene_index = int(row.get("scene_index") or 0)
+            batch_id = row.get("batch_id")
+            has_basic = bool(batch_id and project.has_calibration("basic", batch_id))
+            has_picasso = bool(batch_id and project.has_calibration("picasso", batch_id))
+            has_drift = project.has_calibration("alignment", "channel_drift")
+            use_calibrated = bool(calibrated and (has_basic or has_picasso or has_drift))
+
+            if not use_calibrated:
+                self._load_project_image(str(resolved_path), scene=scene_index)
+                self._overlay_project_labels(project, int(fov_id))
+                return
+
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._ensure_hyperview()
+                raw_loaded = project.open_raw_fov(int(fov_id))
+                cal_channels: list[ChannelData] = []
+                for idx, ch in enumerate(raw_loaded.channels):
+                    arr = project.get_calibrated_frame(
+                        int(fov_id),
+                        ch.name,
+                        t=0,
+                        apply_basic=has_basic,
+                        apply_drift=has_drift,
+                        apply_picasso=has_picasso,
+                    )
+                    cal_channels.append(
+                        ChannelData(
+                            data=arr,
+                            name=ch.name,
+                            lut=ch.lut or DEFAULT_LUTS[idx % len(DEFAULT_LUTS)],
+                        )
+                    )
+                cal_loaded = LoadedImage(
+                    path=resolved_path,
+                    axes="YX",
+                    channels=cal_channels,
+                    source=f"{project.name} · Calibrated",
+                    pixel_microns=float(row["pixel_microns"]),
+                    time_interval_s=row.get("time_interval_s"),
+                    scenes=raw_loaded.scenes,
+                    scene_index=scene_index,
+                    backend=raw_loaded.backend,
+                )
+                self._current_image_path = str(resolved_path)
+                widget = self._viewer_panel._hyperview
+                reused = widget.load_image(cal_loaded, preserve_display=False)
+                if self._hyperview_controls is not None:
+                    if reused:
+                        self._hyperview_controls.sync_all()
+                    else:
+                        self._hyperview_controls.bind_layers(widget.layers)
+                if self._hyperview_dimensions is not None:
+                    self._hyperview_dimensions.bind_layers(widget.layers)
+                info = f"FOV #{fov_id} · {row.get('scene_name') or resolved_path.name} · Calibrated"
+                if row.get("pixel_microns") is not None:
+                    info += f" · {float(row['pixel_microns']):.3g} µm/px"
+                self._viewer_panel.set_source_info(
+                    info,
+                    axes="YX",
+                    scenes=(),
+                    scene_index=0,
+                )
+                self._overlay_project_labels(project, int(fov_id))
+            finally:
+                QApplication.restoreOverrideCursor()
+        except Exception as exc:
+            QMessageBox.warning(self, "Load FOV failed", f"FOV #{fov_id}\n\n{exc}")
 
     def _on_scene_changed(self, scene_index: int) -> None:
         if self._current_image_path:

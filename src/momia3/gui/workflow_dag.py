@@ -69,7 +69,7 @@ from .dag_engine import (
 )
 from .icons import line_icon
 from .node_inspector import NodeParamInspector, WorkflowJsonDialog
-from .theme import DARK, Tokens, build_stylesheet
+from .theme import DARK, Palette, Tokens, build_stylesheet
 
 __all__ = [
     "DagGraphicsView",
@@ -202,11 +202,14 @@ class DagNodeItem(QGraphicsObject):
         self,
         spec: DagNodeSpec,
         desc: DagOpDescriptor | None,
+        palette: Palette = DARK,
     ) -> None:
         super().__init__()
         self.spec = spec
         self.desc = desc
         self.node_id = spec.id
+        self._palette = palette
+        self._hovered = False
         self.is_focused = False
         self.thumbnail: QImage | None = None
         self.node_h = NODE_H
@@ -225,6 +228,20 @@ class DagNodeItem(QGraphicsObject):
         )
         self.setAcceptHoverEvents(True)
         self._build_sockets()
+
+    def set_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self.update()
+
+    def hoverEnterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().hoverLeaveEvent(event)
 
     def _build_sockets(self) -> None:
         if self.desc is None:
@@ -260,8 +277,9 @@ class DagNodeItem(QGraphicsObject):
             new_h = NODE_H
         else:
             self.thumbnail = out.thumbnail
-            self.time_text = f"{out.elapsed_ms:.1f}ms" if not out.cached else "cached"
+            self.time_text = "⚡ cached" if out.cached else f"{out.elapsed_ms:.1f}ms"
             self.summary_text = out.summary
+            self.setToolTip(out.summary if out.summary.startswith("err:") else "")
             if self.thumbnail is not None and not self.thumbnail.isNull():
                 iw = max(1, int(self.thumbnail.width()))
                 ih = max(1, int(self.thumbnail.height()))
@@ -291,11 +309,21 @@ class DagNodeItem(QGraphicsObject):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setOpacity(0.60 if self.spec.bypass else 1.0)
 
+        p = self._palette
+        is_err = self.summary_text.startswith("err:")
         rect = QRectF(0.0, 0.0, NODE_W, self.node_h)
-        bg = QColor("#252932")
-        hdr_bg = QColor("#1e222a")
-        border_color = QColor("#4c7896" if self.is_focused else ("#a855f7" if self.spec.bypass else "#3d4452"))
-        pen = QPen(border_color, 2.0 if self.is_focused else 1.2)
+        bg = QColor(p.dag_node)
+        hdr_bg = QColor(p.dag_header)
+        border_color = QColor(
+            p.danger
+            if is_err
+            else (
+                p.accent
+                if self.is_focused
+                else ("#a855f7" if self.spec.bypass else p.dag_node_border)
+            )
+        )
+        pen = QPen(border_color, 2.0 if (self.is_focused or is_err) else 1.1)
         if self.spec.bypass:
             pen.setStyle(Qt.DashLine)
 
@@ -307,7 +335,7 @@ class DagNodeItem(QGraphicsObject):
         hdr_path = QPainterPath()
         hdr_path.addRoundedRect(QRectF(0.0, 0.0, NODE_W, HEADER_H), 7.0, 7.0)
         painter.fillPath(hdr_path, hdr_bg)
-        painter.setPen(QPen(QColor("#343a46"), 1.0))
+        painter.setPen(QPen(QColor(p.dag_node_border), 1.0))
         painter.drawLine(QPointF(1.0, HEADER_H), QPointF(NODE_W - 1.0, HEADER_H))
 
         cat = self.desc.category if self.desc else "enhance"
@@ -317,7 +345,7 @@ class DagNodeItem(QGraphicsObject):
         painter.drawEllipse(QPointF(11.0, HEADER_H / 2.0), 4.0, 4.0)
 
         # Title + eye badge
-        painter.setPen(QColor("#e5e7eb"))
+        painter.setPen(QColor(p.text))
         font = QFont()
         font.setPointSize(9)
         font.setBold(True)
@@ -328,7 +356,11 @@ class DagNodeItem(QGraphicsObject):
             self.spec.title[:18],
         )
 
-        badge_color = "#38bdf8" if self.is_focused else ("#c084fc" if self.spec.bypass else "#71717a")
+        badge_color = (
+            p.accent
+            if self.is_focused
+            else ("#c084fc" if self.spec.bypass else p.text_dim)
+        )
         painter.setPen(QColor(badge_color))
         font.setPointSize(8)
         font.setBold(False)
@@ -346,24 +378,42 @@ class DagNodeItem(QGraphicsObject):
         tx = 16.0 + (avail_w - draw_w) * 0.5
         ty = HEADER_H + 6.0
         thumb_rect = QRectF(tx, ty, draw_w, draw_h)
-        painter.setBrush(QColor("#111318"))
-        painter.setPen(QPen(QColor("#343a46"), 1.0))
+        painter.setBrush(QColor(p.viewer_bg))
+        painter.setPen(QPen(QColor(p.dag_node_border), 1.0))
         painter.drawRoundedRect(thumb_rect, 4.0, 4.0)
         if self.thumbnail is not None and not self.thumbnail.isNull():
             painter.drawImage(thumb_rect.adjusted(1.0, 1.0, -1.0, -1.0), self.thumbnail)
         else:
             is_warn = self.summary_text.startswith(("unwired", "waiting", "err:", "needs"))
-            painter.setPen(QColor("#fbbf24" if is_warn else "#6b7280"))
-            msg = "Needs wire" if self.summary_text in ("unwired", "waiting") else "No preview"
+            painter.setPen(QColor(p.danger if is_err else (p.warning if is_warn else p.text_dim)))
+            msg = (
+                "Error"
+                if is_err
+                else ("Needs wire" if self.summary_text in ("unwired", "waiting") else "No preview")
+            )
             painter.drawText(thumb_rect, Qt.AlignCenter, msg)
 
+        # Compact socket labels when hovered or focused (so multi-port nodes stay legible)
+        if self._hovered or self.is_focused:
+            s_font = QFont()
+            s_font.setPointSize(7)
+            painter.setFont(s_font)
+            for name, sock in self.input_sockets.items():
+                sy = sock.pos().y()
+                tag_rect = QRectF(8.0, sy - 6.0, 56.0, 12.0)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(p.dag_header))
+                painter.drawRoundedRect(tag_rect, 2.0, 2.0)
+                painter.setPen(QColor(p.text))
+                painter.drawText(tag_rect.adjusted(2.0, 0.0, 0.0, 0.0), Qt.AlignVCenter | Qt.AlignLeft, name[:10])
+
         # Footer summary + time
-        is_err = self.summary_text.startswith(("unwired", "waiting", "err:", "needs"))
-        painter.setPen(QColor("#fbbf24" if is_err else "#9ca3af"))
+        is_warn = self.summary_text.startswith(("unwired", "waiting", "err:", "needs"))
+        painter.setPen(QColor(p.danger if is_err else (p.warning if is_warn else p.text_dim)))
         font.setPointSize(8)
         painter.setFont(font)
         foot = QRectF(10.0, self.node_h - 19.0, NODE_W - 20.0, 16.0)
-        painter.drawText(foot, Qt.AlignLeft | Qt.AlignVCenter, self.summary_text[:16])
+        painter.drawText(foot, Qt.AlignLeft | Qt.AlignVCenter, self.summary_text[:17])
         painter.drawText(foot, Qt.AlignRight | Qt.AlignVCenter, self.time_text)
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
@@ -619,9 +669,11 @@ class DagGraphicsView(QGraphicsView):
         self,
         catalog: Mapping[str, DagOpDescriptor],
         parent: QWidget | None = None,
+        tokens: Tokens | None = None,
     ) -> None:
         super().__init__(parent)
         self.catalog = catalog
+        self._tokens = tokens or Tokens()
         self._scene = QGraphicsScene(self)
         self._scene.setSceneRect(-400, -300, 2600, 1400)
         self.setScene(self._scene)
@@ -629,7 +681,7 @@ class DagGraphicsView(QGraphicsView):
         self.setDragMode(QGraphicsView.NoDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
-        self.setBackgroundBrush(QBrush(QColor("#16181d")))
+        self.setBackgroundBrush(QBrush(QColor(self._tokens.palette.dag_canvas)))
 
         self.workflow = DagWorkflow()
         self.node_items: dict[str, DagNodeItem] = {}
@@ -643,20 +695,53 @@ class DagGraphicsView(QGraphicsView):
         self.cache_badge = QLabel("Cache: 0 MB", self.viewport())
         self.cache_badge.setObjectName("DagCacheBadge")
         self.cache_badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._apply_badge_style()
+        self.cache_badge.adjustSize()
+        self.cache_badge.show()
+        self.viewport().installEventFilter(self)
+        self._position_overlays()
+
+    def _apply_badge_style(self) -> None:
+        p = self._tokens.palette
         self.cache_badge.setStyleSheet(
             "QLabel#DagCacheBadge {"
-            " background: rgba(18, 21, 27, 210);"
-            " color: #94a3b8;"
-            " border: 1px solid rgba(148, 163, 184, 55);"
+            f" background: {p.dag_header};"
+            f" color: {p.text_dim};"
+            f" border: 1px solid {p.dag_node_border};"
             " border-radius: 6px;"
             " padding: 3px 8px;"
             " font-size: 10px;"
             "}"
         )
-        self.cache_badge.adjustSize()
-        self.cache_badge.show()
-        self.viewport().installEventFilter(self)
-        self._position_overlays()
+
+    def set_tokens(self, tokens: Tokens) -> None:
+        self._tokens = tokens
+        self.setBackgroundBrush(QBrush(QColor(tokens.palette.dag_canvas)))
+        self._apply_badge_style()
+        for item in self.node_items.values():
+            item.set_palette(tokens.palette)
+        self.viewport().update()
+
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        super().drawBackground(painter, rect)
+        p = self._tokens.palette
+        if not p.show_dag_grid:
+            return
+        step = 24
+        left = int(rect.left()) - (int(rect.left()) % step)
+        top = int(rect.top()) - (int(rect.top()) % step)
+        right = int(rect.right()) + 1
+        bottom = int(rect.bottom()) + 1
+        painter.save()
+        painter.setPen(QPen(QColor(p.dag_grid), 1.4, Qt.SolidLine, Qt.RoundCap))
+        pts = [
+            QPointF(float(x), float(y))
+            for x in range(left, right, step)
+            for y in range(top, bottom, step)
+        ]
+        if pts:
+            painter.drawPoints(pts)
+        painter.restore()
 
     def load_workflow(self, workflow: DagWorkflow) -> None:
         self.workflow = workflow
@@ -674,7 +759,7 @@ class DagGraphicsView(QGraphicsView):
 
         for node in self.workflow.nodes:
             desc = self.catalog.get(node.op)
-            item = DagNodeItem(node, desc)
+            item = DagNodeItem(node, desc, palette=self._tokens.palette)
             if node.id in prev_visuals:
                 thumb, sum_txt, time_txt, nh, tsize = prev_visuals[node.id]
                 item.thumbnail = thumb
@@ -1017,6 +1102,7 @@ class WorkflowDagPanel(QWidget):
 
         self.catalog = build_dag_catalog()
         self.cache = BoundedDagCache()
+        self._full_frame_cache = BoundedDagCache()
         self._disposed = False
         self._popped_out = False
         self._syncing_layers = False
@@ -1024,6 +1110,7 @@ class WorkflowDagPanel(QWidget):
         self._active_workers: set[DagWorker] = set()
         self._workers_by_id: dict[int, DagWorker] = {}
         self._last_result: DagExecutionResult | None = None
+        self._last_was_full_frame: bool = False
         self._undo_stack: list[DagWorkflow] = []
         self._overlay_mode = "Contour"
         self._preview_layer: Any = None
@@ -1141,7 +1228,7 @@ class WorkflowDagPanel(QWidget):
 
         root.addLayout(bar)
 
-        self.graph_view = DagGraphicsView(self.catalog, self)
+        self.graph_view = DagGraphicsView(self.catalog, self, tokens=self.tokens)
         self.cache_label = self.graph_view.cache_badge
         self.graph_view.node_selected.connect(self._on_node_selected)
         self.graph_view.node_context.connect(self._on_node_context)
@@ -1192,6 +1279,14 @@ class WorkflowDagPanel(QWidget):
     def set_overlay_mode(self, mode: str) -> None:
         self._overlay_mode = mode
         self._sync_focused_to_viewer()
+
+    def set_tokens(self, tokens: Tokens) -> None:
+        """Apply updated visual :class:`Tokens` across the DAG panel and canvas."""
+        self.tokens = tokens
+        self.setStyleSheet(build_stylesheet(tokens))
+        self.graph_view.set_tokens(tokens)
+        if self._json_dialog is not None:
+            self._json_dialog.setStyleSheet(build_stylesheet(tokens))
 
     def available_channels(self) -> list[str]:
         return self._viewer_channel_names()
@@ -1244,6 +1339,8 @@ class WorkflowDagPanel(QWidget):
         if self._disposed:
             return
         self.cache.clear()
+        self._full_frame_cache.clear()
+        self._last_was_full_frame = False
         self.graph_view.set_cache_text("Cache: 0 MB")
         channels = self._viewer_channel_names()
         if channels:
@@ -1347,6 +1444,8 @@ class WorkflowDagPanel(QWidget):
         self._active_workers.clear()
         self._workers_by_id.clear()
         self.cache.clear()
+        self._full_frame_cache.clear()
+        self._last_was_full_frame = False
         self._clear_viewer_layers()
         if self._json_dialog is not None:
             self._json_dialog.close()
@@ -1382,12 +1481,21 @@ class WorkflowDagPanel(QWidget):
 
     def _on_node_selected(self, _node_id: str) -> None:
         self._emit_selected_node()
-        self._sync_focused_to_viewer()
-        # Re-run if focused node had no retained data buffer (e.g., after full-frame eviction)
+        # Re-run in the same scope (full-frame or ROI) if focused node's data buffer
+        # was evicted during full-frame execution.
         nid = self.workflow.active_node
-        if self._last_result is not None and nid and nid in self._last_result.node_outputs:
-            if self._last_result.node_outputs[nid].data is None:
+        if (
+            self._last_result is not None
+            and nid
+            and nid in self._last_result.node_outputs
+            and self._last_result.node_outputs[nid].data is None
+        ):
+            if self._last_was_full_frame:
+                self.run_workflow(full_frame=True)
+            else:
                 self._schedule_run()
+            return
+        self._sync_focused_to_viewer()
 
     def _emit_selected_node(self) -> None:
         nid = self.workflow.active_node
@@ -1586,11 +1694,12 @@ class WorkflowDagPanel(QWidget):
             sources,
             bounds,
             catalog=self.catalog,
-            cache=None if full_frame else self.cache,
+            cache=self._full_frame_cache if full_frame else self.cache,
             context_key=f"{ctx_key}|bounds={bounds}",
             focused_node_id=self.workflow.active_node,
             is_full_frame=full_frame,
             cancel_check=lambda rid=req_id: self._disposed or rid != self._request_id,
+            allow_full_frame_cache=full_frame,
         )
         self._active_workers.add(worker)
         self._workers_by_id[req_id] = worker
@@ -1615,6 +1724,7 @@ class WorkflowDagPanel(QWidget):
         if result.cancelled:
             return
         self._last_result = result
+        self._last_was_full_frame = bool(is_full_frame)
         self.graph_view.update_execution_outputs(result.node_outputs)
         mb = self.cache.total_bytes / (1024 * 1024)
         self.graph_view.set_cache_text(f"Cache: {mb:.1f} MB")
@@ -1686,13 +1796,20 @@ class WorkflowDagPanel(QWidget):
                 arr = np.asarray(out.data, dtype=np.int32 if out.kind == "labels" else np.uint8)
                 contour = 2 if mode == "Contour" else 0
                 opacity = 0.9 if mode == "Contour" else (1.0 if mode == "Opaque" else 0.55)
-                if isinstance(existing, Labels):
+                if (
+                    isinstance(existing, Labels)
+                    and getattr(existing.data, "shape", None) == arr.shape
+                    and getattr(existing.data, "dtype", None) == arr.dtype
+                ):
                     existing.name = name
                     existing.translate = (y0, x0)
                     existing.data = arr
                     existing.opacity = opacity
                     existing.contour = contour
                     existing.blending = "translucent_no_depth"
+                    existing.visible = True
+                    if hasattr(existing, "refresh"):
+                        existing.refresh()
                     self._preview_layer = existing
                 else:
                     if existing is not None:
