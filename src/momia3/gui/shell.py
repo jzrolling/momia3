@@ -357,8 +357,10 @@ class _ViewerPanel(_Panel):
 class _InspectorPanel(_Panel):
     def __init__(self, tokens: Tokens, parent: QWidget | None = None) -> None:
         super().__init__(tokens, parent)
+        from .agent_panel import AgentCopilotPanel
+
         self.setObjectName("InspectorPanel")
-        self.setMinimumWidth(tokens.px(320))
+        self.setMinimumWidth(tokens.px(380))
         self.tabs = QTabWidget()
         self.tabs.setObjectName("InspectorTabs")
 
@@ -385,7 +387,28 @@ class _InspectorPanel(_Panel):
         self.results_panel = ResultsPanel(tokens, self)
         self.tabs.addTab(self._analyze_stack, "Analyze")
         self.tabs.addTab(self.results_panel, "Results")
-        self._layout.addWidget(self.tabs, 1)
+
+        self.vertical_splitter = QSplitter(Qt.Vertical)
+        self.vertical_splitter.setObjectName("InspectorVerticalSplitter")
+        self.vertical_splitter.setChildrenCollapsible(False)
+        self.copilot_panel = AgentCopilotPanel(tokens, self)
+        self.copilot_panel.collapse_toggled.connect(self._on_copilot_collapsed)
+
+        self.vertical_splitter.addWidget(self.tabs)
+        self.vertical_splitter.addWidget(self.copilot_panel)
+        self.vertical_splitter.setStretchFactor(0, 2)
+        self.vertical_splitter.setStretchFactor(1, 1)
+        self.vertical_splitter.setSizes([tokens.px(440), tokens.px(230)])
+        self._layout.addWidget(self.vertical_splitter, 1)
+
+    def _on_copilot_collapsed(self, collapsed: bool) -> None:
+        total = max(320, self.vertical_splitter.height() or 670)
+        if collapsed:
+            bar_h = self.tokens.px(36)
+            self.vertical_splitter.setSizes([max(180, total - bar_h), bar_h])
+        else:
+            top_h = int(total * 0.65)
+            self.vertical_splitter.setSizes([top_h, max(160, total - top_h)])
 
     def set_pipeline_widget(self, widget: QWidget) -> None:
         while self._pipeline_layout.count():
@@ -650,6 +673,7 @@ class MainShell(QWidget):
         self._workflow_dag = None
         self._dag_popout = None
         self._node_inspector = None
+        self._agent_controller = None
         self._current_image_path: str | None = None
 
         root = QVBoxLayout(self)
@@ -700,11 +724,16 @@ class MainShell(QWidget):
         splitter.addWidget(dataset)
         splitter.addWidget(viewer)
         splitter.addWidget(inspector)
-        splitter.setSizes([self.tokens.px(230), self.tokens.px(790), self.tokens.px(360)])
+        splitter.setSizes([self.tokens.px(230), self.tokens.px(750), self.tokens.px(410)])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
         root.addWidget(splitter, 1)
+
+        from .agent_controller import GuiActionController
+
+        self._agent_controller = GuiActionController(self)
+        inspector.copilot_panel.set_controller(self._agent_controller)
 
         self._load_plugins()
 
@@ -767,6 +796,8 @@ class MainShell(QWidget):
 
         if self._workflow_dag is not None:
             self._workflow_dag.set_tokens(self.tokens)
+        if getattr(self._inspector, "copilot_panel", None) is not None:
+            self._inspector.copilot_panel.set_tokens(self.tokens)
         if self._theme_dialog is not None:
             self._theme_dialog.sync_tokens(tid, sid, self.tokens)
 
@@ -852,6 +883,7 @@ class MainShell(QWidget):
             dag.set_overlay_mode(self._composer.overlay_combo.currentText())
 
         dag.node_selected.connect(self._on_dag_node_selected)
+        dag.node_agent_requested.connect(self._on_node_agent_requested)
         dag.results_ready.connect(self._on_dag_results)
         dag.popout_requested.connect(self.set_workflow_popped_out)
         node_inspector.params_changed.connect(dag.update_node_params)
@@ -941,6 +973,10 @@ class MainShell(QWidget):
         self._node_inspector.set_node(node, desc, channels=self._workflow_dag.available_channels())
         if self._workflow_mode and node is not None:
             self._inspector.tabs.setCurrentIndex(0)
+
+    def _on_node_agent_requested(self, node_id: str) -> None:
+        self.set_inspector_visible(True)
+        self._inspector.copilot_panel.focus_on_node(node_id)
 
     def _on_dag_results(self, result: Any, scope: str) -> None:
         if not self._workflow_mode:
@@ -1242,7 +1278,7 @@ class MainShell(QWidget):
         if width <= 0:
             return
         left = min(self.tokens.px(320), max(self.tokens.px(250), int(width * 0.20)))
-        right = min(self.tokens.px(420), max(self.tokens.px(340), int(width * 0.25)))
+        right = min(self.tokens.px(460), max(self.tokens.px(390), int(width * 0.28)))
         center = max(self.tokens.px(400), width - left - right)
         self._splitter.setSizes([left, center, right])
 
@@ -1252,6 +1288,8 @@ class MainShell(QWidget):
         QTimer.singleShot(0, self._ensure_hyperview)
 
     def closeEvent(self, event) -> None:
+        if getattr(self._inspector, "copilot_panel", None) is not None:
+            self._inspector.copilot_panel.dispose()
         self._viewer_panel.dispose_stage_map()
         if self._workflow_dag is not None:
             self._workflow_dag.dispose()

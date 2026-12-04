@@ -313,6 +313,81 @@ def project_run_cmd(
     )
 
 
+@app.command("mcp")
+def mcp_cmd(
+    project: Path | None = typer.Option(
+        None, "--project", "-p", help="Optional .momia3 Project directory to open."
+    ),
+    image: Path | None = typer.Option(
+        None, "--image", "-i", help="Optional raw microscopy image (.tif, .ome.tif, .zarr) to open."
+    ),
+    fov: int = typer.Option(0, "--fov", min=0, help="Initial FOV index when opening a Project."),
+    frame: int = typer.Option(0, "--frame", min=0, help="Initial time frame index."),
+    bounds: str | None = typer.Option(
+        None, "--bounds", help="Optional initial ROI bounds 'y0,y1,x0,x1'."
+    ),
+    pixel_microns: float | None = typer.Option(
+        None, "--pixel-microns", min=1e-6, help="Optional pixel size override (um/px)."
+    ),
+    toolsets: str = typer.Option(
+        "workspace,image_dag", "--toolsets", help="Comma-separated Harness toolsets to expose."
+    ),
+    auto_confirm: bool = typer.Option(
+        False, "--auto-confirm", help="Allow compile_project_pipeline writes without confirmation."
+    ),
+    read_only: bool = typer.Option(
+        False, "--read-only", help="Open Project in read-only mode."
+    ),
+) -> None:
+    """Start the headless momia3 MCP stdio server (JSON-RPC 2.0)."""
+    from momia3.agent.controller import HeadlessController
+    from momia3.agent.mcp_server import serve_stdio
+
+    parsed_bounds: tuple[int, int, int, int] | None = None
+    if bounds:
+        parts = [int(x.strip()) for x in bounds.split(",")]
+        if len(parts) != 4:
+            typer.secho("--bounds must be 'y0,y1,x0,x1'", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2)
+        parsed_bounds = (parts[0], parts[1], parts[2], parts[3])
+
+    if project is not None and image is not None:
+        typer.secho("Pass either --project or --image, not both.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        if project is not None:
+            ctrl = HeadlessController.from_project(
+                project,
+                fov_id=fov,
+                frame=frame,
+                read_only=read_only,
+                auto_confirm=auto_confirm,
+            )
+            if parsed_bounds is not None:
+                ctrl.set_bounds(parsed_bounds)
+        elif image is not None:
+            ctrl = HeadlessController.from_image(
+                image,
+                frame=frame,
+                bounds=parsed_bounds,
+                pixel_microns=pixel_microns,
+                auto_confirm=auto_confirm,
+            )
+        else:
+            ctrl = HeadlessController(
+                bounds=parsed_bounds,
+                pixel_microns=pixel_microns,
+                auto_confirm=auto_confirm,
+            )
+    except Exception as exc:
+        typer.secho(f"mcp init failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+    selected_toolsets = tuple(t.strip() for t in toolsets.split(",") if t.strip()) or None
+    serve_stdio(ctrl, toolsets=selected_toolsets)
+
+
 def main() -> None:
     """Console-script entry point."""
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")

@@ -194,6 +194,7 @@ class DagNodeItem(QGraphicsObject):
     """Compact ComfyUI-style node card with micro-thumbnail and zero stacked params."""
 
     clicked = Signal(str)
+    agent_requested = Signal(str)
     context_requested = Signal(str, QPointF)
     moved = Signal(str, float, float)
     wire_drag_started = Signal(str, str, str, bool, QPointF)
@@ -344,17 +345,29 @@ class DagNodeItem(QGraphicsObject):
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(11.0, HEADER_H / 2.0), 4.0, 4.0)
 
-        # Title + eye badge
+        # Title + Copilot ✦ button + eye badge
         painter.setPen(QColor(p.text))
         font = QFont()
         font.setPointSize(9)
         font.setBold(True)
         painter.setFont(font)
         painter.drawText(
-            QRectF(20.0, 2.0, NODE_W - 42.0, HEADER_H - 4.0),
+            QRectF(20.0, 2.0, NODE_W - 62.0, HEADER_H - 4.0),
             Qt.AlignVCenter | Qt.AlignLeft,
-            self.spec.title[:18],
+            self.spec.title[:16],
         )
+
+        # Micro ✦ Agent trigger button on node header
+        agent_rect = self._agent_btn_rect()
+        if self._hovered or self.is_focused:
+            painter.setBrush(QColor(p.dag_node))
+            painter.setPen(QPen(QColor(p.accent), 0.9))
+            painter.drawRoundedRect(agent_rect, 3.0, 3.0)
+        painter.setPen(QColor(p.accent if (self._hovered or self.is_focused) else p.text_dim))
+        afont = QFont()
+        afont.setPointSize(9)
+        painter.setFont(afont)
+        painter.drawText(agent_rect, Qt.AlignCenter, "✦")
 
         badge_color = (
             p.accent
@@ -424,8 +437,17 @@ class DagNodeItem(QGraphicsObject):
             self.moved.emit(self.node_id, self.spec.x, self.spec.y)
         return super().itemChange(change, value)
 
+    @staticmethod
+    def _agent_btn_rect() -> QRectF:
+        return QRectF(NODE_W - 40.0, 3.0, 18.0, HEADER_H - 6.0)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
+            if self._agent_btn_rect().contains(event.pos()):
+                self.clicked.emit(self.node_id)
+                self.agent_requested.emit(self.node_id)
+                event.accept()
+                return
             for item in self.scene().items(event.scenePos()):
                 if isinstance(item, _DagSocketItem) and item.node_id == self.node_id:
                     self.wire_drag_started.emit(
@@ -660,6 +682,7 @@ class DagGraphicsView(QGraphicsView):
     """Interactive ComfyUI-style canvas supporting pan, zoom, drag-wire, and double-click search."""
 
     node_selected = Signal(str)
+    node_agent_requested = Signal(str)
     node_context = Signal(str, QPointF)
     graph_mutated = Signal()
     canvas_add_requested = Signal(QPointF)
@@ -773,6 +796,7 @@ class DagGraphicsView(QGraphicsView):
                     sock.setPos(NODE_W, min(item.node_h - 12.0, HEADER_H + 22.0 + i * 16.0))
             item.is_focused = node.id == self.workflow.active_node
             item.clicked.connect(self._on_node_clicked)
+            item.agent_requested.connect(self._on_node_agent_clicked)
             item.context_requested.connect(self.node_context)
             item.moved.connect(self._on_node_moved)
             item.wire_drag_started.connect(self._start_wire_drag)
@@ -805,6 +829,11 @@ class DagGraphicsView(QGraphicsView):
         self.workflow.active_node = node_id
         self.refresh_selection_visuals()
         self.node_selected.emit(node_id)
+
+    def _on_node_agent_clicked(self, node_id: str) -> None:
+        self.workflow.active_node = node_id
+        self.refresh_selection_visuals()
+        self.node_agent_requested.emit(node_id)
 
     def refresh_selection_visuals(self) -> None:
         for nid, item in self.node_items.items():
@@ -1086,6 +1115,7 @@ class WorkflowDagPanel(QWidget):
     """ComfyUI-style DAG controller syncing ROI previews, napari, and Results."""
 
     node_selected = Signal(object, object)  # (DagNodeSpec | None, DagOpDescriptor | None)
+    node_agent_requested = Signal(str)      # node_id
     results_ready = Signal(object, str)     # (DagExecutionResult, scope)
     popout_requested = Signal(bool)         # True -> pop out full-screen, False -> dock back
 
@@ -1231,6 +1261,7 @@ class WorkflowDagPanel(QWidget):
         self.graph_view = DagGraphicsView(self.catalog, self, tokens=self.tokens)
         self.cache_label = self.graph_view.cache_badge
         self.graph_view.node_selected.connect(self._on_node_selected)
+        self.graph_view.node_agent_requested.connect(self.node_agent_requested)
         self.graph_view.node_context.connect(self._on_node_context)
         self.graph_view.graph_mutated.connect(self._on_graph_mutated)
         self.graph_view.canvas_add_requested.connect(self._open_add_dialog)
@@ -1508,6 +1539,8 @@ class WorkflowDagPanel(QWidget):
         if node is None:
             return
         menu = QMenu(self)
+        act_agent = menu.addAction("✦ Ask Agent about this node")
+        menu.addSeparator()
         act_inspect = menu.addAction("Inspect on napari")
         act_bypass = menu.addAction("Un-bypass node" if node.bypass else "Bypass node (Ctrl+B)")
         act_dup = menu.addAction("Duplicate node")
@@ -1519,7 +1552,12 @@ class WorkflowDagPanel(QWidget):
         chosen = menu.exec(screen_pos.toPoint())
         if chosen is None:
             return
-        if chosen is act_inspect:
+        if chosen is act_agent:
+            self.workflow.active_node = node_id
+            self.graph_view.refresh_selection_visuals()
+            self._emit_selected_node()
+            self.node_agent_requested.emit(node_id)
+        elif chosen is act_inspect:
             self.workflow.active_node = node_id
             self.graph_view.refresh_selection_visuals()
             self._emit_selected_node()

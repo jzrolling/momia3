@@ -5,13 +5,12 @@ and an expandable drag-and-drop Pipeline Builder dialog.
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -46,6 +45,29 @@ from skimage.measure import label as cc_label
 from napari.layers import Image, Labels, Points, Shapes
 
 from ..ops.segment import compute_dist
+from ..pipeline.dag import (
+    _CALIBRATION_OPS,
+    _DEFAULT_OVERRIDES,
+    _EXCLUDED_OPS,
+    _GEOMETRY_PROFILE_OPS,
+    _HEAVY_OPS,
+    _TORCH_OPS,
+    CATEGORY_SPECS,
+    CategoryId,
+    PortType,
+    StreamType,
+    WandOpMeta,
+    _build_lazy_cells,
+    _classify_category,
+    _classify_output_port,
+    _filter_points_in_bounds,
+    _midlines_to_shapes,
+    _outlines_to_shapes,
+    _ring_intersects_bounds,
+    _summarize_metrics,
+    _to_polars,
+    _torch_available,
+)
 from ..pipeline.registry import OpSpec, StepContext, get, list_ops
 from .icons import line_icon
 from .theme import DARK, Tokens, build_stylesheet
@@ -78,18 +100,6 @@ MAX_APPLY_HISTORY = 10
 OP_MIME = "application/x-momia3-op"
 ROW_MIME = "application/x-momia3-chain-row"
 
-CategoryId = Literal["calibration", "enhance", "segment", "geometry", "measure", "characterize"]
-PortType = Literal["image", "mask", "labels", "points", "outlines", "midlines", "table", "metrics"]
-StreamType = Literal["image", "mask", "labels"]
-
-CATEGORY_SPECS: tuple[tuple[CategoryId, str, str, str], ...] = (
-    ("calibration", "Calibrate", "op-calibrate", "#9e9e9e"),
-    ("enhance", "Enhance", "op-enhance", "#63e0e0"),
-    ("segment", "Segment", "op-segment", "#2196f3"),
-    ("geometry", "Geometry", "op-geometry", "#4caf50"),
-    ("measure", "Measure", "op-measure", "#b388ff"),
-    ("characterize", "Characterize", "op-characterize", "#ffb300"),
-)
 _CATEGORY_BY_ID: dict[str, tuple[str, str, str]] = {
     cid: (label, icon, color) for cid, label, icon, color in CATEGORY_SPECS
 }
@@ -101,75 +111,7 @@ PRESET_NAMES = (
     "Custom",
 )
 
-_EXCLUDED_OPS = frozenset({
-    "preprocess.shrink_img_local_min",
-    "preprocess.illumination_correct",
-    "preprocess.illumination_basicpy",
-    "preprocess.bleach_correct",
-    "preprocess.drift_correct",
-    "segment.prob_to_labels",
-    "segment.prob_to_result",
-    "segment.patchify",
-    "segment.unpatchify",
-    "segment.declump_result",
-    "segment.watershed_instances",
-    "measure.colocalization",
-    "localization.compartment_stats",
-})
-_CALIBRATION_OPS = frozenset({
-    "preprocess.dark_correct",
-    "preprocess.hot_pixel_correct",
-    "preprocess.vignetting_correct",
-    "preprocess.normalize",
-})
-_GEOMETRY_PROFILE_OPS = frozenset({
-    "characterize.midline_profile",
-    "characterize.outline_profile",
-    "characterize.demographic_maps",
-    "characterize.demographic_projection",
-    "localization.rod_coordinates",
-    "localization.rod_profile",
-})
-_DEFAULT_OVERRIDES: dict[str, dict[str, Any]] = {
-    "preprocess.vignetting_correct": {"estimate": "single_smooth"},
-}
-_TORCH_OPS = frozenset({"segment.omnipose_frame"})
-_HEAVY_OPS = frozenset({"segment.omnipose_frame"})
 _OVERLAY_MODES = ("Contour", "Overlay (translucent)", "Opaque", "Distance transform")
-
-
-@dataclass(frozen=True)
-class WandOpMeta:
-    """Descriptor for a 2D interactive pipeline operator."""
-
-    spec: OpSpec
-    category: CategoryId
-    input_port: StreamType
-    output_port: PortType
-    primary_input: str
-    primary_output: str
-    optional_wiring: Mapping[str, str] = field(default_factory=dict)
-    default_overrides: Mapping[str, Any] = field(default_factory=dict)
-    accepts_any_stream: bool = False
-    needs_cells: bool = False
-    needs_geometry: bool = False
-    heavy: bool = False
-    requires_torch: bool = False
-    available: bool = True
-    unavailable_reason: str = ""
-
-    @property
-    def name(self) -> str:
-        return self.spec.name
-
-    @property
-    def short_name(self) -> str:
-        return self.spec.name.split(".", 1)[-1]
-
-    @property
-    def badge(self) -> str:
-        src = "any" if self.accepts_any_stream else self.input_port
-        return f"{src} -> {self.output_port}"
 
 
 @dataclass(frozen=True)
@@ -225,55 +167,6 @@ class _NonRotatingShapes(Shapes):
     def _get_value(self, position):
         shape, vertex = super()._get_value(position)
         return shape, 7 if vertex == 9 else vertex
-
-
-def _torch_available() -> bool:
-    return importlib.util.find_spec("torch") is not None
-
-
-def _classify_category(spec: OpSpec, output_port: PortType) -> CategoryId:
-    name = spec.name
-    if name in _CALIBRATION_OPS:
-        return "calibration"
-    if name.startswith("preprocess."):
-        return "enhance"
-    if name == "segment.mask_qc":
-        return "measure"
-    if name.startswith("segment."):
-        return "segment"
-    if name in ("outline.extract_outlines", "midline.extract_midlines"):
-        return "geometry"
-    if name.startswith("measure."):
-        return "measure"
-    if output_port in ("points", "metrics", "table"):
-        return "characterize"
-    return "characterize"
-
-
-def _classify_output_port(spec: OpSpec) -> tuple[str, PortType] | None:
-    if spec.name == "outline.extract_outlines":
-        return "outlines", "outlines"
-    if spec.name == "midline.extract_midlines":
-        return "midlines", "midlines"
-    if spec.name == "characterize.find_puncta":
-        return "puncta", "points"
-    if len(spec.outputs) != 1:
-        return None
-    out_key, out_kind = next(iter(spec.outputs.items()))
-    base_kind = out_kind.rstrip("?")
-    if base_kind == "array":
-        if out_key == "labels":
-            return out_key, "labels"
-        if out_key == "mask":
-            return out_key, "mask"
-        if out_key in ("image", "dist"):
-            return out_key, "image"
-        return None
-    if base_kind in ("table", "table:cells"):
-        return out_key, "table"
-    if base_kind == "json":
-        return out_key, "metrics"
-    return None
 
 
 def build_wand_catalog() -> dict[str, WandOpMeta]:
@@ -520,151 +413,6 @@ def _materialize_2d(crop: Any) -> np.ndarray:
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D ROI crop, got shape {arr.shape}")
     return arr
-
-
-def _filter_points_in_bounds(
-    points_yx: np.ndarray,
-    hy0: int,
-    hx0: int,
-    bounds: tuple[int, int, int, int],
-) -> np.ndarray:
-    y0, y1, x0, x1 = bounds
-    pts = np.asarray(points_yx, dtype=np.float64)
-    if pts.size == 0:
-        return np.empty((0, 2), dtype=np.float64)
-    pts = pts.reshape(-1, 2).copy()
-    pts[:, 0] += hy0
-    pts[:, 1] += hx0
-    inside = (pts[:, 0] >= y0) & (pts[:, 0] < y1) & (pts[:, 1] >= x0) & (pts[:, 1] < x1)
-    return pts[inside]
-
-
-def _ring_intersects_bounds(coords_yx: np.ndarray, bounds: tuple[int, int, int, int]) -> bool:
-    if len(coords_yx) == 0:
-        return False
-    y0, y1, x0, x1 = bounds
-    cy, cx = float(coords_yx[:, 0].mean()), float(coords_yx[:, 1].mean())
-    if y0 <= cy < y1 and x0 <= cx < x1:
-        return True
-    inside = (
-        (coords_yx[:, 0] >= y0)
-        & (coords_yx[:, 0] < y1)
-        & (coords_yx[:, 1] >= x0)
-        & (coords_yx[:, 1] < x1)
-    )
-    return bool(np.any(inside))
-
-
-def _outlines_to_shapes(
-    outlines_json: Mapping[str, Any],
-    hy0: int,
-    hx0: int,
-    bounds: tuple[int, int, int, int],
-) -> list[np.ndarray]:
-    shapes: list[np.ndarray] = []
-    for ring in outlines_json.values():
-        xs = np.asarray(ring["x"], dtype=np.float64) + hx0
-        ys = np.asarray(ring["y"], dtype=np.float64) + hy0
-        if len(xs) < 3:
-            continue
-        poly = np.column_stack([ys, xs])
-        if _ring_intersects_bounds(poly, bounds):
-            shapes.append(poly)
-    return shapes
-
-
-def _midlines_to_shapes(
-    midlines_json: Mapping[str, Any],
-    hy0: int,
-    hx0: int,
-    bounds: tuple[int, int, int, int],
-) -> list[np.ndarray]:
-    paths: list[np.ndarray] = []
-    for entry in midlines_json.values():
-        for branch in entry.get("midline", ()):
-            xs = np.asarray(branch["x"], dtype=np.float64) + hx0
-            ys = np.asarray(branch["y"], dtype=np.float64) + hy0
-            if len(xs) < 2:
-                continue
-            path = np.column_stack([ys, xs])
-            if _ring_intersects_bounds(path, bounds):
-                paths.append(path)
-    return paths
-
-
-def _summarize_metrics(op_name: str, raw_out: Any) -> tuple[str, dict[str, Any]]:
-    if op_name == "segment.mask_qc" and isinstance(raw_out, Mapping):
-        total = int(raw_out.get("total_cells", 0))
-        ok = bool(raw_out.get("ok", True))
-        issues = list(raw_out.get("issues", []))
-        frames = raw_out.get("frames") or []
-        f0 = frames[0] if frames else {}
-        summary = f"{total} cells · {'ok' if ok else f'{len(issues)} issue(s)'}"
-        details: dict[str, Any] = {
-            "ok": ok,
-            "total_cells": total,
-            "border_cells": int(f0.get("border_object_count", 0)),
-            "small_cells": int(f0.get("small_object_count", 0)),
-            "area_median": f0.get("area_median"),
-            "issues": issues,
-        }
-        return summary, details
-
-    if op_name == "characterize.orientation_coherence" and isinstance(raw_out, Mapping):
-        coh = float(raw_out.get("coherence", 0.0))
-        return f"coherence {coh:.3f}", {"coherence": coh}
-
-    if isinstance(raw_out, Mapping):
-        scalar_means: dict[str, Any] = {}
-        for key, val in raw_out.items():
-            if isinstance(val, (int, float, bool)):
-                scalar_means[key] = val
-            elif isinstance(val, list) and val and all(isinstance(v, (int, float)) for v in val):
-                arr = np.asarray(val, dtype=float)
-                scalar_means[f"{key}_mean"] = float(arr.mean())
-        if scalar_means:
-            first_k, first_v = next(iter(scalar_means.items()))
-            if isinstance(first_v, float):
-                summary = f"{len(raw_out)} keys · {first_k}={first_v:.3g}"
-            else:
-                summary = f"{len(raw_out)} keys · {first_k}={first_v}"
-            return summary, scalar_means
-        return f"{len(raw_out)} items", {"count": len(raw_out)}
-
-    return str(raw_out), {"value": str(raw_out)}
-
-
-def _to_polars(table_obj: Any) -> pl.DataFrame:
-    if isinstance(table_obj, pl.DataFrame):
-        return table_obj
-    return pl.from_arrow(table_obj)
-
-
-def _build_lazy_cells(
-    labels_2d: np.ndarray,
-    intensity_2d: np.ndarray,
-    *,
-    need_geometry: bool,
-    outlines_json: Any | None,
-    midlines_json: Any | None,
-) -> tuple[Any, Any | None, Any | None]:
-    from ..ops.measure import labels_to_cells as raw_labels_to_cells
-    from ..ops.midline import extract_midlines, fill_cells_midline
-    from ..ops.outline import extract_outlines, fill_cells_geometry
-    from ..pipeline.steps import _outlines_from_json, _outlines_to_json
-
-    cells = raw_labels_to_cells(labels_2d, 0, 0, intensity={"phase": intensity_2d})
-    if not need_geometry:
-        return cells, outlines_json, midlines_json
-
-    outlines_dict = _outlines_from_json(outlines_json) if outlines_json else extract_outlines(labels_2d, intensity_2d)
-    if outlines_json is None:
-        outlines_json = _outlines_to_json(outlines_dict)
-    cells = fill_cells_geometry(cells, outlines_dict)
-
-    midlines_dict = extract_midlines(labels_2d, outlines_dict)
-    cells = fill_cells_midline(cells, midlines_dict)
-    return cells, outlines_json, midlines_json
 
 
 def execute_wand_chain(
