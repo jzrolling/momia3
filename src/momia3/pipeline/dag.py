@@ -138,6 +138,7 @@ OP_GROUP_ORDER: tuple[str, ...] = (
     "Morphology",
     "Segmentation & Geometry",
     "Measure & Characterize",
+    "External Plugins",
 )
 
 # Atomic-function grouping independent of underlying .py modules:
@@ -221,17 +222,19 @@ _LABEL_PALETTE = np.array(
 )
 
 
-def ensure_ops_loaded() -> None:
-    """Import built-in pipeline registration modules when ``REGISTRY`` is cold."""
-    if REGISTRY:
-        return
-    for mod in (
-        "momia3.pipeline.steps",
-        "momia3.pipeline.io_ops",
-        "momia3.pipeline.localization_steps",
-        "momia3.pipeline.features",
-    ):
-        importlib.import_module(mod)
+def ensure_ops_loaded(project_dir: str | Path | None = None) -> None:
+    """Import built-in pipeline registration modules and discover external plugins."""
+    if not REGISTRY:
+        for mod in (
+            "momia3.pipeline.steps",
+            "momia3.pipeline.io_ops",
+            "momia3.pipeline.localization_steps",
+            "momia3.pipeline.features",
+        ):
+            importlib.import_module(mod)
+    from momia3.pipeline.plugins import load_external_plugins
+
+    load_external_plugins(project_dir)
 
 
 def _torch_available() -> bool:
@@ -491,9 +494,9 @@ def _taxonomy_for_op(op_name: str, category: str) -> tuple[str, str, str]:
     return fallback.get(category, ("Measure & Characterize", "General", "momia3"))
 
 
-def build_dag_catalog() -> dict[str, DagOpDescriptor]:
+def build_dag_catalog(project_dir: str | Path | None = None) -> dict[str, DagOpDescriptor]:
     """Build operator descriptors for the ComfyUI-style DAG workflow engine."""
-    ensure_ops_loaded()
+    ensure_ops_loaded(project_dir)
     has_torch = _torch_available()
     catalog: dict[str, DagOpDescriptor] = {}
 
@@ -580,6 +583,10 @@ def build_dag_catalog() -> dict[str, DagOpDescriptor]:
         )
 
         grp, subgrp, origin = _taxonomy_for_op(spec.name, category)
+        if spec.provenance.get("external_plugin") == "true":
+            grp = "External Plugins"
+            subgrp = str(spec.provenance.get("category") or category).capitalize()
+            origin = f"plugin ({spec.provenance.get('scope', 'external')})"
         catalog[spec.name] = DagOpDescriptor(
             op=spec.name,
             short_name=spec.name.split(".")[-1],
@@ -1500,15 +1507,19 @@ def export_workflow_json(workflow: DagWorkflow) -> dict[str, Any]:
             "bypass": bool(node.bypass),
         }
 
-    return {
-        "name": workflow.name,
-        "version": "1",
-        "steps": steps,
-        "layout": {
-            "active_node": workflow.active_node,
-            "nodes": layout_nodes,
-        },
-    }
+    from momia3.pipeline.plugins import stamp_external_plugins
+
+    return stamp_external_plugins(
+        {
+            "name": workflow.name,
+            "version": "1",
+            "steps": steps,
+            "layout": {
+                "active_node": workflow.active_node,
+                "nodes": layout_nodes,
+            },
+        }
+    )
 
 
 def load_workflow_json(payload: Mapping[str, Any] | str) -> DagWorkflow:

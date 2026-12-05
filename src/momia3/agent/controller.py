@@ -248,6 +248,7 @@ class HeadlessController:
         self.frame = int(frame)
         self._pixel_microns = float(getattr(self.project, "pixel_microns", 0.065))
         self._sources = self._load_sources_from_project()
+        self._catalog = None
         self._cache.clear()
         self._last_result = None
         self._bounds = self._default_bounds()
@@ -277,7 +278,8 @@ class HeadlessController:
 
     def get_catalog(self) -> dict[str, DagOpDescriptor]:
         if self._catalog is None:
-            self._catalog = build_dag_catalog()
+            proj_dir = self.project.root if self.project is not None else None
+            self._catalog = build_dag_catalog(proj_dir)
         return self._catalog
 
     def _load_sources_from_project(self) -> dict[str, np.ndarray]:

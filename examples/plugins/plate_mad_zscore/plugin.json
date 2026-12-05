@@ -1,0 +1,36 @@
+{
+  "op": "plugin.plate_mad_zscore",
+  "version": "0.1.0",
+  "category": "characterize",
+  "description": "Compute robust per-group (or global) median/MAD Z-scores on numeric cell table columns and flag QC outliers.",
+  "entrypoint": "runner.py:run",
+  "shard": null,
+  "inputs": {
+    "cells": "table"
+  },
+  "outputs": {
+    "cells": "table"
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "columns": {
+        "type": "string",
+        "default": "area",
+        "description": "Comma-separated numeric column names to Z-score"
+      },
+      "group_by": {
+        "type": "string",
+        "default": "",
+        "description": "Optional grouping column (e.g. 'fov_id' or 'well'); blank = global"
+      },
+      "z_thresh": {
+        "type": "number",
+        "default": 3.5,
+        "minimum": 1.0,
+        "maximum": 20.0,
+        "description": "Absolute MAD Z-score threshold for is_qc_outlier flag"
+      }
+    }
+  }
+}

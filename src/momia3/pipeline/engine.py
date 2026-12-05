@@ -232,7 +232,11 @@ def _kinds_compatible(src: str, dst: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def validate(pipeline: Mapping[str, Any]) -> list[str]:
+def validate(
+    pipeline: Mapping[str, Any],
+    *,
+    project: str | Path | None = None,
+) -> list[str]:
     """Statically validate a pipeline; returns a list of errors (empty = OK).
 
     Checks: ``steps`` structure, unique dot-free ids, op existence, params
@@ -257,6 +261,14 @@ def validate(pipeline: Mapping[str, Any]) -> list[str]:
         errors.append("'workspace' must be a string path")
     if "project" in pipeline and not isinstance(pipeline["project"], str):
         errors.append("'project' must be a string path")
+
+    from momia3.pipeline.plugins import load_external_plugins, verify_external_plugins_lock
+
+    proj_root = Path(project).resolve() if project is not None else (
+        Path(str(pipeline["project"])) if isinstance(pipeline.get("project"), str) else None
+    )
+    load_external_plugins(proj_root if (proj_root is not None and proj_root.is_dir()) else None)
+    errors.extend(verify_external_plugins_lock(pipeline))
     steps = pipeline.get("steps")
     if not isinstance(steps, list) or not steps:
         return errors + ["pipeline 'steps' must be a non-empty list"]
@@ -624,9 +636,6 @@ def run(
         pipeline_path = Path(pipeline)
         pipeline = load_pipeline(pipeline_path)
         base_dir = pipeline_path.resolve().parent
-    errors = validate(pipeline)
-    if errors:
-        raise PipelineError(errors)
 
     project_dir: Path | None = None
     if project is not None:
@@ -635,6 +644,10 @@ def run(
         project_dir = Path(str(pipeline["project"]))
         if not project_dir.is_absolute():
             project_dir = (base_dir / project_dir).resolve()
+
+    errors = validate(pipeline, project=project_dir)
+    if errors:
+        raise PipelineError(errors)
 
     if workspace is not None:
         ws = Path(workspace).resolve()
@@ -671,7 +684,9 @@ def run(
             input_values[arg] = values[producer][out_name]
             producer_record = next(r for r in records if r.step_id == producer)
             upstream_keys.append(producer_record.cache_key)
-        key = cache_key(spec.name, spec.version, params, upstream_keys)
+        plugin_sha = spec.provenance.get("plugin_sha256", "")
+        effective_version = f"{spec.version}+{plugin_sha[:12]}" if plugin_sha else spec.version
+        key = cache_key(spec.name, effective_version, params, upstream_keys)
 
         out_paths = _resolve_out_paths(ws, sid, spec, declared_outputs)
         step_values: dict[str, Any] | None = None

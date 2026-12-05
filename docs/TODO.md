@@ -40,8 +40,8 @@
 
 ---
 
-## P2 — Hot-Pluggable `external/plugin` Operator Framework
-- [ ] **JSON-Declared External Operator Loader** (`momia3.pipeline.plugins` / `registry.py`):
+## P2 — Hot-Pluggable `external/plugin` Operator Framework (Completed)
+- [x] **JSON-Declared External Operator Loader** (`momia3.pipeline.plugins` / `registry.py`):
   - Load project-local (`<project>/plugins/<name>/`) and user-global (`~/.momia3/plugins/`) operators declared via `plugin.json` (`op`, `version`, `entrypoint`, `shard`, `inputs`/`outputs`, JSON-Schema `params`) + pure-Python `.py` runner.
   - Dynamically synthesize Pydantic parameter models so external ops share identical GUI DAG forms, cache hashing, `to_mcp()` export, and `ProcessPoolExecutor` offline sharding without updating the app.
   - Record `external_plugins` hashes in `pipeline.json` for strict offline reproducibility.

@@ -1,0 +1,46 @@
+{
+  "op": "plugin.anisodiff_denoise",
+  "version": "0.1.0",
+  "category": "enhance",
+  "description": "Perona-Malik anisotropic diffusion: suppresses intra-cellular noise while preserving sharp cell-to-cell septa and membrane edges.",
+  "entrypoint": "runner.py:run",
+  "shard": "frame",
+  "inputs": {
+    "image": "array"
+  },
+  "outputs": {
+    "image": "array"
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "n_iter": {
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "maximum": 50,
+        "description": "Number of diffusion iterations"
+      },
+      "kappa": {
+        "type": "number",
+        "default": 0.15,
+        "exclusiveMinimum": 0.0,
+        "maximum": 5.0,
+        "description": "Gradient conduction threshold (relative to image range when auto_scale=true)"
+      },
+      "gamma": {
+        "type": "number",
+        "default": 0.2,
+        "exclusiveMinimum": 0.0,
+        "maximum": 0.25,
+        "description": "Integration time step (<= 0.25 for 2D stability)"
+      },
+      "option": {
+        "type": "string",
+        "enum": ["exponential", "quadratic"],
+        "default": "exponential",
+        "description": "Perona-Malik diffusivity kernel"
+      }
+    }
+  }
+}

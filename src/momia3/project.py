@@ -1321,6 +1321,22 @@ class Project:
             return []
         return sorted(p.stem for p in self.pipelines_dir.glob("*.json"))
 
+    def list_plugins(self) -> list[str]:
+        """Return sorted directory names of project-local external plugins."""
+        if not self.plugins_dir.is_dir():
+            return []
+        return sorted(
+            p.name
+            for p in self.plugins_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and (p / "plugin.json").is_file()
+        )
+
+    def load_plugins(self):
+        """Load project-local (and user-global) external plugins into ``REGISTRY``."""
+        from momia3.pipeline.plugins import load_external_plugins
+
+        return load_external_plugins(self._root)
+
     # ------------------------------------------------------------------
     # summary / repr
     # ------------------------------------------------------------------
