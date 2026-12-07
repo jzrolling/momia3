@@ -57,6 +57,7 @@ class QcTelemetry:
     area_p10: float | None = None
     area_p50: float | None = None
     area_p90: float | None = None
+    pixel_microns: float | None = None
     large_clump_count: int = 0
     small_debris_count: int = 0
     touching_edge_ratio: float | None = None
@@ -79,6 +80,13 @@ class QcTelemetry:
                 "p50": round(self.area_p50, 1),
                 "p90": round(self.area_p90 or 0.0, 1),
             }
+            if self.pixel_microns is not None and self.pixel_microns > 0:
+                px2 = float(self.pixel_microns) ** 2
+                payload["area_um2"] = {
+                    "p10": round((self.area_p10 or 0.0) * px2, 3),
+                    "p50": round(self.area_p50 * px2, 3),
+                    "p90": round((self.area_p90 or 0.0) * px2, 3),
+                }
         if self.large_clump_count:
             payload["large_clump_count"] = self.large_clump_count
         if self.small_debris_count:
@@ -106,9 +114,16 @@ def compute_cells_qc_flags(
     mask: np.ndarray | None = None,
     min_area_px: float = 15.0,
     clump_factor: float = 2.4,
+    pixel_microns: float | None = None,
 ) -> QcTelemetry:
     """Compute deterministic QC metrics and warning flags from labels/mask/cells."""
-    qc = QcTelemetry()
+    qc = QcTelemetry(
+        pixel_microns=(
+            float(pixel_microns)
+            if pixel_microns is not None and float(pixel_microns) > 0
+            else None
+        )
+    )
 
     lbl = np.asarray(label_stack) if label_stack is not None else None
     if lbl is not None and lbl.ndim == 2 and lbl.size > 0:
@@ -157,6 +172,7 @@ def compute_cells_qc_flags(
                 labeled,
                 min_area_px=min_area_px,
                 clump_factor=clump_factor,
+                pixel_microns=pixel_microns,
             )
             return qc
 
@@ -183,14 +199,27 @@ def compute_cells_qc_flags(
                 qc.length_p50_um = float(np.median(lengths))
 
     # Build crisp warning labels
+    over_segmented_noise = False
     if qc.fg_fraction is not None:
         if qc.fg_fraction == 0.0 or qc.n_objects == 0:
             qc.warnings.append("EMPTY_FOREGROUND: 0 objects detected")
         elif qc.fg_fraction > 0.60:
+            over_segmented_noise = True
             qc.warnings.append(
                 f"OVER_SEGMENTED: foreground covers {qc.fg_fraction * 100:.1f}% of ROI (possible polarity flip)"
             )
-    if qc.large_clump_count > 0:
+        elif qc.fg_fraction > 0.40 and qc.n_objects >= 20:
+            over_segmented_noise = True
+            qc.warnings.append(
+                f"OVER_SEGMENTED_NOISE: foreground covers {qc.fg_fraction * 100:.1f}% across {qc.n_objects} objects (check intensity normalization, threshold offset, or polarity)"
+            )
+    if qc.area_p50 is not None and qc.pixel_microns is not None and qc.n_objects >= 10:
+        area_p50_um2 = qc.area_p50 * (qc.pixel_microns ** 2)
+        if area_p50_um2 < 0.45:
+            qc.warnings.append(
+                f"FRAGMENTATION: median object area {area_p50_um2:.2f} um^2 ({qc.area_p50:.0f} px) across {qc.n_objects} objects (check normalization, threshold, or declump)"
+            )
+    if qc.large_clump_count > 0 and not over_segmented_noise:
         qc.warnings.append(
             f"CLUMPS: {qc.large_clump_count} object(s) > {clump_factor:.1f}x median area (consider tuning declump/threshold)"
         )
@@ -300,7 +329,12 @@ def build_roi_l0_context(
         fout = last_result.node_outputs.get(focus) if focus else None
         lbl_arr = fout.data if (fout is not None and fout.kind == "labels") else None
         mask_arr = fout.data if (fout is not None and fout.kind == "mask") else None
-        qc = compute_cells_qc_flags(last_result.cells_table, lbl_arr, mask=mask_arr)
+        qc = compute_cells_qc_flags(
+            last_result.cells_table,
+            lbl_arr,
+            mask=mask_arr,
+            pixel_microns=pixel_microns,
+        )
         ctx["qc"] = qc.to_dict()
 
     if state_for_providers:
@@ -317,6 +351,7 @@ def build_node_l0_context(
     last_result: DagExecutionResult | None = None,
     *,
     max_hops: int = 1,
+    pixel_microns: float | None = None,
     state_for_providers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build focused L0 node context with compact param hints, 1-hop lineage, and QC."""
@@ -376,7 +411,12 @@ def build_node_l0_context(
         if (out_rec is not None and out_rec.cells_table is not None)
         else (last_result.cells_table if last_result else None)
     )
-    qc = compute_cells_qc_flags(cells_tbl, lbl_arr, mask=mask_arr)
+    qc = compute_cells_qc_flags(
+        cells_tbl,
+        lbl_arr,
+        mask=mask_arr,
+        pixel_microns=pixel_microns,
+    )
 
     ctx: dict[str, Any] = {
         "node": {

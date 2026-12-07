@@ -218,7 +218,12 @@ def _ancestors_of(workflow: DagWorkflow, target_id: str) -> set[str]:
     return seen
 
 
-def _evaluate_qc(result: DagExecutionResult, focus_node_id: str | None = None) -> dict[str, Any]:
+def _evaluate_qc(
+    result: DagExecutionResult,
+    focus_node_id: str | None = None,
+    *,
+    pixel_microns: float | None = None,
+) -> dict[str, Any]:
     fid = focus_node_id or result.focused_node_id
     fout = result.node_outputs.get(fid) if fid else None
     lbl = fout.data if (fout is not None and fout.kind == "labels") else None
@@ -231,7 +236,12 @@ def _evaluate_qc(result: DagExecutionResult, focus_node_id: str | None = None) -
                 break
             if out.kind == "mask" and isinstance(out.data, np.ndarray) and mask is None:
                 mask = out.data
-    qc = compute_cells_qc_flags(result.cells_table, lbl, mask=mask)
+    qc = compute_cells_qc_flags(
+        result.cells_table,
+        lbl,
+        mask=mask,
+        pixel_microns=pixel_microns,
+    )
     return qc.to_dict()
 
 
@@ -441,6 +451,7 @@ def _tool_inspect_node(controller: AgentController, params: InspectNodeParams) -
         catalog,
         res,
         max_hops=params.hops,
+        pixel_microns=px,
     )
     attachments: list[VisionAttachment] = [
         render_node_diptych(
@@ -579,7 +590,7 @@ def _tool_select_starter_framework(
         edited_nodes=[n.id for n in wf.nodes],
     )
     res = controller.execute(scope="roi", focus_node_id=wf.active_node)
-    qc = _evaluate_qc(res, wf.active_node)
+    qc = _evaluate_qc(res, wf.active_node, pixel_microns=px)
     atts: list[VisionAttachment] = []
     if sources:
         atts.append(
@@ -672,7 +683,11 @@ def _tool_patch_node_params(controller: AgentController, params: PatchNodeParams
     if params.auto_run and controller.get_sources():
         res = controller.execute(scope="roi", focus_node_id=params.node_id)
         out_data["summary"] = res.node_outputs[params.node_id].summary if params.node_id in res.node_outputs else ""
-        out_data["qc"] = _evaluate_qc(res, params.node_id)
+        out_data["qc"] = _evaluate_qc(
+            res,
+            params.node_id,
+            pixel_microns=controller.get_pixel_microns(),
+        )
         atts.append(
             render_node_diptych(
                 params.node_id,
@@ -823,7 +838,11 @@ def _tool_edit_workflow_graph(controller: AgentController, params: EditWorkflowG
     atts: list[VisionAttachment] = []
     if params.auto_run and controller.get_sources() and wf.nodes:
         res = controller.execute(scope="roi", focus_node_id=wf.active_node)
-        data["qc"] = _evaluate_qc(res, wf.active_node)
+        data["qc"] = _evaluate_qc(
+            res,
+            wf.active_node,
+            pixel_microns=controller.get_pixel_microns(),
+        )
         atts.append(
             render_roi_overlay(
                 controller.get_sources(),
@@ -874,7 +893,7 @@ def _tool_run_and_evaluate(controller: AgentController, params: RunAndEvaluatePa
         "total_ms": round(res.total_ms, 2),
         "focused_node_id": fid,
         "nodes": node_summaries,
-        "qc": _evaluate_qc(res, fid),
+        "qc": _evaluate_qc(res, fid, pixel_microns=controller.get_pixel_microns()),
     }
     atts: list[VisionAttachment] = []
     if params.include_overlay and controller.get_sources():
@@ -909,12 +928,22 @@ def _tool_compile_project_pipeline(
     params: CompileProjectPipelineParams,
 ) -> ToolOutcome:
     payload = controller.compile_pipeline(params.name, overwrite=params.overwrite)
-    return ToolOutcome(
-        ok=True,
-        data={
-            "name": params.name,
-            "n_steps": len(payload.get("steps", [])),
-            "saved_path": payload.get("saved_path"),
-            "pipeline_preview": payload,
-        },
-    )
+    saved_path = payload.get("saved_path")
+    base_data = {
+        "name": params.name,
+        "n_steps": len(payload.get("steps", [])),
+        "saved_path": saved_path,
+        "pipeline_preview": payload,
+    }
+    if not saved_path:
+        return ToolOutcome(
+            ok=False,
+            error=(
+                "No momia3.Project is attached, so the pipeline was NOT saved to disk. "
+                "Open a Project via select_scope(project_path=...) before calling "
+                "compile_project_pipeline (see data.pipeline_preview or resource "
+                "'momia3://workflow/current' for the in-memory JSON)."
+            ),
+            data=base_data,
+        )
+    return ToolOutcome(ok=True, data=base_data)

@@ -83,6 +83,30 @@ def test_threshold_segment_bright_foreground() -> None:
     assert not mask[5, 5]
 
 
+@pytest.mark.parametrize("method", ["isodata", "sauvola", "local", "composite"])
+def test_threshold_segment_min_size_applies_to_all_methods(method: str) -> None:
+    image = np.ones((80, 80), dtype=np.float32)
+    image[14:22, 10:60] = 0.1  # 8x50 = 400 px rod
+    image[60:64, 60:64] = 0.1  # 16 px speck
+
+    kwargs: dict = {}
+    if method == "local":
+        kwargs = {"block_size": 41, "local_offset": 0.05}
+    elif method == "sauvola":
+        kwargs = {"sauvola_window": 25, "sauvola_k": 0.1}
+
+    m_small = seg.threshold_segment(
+        image, seg.ThresholdParams(method=method, dark_foreground=True, min_size=10, **kwargs)
+    )
+    m_filtered = seg.threshold_segment(
+        image, seg.ThresholdParams(method=method, dark_foreground=True, min_size=50, **kwargs)
+    )
+    assert m_small[61, 61]
+    assert not m_filtered[61, 61]
+    assert m_filtered[18, 35]
+    assert int(m_filtered.sum()) < int(m_small.sum())
+
+
 # ---------------------------------------------------------------------------
 # prob_to_labels
 # ---------------------------------------------------------------------------

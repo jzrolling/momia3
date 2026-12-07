@@ -152,7 +152,7 @@ class ThresholdParams(BaseModel):
     sauvola_window: int = Field(9, ge=3, description="Sauvola window size (px)")
     sauvola_k: float = Field(0.05, gt=0, description="Sauvola sensitivity k")
     min_size: int = Field(
-        10, ge=0, description="Minimum object size kept in method='composite' (px)"
+        10, ge=0, description="Minimum object size kept in final mask (px)"
     )
     opening: bool = Field(
         False, description="Binary opening to delink neighbors (composite)"
@@ -303,6 +303,8 @@ def threshold_segment(
         )
     else:
         mask = _mask_composite(work, params)
+    if params.min_size > 1:
+        mask = _remove_small(mask, params.min_size)
     logger.debug("threshold_segment: method=%s", params.method)
     return np.asarray(mask, dtype=bool)
 

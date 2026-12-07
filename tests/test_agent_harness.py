@@ -283,3 +283,32 @@ def test_headless_controller_tools_upstream_fix_and_project_compile(tmp_path: Pa
     assert saved_file.is_file()
     loaded_json = json.loads(saved_file.read_text(encoding="utf-8"))
     assert len(loaded_json["steps"]) == len(ctrl.get_workflow().nodes)
+
+
+def test_compile_project_pipeline_without_project_fails_and_qc_flags_noise() -> None:
+    sources = _synthetic_bacterial_sources(shape=(128, 128))
+    mem_ctrl = HeadlessController(sources=sources, pixel_microns=0.05, auto_confirm=True)
+    res = dispatch_tool(mem_ctrl, "compile_project_pipeline", {"name": "unsaved"})
+    assert not res.ok
+    assert "NOT saved" in (res.error or "")
+    assert res.data["saved_path"] is None
+    assert len(res.data["pipeline_preview"]["steps"]) >= 1
+
+    # Simulate unnormalized local-threshold noise fragmentation (~50% foreground, 94 small fragments + 3 larger blobs)
+    noisy_lbl = np.zeros((100, 100), dtype=np.int32)
+    lid = 0
+    for r in range(0, 100, 10):
+        for c in range(0, 100, 10):
+            if r == 0 and c in (10, 30, 50):
+                continue
+            lid += 1
+            if r == 0 and c in (0, 20, 40):
+                noisy_lbl[r : r + 10, c : c + 13] = lid  # 130 px (> 2.4x 49 px)
+            else:
+                noisy_lbl[r : r + 7, c : c + 7] = lid    # 49 px = 0.1225 um^2 at 0.05 um/px; ~50% fg
+    qc = compute_cells_qc_flags(label_stack=noisy_lbl, pixel_microns=0.05)
+    assert any("OVER_SEGMENTED_NOISE" in w for w in qc.warnings)
+    assert any("FRAGMENTATION" in w for w in qc.warnings)
+    assert not any(w.startswith("CLUMPS:") for w in qc.warnings)
+    qc_dict = qc.to_dict()
+    assert "area_um2" in qc_dict and qc_dict["area_um2"]["p50"] < 0.45
