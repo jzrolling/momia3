@@ -842,9 +842,10 @@ class Project:
         loaded = self.open_raw_fov(fov_id)
         ch_idx, ch_name = self._resolve_channel_index(loaded, channel)
 
+        basic_key = batch_id or "default"
         basic_cal = (
-            self.load_basic_calibration(batch_id)
-            if (apply_basic and batch_id and self.has_calibration("basic", batch_id))
+            self.load_basic_calibration(basic_key)
+            if (apply_basic and self.has_calibration("basic", basic_key))
             else None
         )
         drift_df = (
@@ -883,6 +884,72 @@ class Project:
 
         return _prep_one(ch_idx, ch_name)
 
+    def get_calibrated_fov(
+        self,
+        fov_id: int,
+        t: int = 0,
+        *,
+        apply_basic: bool = True,
+        apply_drift: bool = True,
+        apply_picasso: bool = False,
+        drift_scope: str = "channel_drift",
+    ) -> np.ndarray:
+        """Read all channels of one FOV as a calibrated ``(C, H, W)`` float32 tensor.
+
+        Applies project-level ``(C, H, W)`` BaSiC flatfield/darkfield division in
+        one vectorized pass (with ``1.0`` identity slices on uncalibrated channels),
+        then optional drift and PICASSO unmixing.
+        """
+        row = self._fov_row(fov_id)
+        batch_id = row.get("batch_id")
+        loaded = self.open_raw_fov(fov_id)
+        ch_names = [ch.name for ch in loaded.channels]
+        arr = np.stack(
+            [
+                _extract_2d_frame(ch.data, loaded.axes, t=t).astype(np.float32, copy=False)
+                for ch in loaded.channels
+            ],
+            axis=0,
+        )
+
+        basic_key = batch_id or "default"
+        if apply_basic and self.has_calibration("basic", basic_key):
+            basic_cal = self.load_basic_calibration(basic_key)
+            flat = np.asarray(basic_cal["flatfield"], dtype=np.float32)
+            dark = basic_cal.get("darkfield")
+            if flat.ndim == 3 and flat.shape == arr.shape:
+                if dark is not None:
+                    dark_arr = np.asarray(dark, dtype=np.float32)
+                    if dark_arr.shape == arr.shape:
+                        arr = arr - dark_arr
+                    elif dark_arr.ndim == 2:
+                        arr = arr - dark_arr[None, :, :]
+                safe_flat = np.where(np.abs(flat) < 1e-6, np.float32(1.0), flat)
+                arr = (arr / safe_flat).astype(np.float32, copy=False)
+            else:
+                for idx, name in enumerate(ch_names):
+                    arr[idx] = self._apply_basic_2d(arr[idx], basic_cal, idx, name)
+
+        if apply_drift and self.has_calibration("alignment", drift_scope):
+            drift_df = self.load_drift_calibration(drift_scope)
+            for idx, name in enumerate(ch_names):
+                arr[idx] = self._apply_drift_2d(arr[idx], drift_df, fov_id, t, name)
+
+        if apply_picasso and batch_id and self.has_calibration("picasso", batch_id):
+            picasso_cal = self.load_picasso_calibration(batch_id)
+            p_channels = list(picasso_cal["meta"]["channels"])
+            if all(pc in ch_names for pc in p_channels):
+                p_indices = [ch_names.index(pc) for pc in p_channels]
+                sub = arr[p_indices]
+                matrix = np.asarray(picasso_cal["matrix"], dtype=np.float32)
+                unmixed = np.clip(np.einsum("cyx,ck->kyx", sub, matrix), 0.0, None).astype(
+                    np.float32, copy=False
+                )
+                for out_i, ch_i in enumerate(p_indices):
+                    arr[ch_i] = unmixed[out_i]
+
+        return arr.astype(np.float32, copy=False)
+
     @staticmethod
     def _apply_basic_2d(
         img: np.ndarray, basic_cal: dict[str, Any], ch_idx: int, ch_name: str
@@ -890,8 +957,10 @@ class Project:
         flat = np.asarray(basic_cal["flatfield"], dtype=np.float32)
         dark = basic_cal.get("darkfield")
         meta_channels = list(basic_cal["meta"].get("channels", ()))
+        if meta_channels and ch_name not in meta_channels:
+            return img
         if flat.ndim == 3:
-            sel = meta_channels.index(ch_name) if ch_name in meta_channels else ch_idx
+            sel = meta_channels.index(ch_name) if meta_channels else ch_idx
             if sel >= flat.shape[0]:
                 return img
             flat_2d = flat[sel]

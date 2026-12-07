@@ -43,7 +43,11 @@ from scipy.spatial import cKDTree
 from scipy.stats import rankdata
 from skimage.feature import peak_local_max
 
-from momia3.ops.outline import elliptic_fourier
+from momia3.ops.outline import (
+    CURVATURE_SPECTRAL_SCALARS,
+    curvature_shape_descriptors,
+    elliptic_fourier,
+)
 from momia3.ops.rod_frame import rod_frames, sample_line_profile as _line_profile_samples
 
 logger = logging.getLogger(__name__)
@@ -62,6 +66,7 @@ __all__ = [
     "assign_pole_age",
     "track_demographic_mean",
     "efd_shape_space",
+    "curvature_shape_space",
     "contact_metrics",
 ]
 
@@ -1586,6 +1591,104 @@ def efd_shape_space(
         "n_harmonics": int(n_harmonics),
         "n_components": int(n_components),
         "n_cells_used": len(feats),
+    }
+    return out.with_columns(columns), info
+
+
+def curvature_shape_space(
+    cells_table: pa.Table | pl.DataFrame,
+    n_samples: int = 128,
+    n_harmonics: int = 16,
+    n_components: int = 3,
+    *,
+    sigma_fine: float = 0.012,
+    sigma_mid: float = 0.03,
+    sigma_coarse: float = 0.08,
+    include_unsigned: bool = True,
+    append_scalars: bool = True,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Multi-scale signed curvature PCA shape space & contour invariants.
+
+    Computes :func:`momia3.ops.outline.curvature_shape_descriptors` across
+    all valid cell outlines in a single vectorized pass, optionally appends the
+    10 physical geometric invariants (``bending_energy``, ``contour_roughness``,
+    ``mirror_symmetry``, etc.), and appends ``curv_pc1 .. curv_pc{n_components}``
+    from standardized SVD PCA.
+    """
+    cells = _to_pa(cells_table)
+    n = cells.num_rows
+    rings: list[np.ndarray] = []
+    rows_idx: list[int] = []
+    if "outline" in cells.column_names and n:
+        for i, row in enumerate(cells.select(["outline"]).to_pylist()):
+            ring = _outline_to_closed_xy(row)
+            if ring is None:
+                continue
+            ox, oy = ring
+            rings.append(np.column_stack([ox, oy]))
+            rows_idx.append(i)
+
+    X, feat_names = curvature_shape_descriptors(
+        rings,
+        n_samples=int(n_samples),
+        n_harmonics=int(n_harmonics),
+        sigma_fine=float(sigma_fine),
+        sigma_mid=float(sigma_mid),
+        sigma_coarse=float(sigma_coarse),
+        include_unsigned=bool(include_unsigned),
+    )
+
+    # Filter out rows that turned out degenerate during resampling
+    if len(X) > 0:
+        valid_rows = np.any(np.abs(X) > _EPS, axis=1)
+        X_valid = X[valid_rows]
+        valid_idx = [row_i for row_i, ok in zip(rows_idx, valid_rows) if ok]
+    else:
+        X_valid = X
+        valid_idx = []
+
+    k = 0
+    scores = np.empty((0, 0), dtype=np.float64)
+    ratio = np.zeros(0, dtype=np.float64)
+    if len(X_valid) > 0:
+        center = X_valid.mean(axis=0)
+        scale = X_valid.std(axis=0)
+        scale[scale <= _EPS] = 1.0
+        Xs = (X_valid - center) / scale
+        U, S, _ = np.linalg.svd(Xs, full_matrices=False)
+        total = float((S**2).sum())
+        ratio = (S**2 / total) if total > _EPS else np.zeros_like(S)
+        k = min(int(n_components), S.size)
+        scores = U[:, :k] * S[:k]
+
+    columns: list[pl.Series] = []
+    if append_scalars:
+        for s_idx, col_name in enumerate(CURVATURE_SPECTRAL_SCALARS):
+            vals: list[float | None] = [None] * n
+            for feat_row_i, row_i in enumerate(valid_idx):
+                vals[row_i] = float(X_valid[feat_row_i, s_idx])
+            columns.append(pl.Series(col_name, vals, dtype=pl.Float32))
+
+    for c in range(int(n_components)):
+        values: list[float | None] = [None] * n
+        if c < k:
+            for row_i, score in zip(valid_idx, scores[:, c]):
+                values[row_i] = float(score)
+        columns.append(pl.Series(f"curv_pc{c + 1}", values, dtype=pl.Float32))
+
+    out = (
+        cells_table.clone()
+        if isinstance(cells_table, pl.DataFrame)
+        else pl.from_arrow(cells)
+    )
+    info: dict[str, Any] = {
+        "explained_variance_ratio": [float(v) for v in ratio[:k]],
+        "n_samples": int(n_samples),
+        "n_harmonics": int(n_harmonics),
+        "n_components": int(n_components),
+        "n_cells_used": len(valid_idx),
+        "feature_names": list(feat_names),
+        "scalar_columns": list(CURVATURE_SPECTRAL_SCALARS) if append_scalars else [],
     }
     return out.with_columns(columns), info
 

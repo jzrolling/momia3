@@ -50,9 +50,9 @@
 
 ## P3 — High-Value Domain Operators & Downstream Non-Image Analytics
 - [ ] **Remaining High-Priority Image / Geometry Ops from `momia2`**:
-  - Register `basicpy_torch` flatfield fitting as a `calibrate.basic` pipeline step.
+  - [x] Register `basicpy_torch` flatfield fitting as a `calibrate.basic` pipeline step.
   - Migrate `masked_mosaic_picasso` (spectral unmixing) & multi-channel `drift_corr_global`.
-  - Migrate `InShaDe` (Fourier curvature descriptors) + contour geometry (`Roughness`, `Bending_energy`, `Mirror_symmetry`).
+  - [x] Replace legacy `InShaDe` with vectorized multi-scale signed curvature spectrum (`characterize.curvature_shape_space` / `outline.curvature_shape_descriptors`) + contour geometry (`contour_roughness`, `bending_energy`, `mirror_symmetry`).
   - Add **Spot-vs-Donut** local photometry + Hungarian barcode decoding for FISH / puncta workflows.
   - Add **Demograph + Length-Binned Septal/Polar Localization** operator (with Wilson 95% CI).
 - [ ] **Non-Image Tabular Analytics (built on `Project.scan_cells(with_fov_meta=True)`)**:

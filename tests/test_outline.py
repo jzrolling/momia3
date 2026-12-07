@@ -339,3 +339,44 @@ def test_fill_cells_geometry_writes_shape_columns():
     ell = validated.column("ellipse_dev").to_pylist()[0]
     assert 0.0 <= sag < 0.1
     assert 0.0 < ell < 1.0
+
+
+def test_curvature_shape_descriptors_invariance_and_morphology():
+    """Option B curvature descriptors are SE(2)+scale invariant and separate ripples/bends."""
+    from momia3.ops.outline import (
+        CURVATURE_SPECTRAL_SCALARS,
+        curvature_shape_descriptors,
+        curvature_spectrum,
+    )
+
+    t = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+    circle = np.column_stack([20.0 * np.cos(t), 20.0 * np.sin(t)])
+    rough = np.column_stack(
+        [(20.0 + 2.5 * np.sin(10 * t)) * np.cos(t), (20.0 + 2.5 * np.sin(10 * t)) * np.sin(t)]
+    )
+    bent = _bent_ring(radius=75.0, span=1.4, width=12.0, n=90)
+
+    # Rotate 113 deg, scale 2.3x, translate (+300, -120), flip traversal order, roll start index
+    theta = np.deg2rad(113.0)
+    rot_m = np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]])
+    bent_xform = np.roll((bent * 2.3) @ rot_m + np.array([300.0, -120.0]), 37, axis=0)[::-1]
+
+    feats, names = curvature_shape_descriptors(
+        [circle, rough, bent, bent_xform, np.zeros((2, 2))],
+        n_samples=128,
+        n_harmonics=16,
+    )
+    assert feats.shape == (5, len(CURVATURE_SPECTRAL_SCALARS) + 32)
+    assert names[: len(CURVATURE_SPECTRAL_SCALARS)] == CURVATURE_SPECTRAL_SCALARS
+    assert np.all(feats[4] == 0.0)  # degenerate contour returns clean zeros
+
+    # Scale, rotation, translation, orientation-flip & cyclic shift invariance on bent cell
+    np.testing.assert_allclose(feats[2], feats[3], rtol=0.05, atol=0.05)
+
+    # Circle has mirror_symmetry ~ 1.0 and lowest bending_energy vs rough/bent
+    spec_circ = curvature_spectrum(circle)
+    spec_rough = curvature_spectrum(rough)
+    spec_bent = curvature_spectrum(bent)
+    assert spec_circ["mirror_symmetry"] > 0.99
+    assert spec_rough["contour_roughness"] > spec_circ["contour_roughness"] + 0.5
+    assert spec_bent["bending_energy"] > spec_circ["bending_energy"]

@@ -202,6 +202,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "outline.fill_cells_geometry": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "midline.fill_cells_midline": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.contact_metrics": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
+    "characterize.curvature_shape_space": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.orientation_coherence": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.assign_pole_age": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.growth_stats": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),

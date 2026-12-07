@@ -35,7 +35,7 @@ References
 from __future__ import annotations
 
 import logging
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -51,6 +51,10 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "extract_outlines",
     "curvature_features",
+    "CURVATURE_SPECTRAL_SCALARS",
+    "resample_equidistant",
+    "curvature_shape_descriptors",
+    "curvature_spectrum",
     "elliptic_fourier",
     "ellipse_deviation",
     "chord_sagitta_ratio",
@@ -66,6 +70,20 @@ CURVATURE_COLUMNS: tuple[str, ...] = (
     "curv_q3",
 )
 """Scalar curvature columns written by :func:`fill_cells_geometry`."""
+
+CURVATURE_SPECTRAL_SCALARS: tuple[str, ...] = (
+    "bending_energy",
+    "contour_roughness",
+    "mirror_symmetry",
+    "curv_std_mid",
+    "curv_neg_frac_mid",
+    "curv_std_coarse",
+    "curv_neg_frac_coarse",
+    "curv_skewness",
+    "curv_p02",
+    "curv_p98",
+)
+"""Scalar geometric invariants produced by :func:`curvature_shape_descriptors`."""
 
 SHAPE_COLUMNS: tuple[str, ...] = ("ellipse_dev", "sagitta_ratio")
 """Simple-shape descriptor columns written by fill_cells_geometry."""
@@ -954,6 +972,242 @@ def elliptic_fourier(outline: np.ndarray, n_harmonics: int = 10) -> np.ndarray:
     if coeffs[0, 0] < 0:
         coeffs = -coeffs
     return coeffs
+
+
+# ---------------------------------------------------------------------------
+# multi-scale signed curvature shape spectrum (vectorized SE(2)+scale invariant)
+# ---------------------------------------------------------------------------
+
+
+def resample_equidistant(
+    outlines: Sequence[np.ndarray],
+    n_samples: int = 128,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resample a batch of 2D closed outlines onto fixed-length arc-length grids.
+
+    Parameters
+    ----------
+    outlines : sequence of numpy.ndarray
+        Each element is an ``(M_i, 2)`` ``(x, y)`` outline (open or closed).
+    n_samples : int
+        Fixed number of equidistant samples per resampled contour (>= 16).
+
+    Returns
+    -------
+    rings : numpy.ndarray
+        ``(B, n_samples, 2)`` float64 resampled closed contours.
+    perimeters : numpy.ndarray
+        ``(B,)`` float64 contour perimeters (0 for degenerate rings).
+    valid : numpy.ndarray
+        ``(B,)`` bool mask indicating non-degenerate contours.
+    """
+    n_s = int(n_samples)
+    if n_s < 16:
+        raise ValueError(f"n_samples must be >= 16, got {n_samples}")
+    b = len(outlines)
+    rings = np.zeros((b, n_s, 2), dtype=np.float64)
+    perimeters = np.zeros(b, dtype=np.float64)
+    valid = np.zeros(b, dtype=bool)
+    if b == 0:
+        return rings, perimeters, valid
+
+    u_grid = np.linspace(0.0, 1.0, n_s, endpoint=False)
+    for i, item in enumerate(outlines):
+        xy = np.asarray(item, dtype=np.float64)
+        if xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 3 or not np.isfinite(xy).all():
+            continue
+        closed = xy if np.allclose(xy[0], xy[-1], atol=1e-12) else np.vstack([xy, xy[:1]])
+        deltas = np.diff(closed, axis=0)
+        seg = np.hypot(deltas[:, 0], deltas[:, 1])
+        keep = seg > 1e-12
+        if int(np.count_nonzero(keep)) < 3:
+            continue
+        # Rebuild clean deduplicated closed polyline
+        pts = np.vstack([closed[0:1], closed[1:][keep]])
+        if not np.allclose(pts[0], pts[-1], atol=1e-12):
+            pts = np.vstack([pts, pts[:1]])
+        seg_clean = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+        arc = np.empty(len(pts), dtype=np.float64)
+        arc[0] = 0.0
+        np.cumsum(seg_clean, out=arc[1:])
+        total_len = float(arc[-1])
+        if total_len <= 1e-12:
+            continue
+        t_norm = arc / total_len
+        rings[i, :, 0] = np.interp(u_grid, t_norm, pts[:, 0])
+        rings[i, :, 1] = np.interp(u_grid, t_norm, pts[:, 1])
+        perimeters[i] = total_len
+        valid[i] = True
+    return rings, perimeters, valid
+
+
+def curvature_shape_descriptors(
+    outlines: Sequence[np.ndarray],
+    *,
+    n_samples: int = 128,
+    n_harmonics: int = 16,
+    sigma_fine: float = 0.012,
+    sigma_mid: float = 0.03,
+    sigma_coarse: float = 0.08,
+    include_unsigned: bool = True,
+) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Compute vectorized multi-scale signed curvature descriptors for closed outlines.
+
+    Resamples every outline onto a uniform ``n_samples`` arc-length grid,
+    computes orientation-canonicalized dimensionless signed curvature
+    ``kappa_norm = dtheta * n_samples / (2 * pi)``, evaluates multi-scale
+    cyclic Gaussian bands via one batch ``rfft``, and returns 10 geometric
+    invariants (including bending energy, roughness, and FFT mirror symmetry)
+    followed by normalized harmonic spectra.
+    """
+    n_s = int(n_samples)
+    h = int(n_harmonics)
+    if h < 1:
+        raise ValueError(f"n_harmonics must be >= 1, got {n_harmonics}")
+
+    names: list[str] = list(CURVATURE_SPECTRAL_SCALARS)
+    names.extend(f"curv_signed_h{k}" for k in range(1, h + 1))
+    if include_unsigned:
+        names.extend(f"curv_abs_h{k}" for k in range(1, h + 1))
+    feat_names = tuple(names)
+
+    b = len(outlines)
+    if b == 0:
+        return np.empty((0, len(feat_names)), dtype=np.float64), feat_names
+
+    rings, _perims, valid = resample_equidistant(outlines, n_samples=n_s)
+    out = np.zeros((b, len(feat_names)), dtype=np.float64)
+    if not bool(valid.any()):
+        return out, feat_names
+
+    vr = rings[valid]
+    e = np.roll(vr, -1, axis=1) - vr
+    e_prev = np.roll(e, 1, axis=1)
+    cross = e_prev[..., 0] * e[..., 1] - e_prev[..., 1] * e[..., 0]
+    dot = e_prev[..., 0] * e[..., 0] + e_prev[..., 1] * e[..., 1]
+    dtheta = np.arctan2(cross, dot)
+    # Canonicalize traversal direction so total turning is positive (+2*pi)
+    sign_orient = np.where(dtheta.sum(axis=1, keepdims=True) >= 0.0, 1.0, -1.0)
+    dtheta = dtheta * sign_orient
+
+    k_signed = dtheta * (float(n_s) / (2.0 * np.pi))
+    k_abs = np.abs(k_signed)
+
+    f_signed = np.fft.rfft(k_signed, axis=1)
+    f_abs = np.fft.rfft(k_abs, axis=1)
+    freqs = np.fft.rfftfreq(n_s, d=1.0 / float(n_s))
+
+    def _band(sigma: float) -> np.ndarray:
+        if sigma <= 0.0:
+            return k_signed
+        gauss = np.exp(-2.0 * (np.pi * float(sigma) * freqs) ** 2)
+        return np.fft.irfft(f_signed * gauss[None, :], n=n_s, axis=1)
+
+    k_fine = _band(sigma_fine)
+    k_mid = _band(sigma_mid)
+    k_coarse = _band(sigma_coarse)
+
+    std_mid = k_mid.std(axis=1)
+    neg_mid = (k_mid < -0.25).mean(axis=1)
+    std_coarse = k_coarse.std(axis=1)
+    neg_coarse = (k_coarse < -0.25).mean(axis=1)
+
+    f_fine = np.fft.rfft(k_fine, axis=1)
+    bending_energy = np.log1p((k_fine**2).mean(axis=1))
+    hi_end = min(29, f_fine.shape[1])
+    pow_signed = (np.abs(f_fine[:, 1:hi_end]) ** 2) / float(n_s**2)
+    # Anchor denominator (+ 0.1) so near-circular shapes with negligible AC energy report ~0 roughness
+    total_ac = pow_signed.sum(axis=1) + 0.1
+    rough_start = min(7, pow_signed.shape[1])
+    roughness = (
+        pow_signed[:, rough_start:].sum(axis=1) / total_ac
+        if pow_signed.shape[1] > rough_start
+        else np.zeros(len(vr), dtype=np.float64)
+    )
+
+    k_c = k_fine - k_fine.mean(axis=1, keepdims=True)
+    energy_c = np.sum(k_c**2, axis=1) + 1e-12
+    f_kc = np.fft.rfft(k_c, axis=1)
+    f_rev = np.fft.rfft(k_c[:, ::-1], axis=1)
+    xcorr = np.fft.irfft(f_kc * np.conj(f_rev), n=n_s, axis=1)
+    mirror_sym = np.clip(xcorr.max(axis=1) / energy_c, -1.0, 1.0)
+
+    k_centered = k_fine - 1.0
+    skew_k = np.mean(k_centered**3, axis=1) / ((np.std(k_centered, axis=1) + 1e-6) ** 3)
+    skew_feat = np.tanh(skew_k / 3.0)
+    p02 = np.percentile(k_fine, 2.0, axis=1)
+    p98 = np.percentile(k_fine, 98.0, axis=1)
+
+    h_avail = min(h, max(0, f_signed.shape[1] - 1))
+    amp_signed = np.zeros((len(vr), h), dtype=np.float64)
+    if h_avail > 0:
+        raw_s = np.abs(f_signed[:, 1 : h_avail + 1]) / (0.5 * float(n_s))
+        raw_s = raw_s / (np.linalg.norm(raw_s, axis=1, keepdims=True) + 1e-12)
+        amp_signed[:, :h_avail] = raw_s
+
+    parts = [
+        np.column_stack(
+            [
+                bending_energy,
+                roughness,
+                mirror_sym,
+                std_mid,
+                neg_mid,
+                std_coarse,
+                neg_coarse,
+                skew_feat,
+                p02,
+                p98,
+            ]
+        ),
+        amp_signed,
+    ]
+    if include_unsigned:
+        amp_abs = np.zeros((len(vr), h), dtype=np.float64)
+        if h_avail > 0:
+            raw_a = np.abs(f_abs[:, 1 : h_avail + 1]) / (0.5 * float(n_s))
+            raw_a = raw_a / (np.linalg.norm(raw_a, axis=1, keepdims=True) + 1e-12)
+            amp_abs[:, :h_avail] = raw_a
+        parts.append(amp_abs)
+
+    out[valid] = np.hstack(parts)
+    return out, feat_names
+
+
+def curvature_spectrum(
+    outline: np.ndarray,
+    *,
+    n_samples: int = 128,
+    n_harmonics: int = 16,
+    sigma_fine: float = 0.012,
+    sigma_mid: float = 0.03,
+    sigma_coarse: float = 0.08,
+    include_unsigned: bool = True,
+) -> dict[str, Any]:
+    """Compute Option B multi-scale curvature scalars and spectra for one outline."""
+    feats, names = curvature_shape_descriptors(
+        [outline],
+        n_samples=n_samples,
+        n_harmonics=n_harmonics,
+        sigma_fine=sigma_fine,
+        sigma_mid=sigma_mid,
+        sigma_coarse=sigma_coarse,
+        include_unsigned=include_unsigned,
+    )
+    vec = feats[0]
+    n_sc = len(CURVATURE_SPECTRAL_SCALARS)
+    res: dict[str, Any] = {
+        name: float(vec[idx]) for idx, name in enumerate(CURVATURE_SPECTRAL_SCALARS)
+    }
+    res["signed_harmonics"] = [
+        float(v) for v in vec[n_sc : n_sc + int(n_harmonics)]
+    ]
+    if include_unsigned:
+        res["unsigned_harmonics"] = [
+            float(v) for v in vec[n_sc + int(n_harmonics) :]
+        ]
+    res["feature_names"] = list(names)
+    return res
 
 
 # ---------------------------------------------------------------------------

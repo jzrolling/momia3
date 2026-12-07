@@ -754,3 +754,93 @@ def test_contact_metrics_perpendicular_cells_have_zero_alignment() -> None:
     np.testing.assert_allclose(
         out["mean_neighbor_alignment"].to_numpy(), [0.0, 0.0], atol=1e-6
     )
+
+
+def test_curvature_shape_space_separates_morphotypes_and_runs_in_pipeline(tmp_path) -> None:
+    """Option B curvature_shape_space appends scalars+PCs and runs via registered pipeline steps."""
+    from momia3.pipeline import engine as pipeline_engine
+    from momia3.pipeline.registry import REGISTRY
+
+    rng = np.random.default_rng(11)
+    rows = []
+    for _ in range(6):
+        _, outline = _capsule_geometry(
+            40.0,
+            40.0,
+            angle=float(0.15 * rng.normal()),
+            length=float(28.0 * (1.0 + 0.15 * rng.normal())),
+            width=8.0,
+        )
+        rows.append({"outline": outline, "group": 0})
+    for _ in range(6):
+        outline = _bent_outline(
+            40.0, 40.0, arc_angle=float(1.3 * (1.0 + 0.05 * rng.normal())), radius=28.0, width=8.0
+        )
+        rows.append({"outline": outline, "group": 1})
+    rows.append({"outline": None, "group": 2})
+
+    table = pa.table(
+        {
+            "outline": pa.array([r["outline"] for r in rows], type=schema.OUTLINE_T),
+            "group": pa.array([r["group"] for r in rows], type=pa.int32()),
+        }
+    )
+    out, info = ch.curvature_shape_space(table, n_samples=128, n_harmonics=16, n_components=3)
+    assert info["n_cells_used"] == 12
+    for col in ("bending_energy", "contour_roughness", "mirror_symmetry", "curv_pc1", "curv_pc2"):
+        assert col in out.columns
+        assert out.schema[col] == pl.Float32
+        assert out[col].is_null()[12]
+
+    groups = out["group"].to_numpy()
+    straight_m = out["mirror_symmetry"].to_numpy()[groups == 0]
+    bent_m = out["mirror_symmetry"].to_numpy()[groups == 1]
+    assert straight_m.mean() > 0.90
+    pc1 = out["curv_pc1"].to_numpy()
+    assert abs(pc1[groups == 0].mean() - pc1[groups == 1].mean()) > (
+        pc1[groups == 0].std() + pc1[groups == 1].std()
+    )
+
+    assert "outline.curvature_spectrum" in REGISTRY
+    assert "characterize.curvature_shape_space" in REGISTRY
+
+    ctx = pipeline_engine.StepContext(step_id="curv", workspace=tmp_path, outputs={})
+    spec_space = REGISTRY["characterize.curvature_shape_space"]
+    step_out = spec_space.runner(
+        {"cells": out.select(["outline", "group"])},
+        spec_space.params_model.model_validate({"n_harmonics": 16, "n_components": 3}),
+        ctx,
+    )
+    assert step_out["pca"]["n_cells_used"] == 12
+    assert "bending_energy" in step_out["cells"].columns
+
+    spec_single = REGISTRY["outline.curvature_spectrum"]
+    one_out = spec_single.runner(
+        {"outline": rows[0]["outline"]},
+        spec_single.params_model.model_validate({}),
+        ctx,
+    )
+    assert one_out["spectrum"]["mirror_symmetry"] > 0.90
+
+    pipe = {
+        "name": "curv_space_pipe",
+        "workspace": str(tmp_path),
+        "steps": [
+            {"id": "proj", "op": "project.open", "params": {"path": str(tmp_path)}},
+            {
+                "id": "meas",
+                "op": "measure.cells",
+                "params": {"include_intensity": False},
+                "inputs": {"experiment": "proj.experiment"},
+                "outputs": {"cells": "tables/cells.parquet"},
+            },
+            {
+                "id": "curv",
+                "op": "characterize.curvature_shape_space",
+                "params": {"n_harmonics": 16, "n_components": 3},
+                "inputs": {"cells": "meas.cells"},
+                "outputs": {"cells": "tables/cells_curv.parquet", "pca": "tables/curv_pca.json"},
+            },
+        ],
+    }
+    assert pipeline_engine.validate(pipe) == []

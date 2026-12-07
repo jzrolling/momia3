@@ -1049,6 +1049,370 @@ def run_project_open(
     return {"experiment": proj.derived_zarr_path}
 
 
+class CalibrateBasicParams(basic_ops.BasicPyParams):
+    """``calibrate.basic`` step parameters."""
+
+    channels: list[str | int] | None = Field(
+        None,
+        description=(
+            "Channel names or 0-based indices to fit with BaSiC; None fits all channels. "
+            "Uncalibrated channels in the saved (C, H, W) tensor are automatically filled with 1.0."
+        ),
+    )
+    n_channels: int | None = Field(
+        None,
+        ge=1,
+        description="Explicit total channel count C for the saved (C, H, W) tensor; None uses Project channel count.",
+    )
+    batch_by: str | None = Field(
+        "batch_id",
+        description="Metadata column in Project.fovs used to group FOVs into batches (default 'batch_id').",
+    )
+    batch_id: str | None = Field(
+        None,
+        description="Explicit calibration batch key (overrides batch_by grouping when set).",
+    )
+    fov_ids: list[int] | None = Field(
+        None,
+        description="Optional explicit FOV IDs to restrict candidate pool before batch sampling.",
+    )
+    max_fovs: int = Field(
+        24, ge=1, description="Maximum number of FOV/frame samples drawn per batch."
+    )
+    sample_fraction: float | None = Field(
+        None,
+        gt=0.0,
+        le=1.0,
+        description="Optional fraction of each batch's FOVs to sample (capped by max_fovs, min 2).",
+    )
+    sample_strategy: Literal["random", "uniform", "first"] = Field(
+        "random",
+        description="Within-batch sampling order ('random' seeded, 'uniform' strided, or 'first').",
+    )
+    frame: int = Field(
+        0,
+        ge=0,
+        description="Time frame sampled per FOV (for 1-FOV timelapse batches, frames are sampled across t).",
+    )
+    seed: int = Field(42, description="Deterministic RNG seed for within-batch sampling.")
+    overwrite: bool = Field(
+        True,
+        description="Overwrite existing BaSiC calibration for the same batch key (False skips existing keys).",
+    )
+    project_path: str | None = Field(
+        None,
+        description="Optional path to a .momia3 Project directory; None uses pipeline/run project.",
+    )
+
+
+def _select_sample_positions(
+    n_items: int,
+    *,
+    max_fovs: int,
+    sample_fraction: float | None,
+    sample_strategy: str,
+    rng: np.random.Generator,
+) -> list[int]:
+    """Choose sorted deterministic sample indices within a batch."""
+    target = n_items if sample_fraction is None else max(2, int(round(n_items * float(sample_fraction))))
+    k = min(n_items, max(2, int(max_fovs)), target)
+    if k >= n_items:
+        return list(range(n_items))
+    if sample_strategy == "first":
+        return list(range(k))
+    if sample_strategy == "uniform":
+        return sorted({int(i) for i in np.linspace(0, n_items - 1, k, dtype=int)})
+    return sorted(int(i) for i in rng.choice(n_items, size=k, replace=False))
+
+
+def _resolve_basic_channel_plan(
+    proj: Any,
+    first_fov_id: int,
+    params: CalibrateBasicParams,
+) -> tuple[list[str], list[int]]:
+    """Resolve full channel list ``(len == C)`` and indices entering BaSiC."""
+    proj_channels = list(proj.channels)
+    if not proj_channels:
+        raw_loaded = proj.open_raw_fov(first_fov_id)
+        proj_channels = [str(ch.name) for ch in raw_loaded.channels]
+
+    total_c = max(int(params.n_channels or 0), len(proj_channels))
+    if total_c < 1:
+        raise ValueError(
+            "calibrate.basic could not infer channel count; set params.n_channels or params.channels."
+        )
+    full_channels = list(proj_channels) + [
+        f"ch{i}" for i in range(len(proj_channels), total_c)
+    ]
+
+    if params.channels is None:
+        return full_channels, list(range(total_c))
+
+    fit_indices: list[int] = []
+    for item in params.channels:
+        if isinstance(item, int) or (isinstance(item, str) and item.isdigit() and item not in full_channels):
+            idx = int(item)
+            if not 0 <= idx < total_c:
+                raise IndexError(
+                    f"Channel index {idx} out of range for C={total_c} ({full_channels})"
+                )
+        else:
+            name = str(item)
+            if name not in full_channels:
+                raise KeyError(
+                    f"Unknown channel {name!r} in project; available: {full_channels}"
+                )
+            idx = full_channels.index(name)
+        if idx not in fit_indices:
+            fit_indices.append(idx)
+
+    if not fit_indices:
+        raise ValueError("calibrate.basic params.channels resolved to an empty channel list.")
+    return full_channels, fit_indices
+
+
+def _sample_basic_batch_stack(
+    proj: Any,
+    batch_key: str,
+    batch_fovs: list[tuple[int, int]],
+    channel: str | int,
+    *,
+    max_fovs: int,
+    sample_fraction: float | None,
+    sample_strategy: str,
+    frame: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, list[int], list[list[int]]]:
+    """Sample a ``(N, H, W)`` float32 calibration stack for one batch & channel."""
+    samples: list[np.ndarray] = []
+    used_fovs: list[int] = []
+    used_pairs: list[list[int]] = []
+
+    if len(batch_fovs) >= 2:
+        picks = _select_sample_positions(
+            len(batch_fovs),
+            max_fovs=max_fovs,
+            sample_fraction=sample_fraction,
+            sample_strategy=sample_strategy,
+            rng=rng,
+        )
+        for pos in picks:
+            fid, n_t = batch_fovs[pos]
+            t_idx = min(int(frame), max(0, int(n_t) - 1))
+            img = np.asarray(proj.get_raw_frame(fid, channel, t=t_idx), dtype=np.float32)
+            samples.append(img)
+            used_fovs.append(int(fid))
+            used_pairs.append([int(fid), int(t_idx)])
+    elif len(batch_fovs) == 1:
+        fid, n_t = batch_fovs[0]
+        if n_t < 2:
+            raise ValueError(
+                f"calibrate.basic batch {batch_key!r} requires >= 2 FOVs or >= 2 frames "
+                f"for channel {channel!r} (got 1 frame)."
+            )
+        t_indices = _select_sample_positions(
+            n_t,
+            max_fovs=max_fovs,
+            sample_fraction=sample_fraction,
+            sample_strategy="uniform" if sample_strategy == "random" else sample_strategy,
+            rng=rng,
+        )
+        used_fovs.append(int(fid))
+        for t_idx in t_indices:
+            img = np.asarray(proj.get_raw_frame(fid, channel, t=t_idx), dtype=np.float32)
+            samples.append(img)
+            used_pairs.append([int(fid), int(t_idx)])
+    else:
+        raise ValueError(f"calibrate.basic batch {batch_key!r} has no FOVs to sample.")
+
+    ref_shape = samples[0].shape
+    for arr, pair in zip(samples, used_pairs):
+        if arr.shape != ref_shape:
+            raise ValueError(
+                f"calibrate.basic batch {batch_key!r} channel {channel!r} shape mismatch: "
+                f"fov/frame {pair} has shape {arr.shape}, expected {ref_shape}."
+            )
+    return np.stack(samples, axis=0).astype(np.float32, copy=False), used_fovs, used_pairs
+
+
+@register(
+    "calibrate.basic",
+    params_model=CalibrateBasicParams,
+    inputs={"experiment": "store?"},
+    outputs={"experiment": "store", "summary": "json"},
+    shard=None,
+    description=(
+        "Fit BaSiCpy_torch flatfield/darkfield models per batch from sampled FOVs and "
+        "save a full (C, H, W) tensor under calibrations/basic/ (uncalibrated channels = 1.0)."
+    ),
+    func=None,
+    provenance={
+        "algorithm": "BaSiC batch flatfield and darkfield calibration",
+        "sources": "Peng et al., Nature Communications 8, 14836 (2017); BaSiCPy https://github.com/peng-lab/BaSiCPy",
+        "retrieved_at": "2026-12-07T00:00:00+08:00",
+        "implementation": "vendored BaSiCpy_torch via momia3.ops.basic_correction -> Project.save_basic_calibration",
+    },
+)
+def run_calibrate_basic(
+    inputs: dict[str, Any], params: CalibrateBasicParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``calibrate.basic``."""
+    del inputs
+    from momia3.project import Project
+
+    proj = Project.open(params.project_path) if params.project_path else ctx.open_project()
+    _ = proj.store
+
+    fov_df = proj.fovs
+    if fov_df.height == 0:
+        raise ValueError("calibrate.basic requires at least one registered FOV in Project.")
+
+    if params.fov_ids is not None:
+        id_set = {int(f) for f in params.fov_ids}
+        sel_rows = [
+            row
+            for row in fov_df.iter_rows(named=True)
+            if int(row["fov_id"]) in id_set
+        ]
+    else:
+        sel_rows = [
+            row for row in fov_df.iter_rows(named=True) if bool(row.get("include", True))
+        ]
+    if not sel_rows:
+        raise ValueError("calibrate.basic found no matching/included FOVs in Project.")
+
+    full_channels, fit_indices = _resolve_basic_channel_plan(
+        proj, int(sel_rows[0]["fov_id"]), params
+    )
+    total_c = len(full_channels)
+    fitted_channel_names = [full_channels[i] for i in fit_indices]
+
+    batch_col = params.batch_by if (params.batch_by and params.batch_by in fov_df.columns) else None
+    batch_groups: dict[str, list[tuple[int, int]]] = {}
+    if params.batch_id is not None:
+        bkey = str(params.batch_id)
+        if params.fov_ids is None and batch_col is not None:
+            matched = [
+                r for r in sel_rows if str(r.get(batch_col) or "") == bkey
+            ]
+            use_rows = matched if matched else sel_rows
+        else:
+            use_rows = sel_rows
+        batch_groups[bkey] = sorted(
+            (int(r["fov_id"]), max(1, int(r.get("n_frames") or 1))) for r in use_rows
+        )
+    else:
+        for r in sel_rows:
+            raw_val = r.get(batch_col) if batch_col else None
+            bkey = str(raw_val) if (raw_val is not None and str(raw_val) != "") else "default"
+            batch_groups.setdefault(bkey, []).append(
+                (int(r["fov_id"]), max(1, int(r.get("n_frames") or 1)))
+            )
+        for bkey in batch_groups:
+            batch_groups[bkey].sort()
+
+    basic_params = basic_ops.BasicPyParams(
+        get_darkfield=params.get_darkfield,
+        smoothness_flatfield=params.smoothness_flatfield,
+        smoothness_darkfield=params.smoothness_darkfield,
+        sparse_cost_darkfield=params.sparse_cost_darkfield,
+        fitting_mode=params.fitting_mode,
+        max_iterations=params.max_iterations,
+        working_size=params.working_size,
+        device=params.device,
+    )
+    meta_params = {
+        **basic_params.model_dump(mode="json"),
+        "n_channels": total_c,
+        "fitted_channels": fitted_channel_names,
+        "fitted_indices": fit_indices,
+        "batch_by": batch_col,
+        "sample_strategy": params.sample_strategy,
+        "max_fovs": params.max_fovs,
+        "sample_fraction": params.sample_fraction,
+    }
+
+    batches_summary: dict[str, Any] = {}
+    n_fitted = 0
+    n_skipped = 0
+
+    for bkey in sorted(batch_groups):
+        if not params.overwrite and proj.has_calibration("basic", bkey):
+            n_skipped += 1
+            batches_summary[bkey] = {
+                "status": "skipped_existing",
+                "channels": full_channels,
+                "fitted_channels": fitted_channel_names,
+            }
+            continue
+
+        batch_fovs = batch_groups[bkey]
+        stacks_by_ch: dict[int, np.ndarray] = {}
+        used_fovs: list[int] = []
+        used_samples: dict[str, list[list[int]]] = {}
+
+        for pos_i, ch_idx in enumerate(fit_indices):
+            ch_name = full_channels[ch_idx]
+            ch_selector: str | int = ch_name if ch_name in proj.channels else ch_idx
+            # Same deterministic FOV selection across all fitted channels of the batch
+            rng = np.random.default_rng(int(params.seed))
+            stack, ch_fovs, ch_pairs = _sample_basic_batch_stack(
+                proj,
+                bkey,
+                batch_fovs,
+                ch_selector,
+                max_fovs=params.max_fovs,
+                sample_fraction=params.sample_fraction,
+                sample_strategy=params.sample_strategy,
+                frame=params.frame,
+                rng=rng,
+            )
+            if pos_i == 0:
+                used_fovs = ch_fovs
+            used_samples[ch_name] = ch_pairs
+            stacks_by_ch[ch_idx] = stack
+
+        flatfield_arr, darkfield_arr = basic_ops.basicpy_fit_channels(
+            stacks_by_ch,
+            n_channels=total_c,
+            params=basic_params,
+        )
+        cal_path = proj.save_basic_calibration(
+            bkey,
+            flatfield=flatfield_arr,
+            darkfield=darkfield_arr,
+            channels=full_channels,
+            used_fov_ids=used_fovs,
+            seed=params.seed,
+            params=meta_params,
+        )
+        n_fitted += 1
+        batches_summary[bkey] = {
+            "status": "fitted",
+            "calibration_path": str(cal_path),
+            "tensor_shape": list(flatfield_arr.shape),
+            "channels": full_channels,
+            "fitted_channels": fitted_channel_names,
+            "identity_channels": [
+                full_channels[i] for i in range(total_c) if i not in fit_indices
+            ],
+            "used_fov_ids": used_fovs,
+            "sampled_fov_frames": used_samples,
+            "flatfield_mean": [round(float(flatfield_arr[i].mean()), 4) for i in range(total_c)],
+            "has_darkfield": darkfield_arr is not None,
+        }
+
+    return {
+        "experiment": proj.derived_zarr_path,
+        "summary": {
+            "n_fitted": n_fitted,
+            "n_skipped": n_skipped,
+            "batches": batches_summary,
+            "calibrations": proj.list_calibrations(),
+        },
+    }
+
+
 class ProjectSegmentThresholdParams(segment_ops.ThresholdParams):
     """``project.segment_threshold`` step parameters."""
 
@@ -1100,7 +1464,7 @@ def _project_segment_fov_shard(
 @register(
     "project.segment_threshold",
     params_model=ProjectSegmentThresholdParams,
-    inputs={},
+    inputs={"experiment": "store?"},
     outputs={"experiment": "store", "summary": "json"},
     shard="fov",
     description=(
@@ -2188,6 +2552,110 @@ def _raw_curvature_features(inputs: dict[str, Any], params: CurvatureParams, ctx
     return {"curvature": outline_ops.curvature_features(ring, window=params.window)}
 
 
+class CurvatureSpectrumParams(BaseModel):
+    """Parameters of the raw ``outline.curvature_spectrum`` op."""
+
+    n_samples: int = Field(128, ge=16, description="Fixed arc-length resampling grid points")
+    n_harmonics: int = Field(16, ge=1, description="Number of curvature Fourier harmonics")
+    sigma_fine: float = Field(0.012, ge=0.0, description="Fine cyclic Gaussian band (cycles)")
+    sigma_mid: float = Field(0.03, gt=0.0, description="Midscale cyclic Gaussian band (cycles)")
+    sigma_coarse: float = Field(0.08, gt=0.0, description="Coarse cyclic Gaussian band (cycles)")
+    include_unsigned: bool = Field(True, description="Include unsigned curvature harmonics")
+
+
+class ResampleEquidistantParams(BaseModel):
+    """Parameters of ``outline.resample_equidistant``."""
+
+    n_samples: int = Field(128, ge=16, description="Fixed arc-length grid points")
+
+
+@register(
+    "outline.resample_equidistant",
+    params_model=ResampleEquidistantParams,
+    inputs={"outlines": "json"},
+    outputs={"resampled": "json"},
+    shard=None,
+    description="Resample closed outlines onto fixed-length equidistant arc-length grids.",
+    func=outline_ops.resample_equidistant,
+)
+def _raw_resample_equidistant(
+    inputs: dict[str, Any], params: ResampleEquidistantParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    raw = inputs["outlines"]
+    rings_in = [np.column_stack([r["x"], r["y"]]) for r in raw]
+    rings, perims, valid = outline_ops.resample_equidistant(
+        rings_in, n_samples=params.n_samples
+    )
+    return {
+        "resampled": {
+            "rings": _jsonable(rings),
+            "perimeters": _jsonable(perims),
+            "valid": _jsonable(valid),
+        }
+    }
+
+
+@register(
+    "outline.curvature_shape_descriptors",
+    params_model=CurvatureSpectrumParams,
+    inputs={"outlines": "json"},
+    outputs={"descriptors": "json"},
+    shard=None,
+    description=(
+        "Batch multi-scale signed curvature shape descriptors and geometric invariants "
+        "(bending energy, roughness, mirror symmetry, harmonic spectra)."
+    ),
+    func=outline_ops.curvature_shape_descriptors,
+)
+def _raw_curvature_shape_descriptors(
+    inputs: dict[str, Any], params: CurvatureSpectrumParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    raw = inputs["outlines"]
+    rings_in = [np.column_stack([r["x"], r["y"]]) for r in raw]
+    feats, names = outline_ops.curvature_shape_descriptors(
+        rings_in,
+        n_samples=params.n_samples,
+        n_harmonics=params.n_harmonics,
+        sigma_fine=params.sigma_fine,
+        sigma_mid=params.sigma_mid,
+        sigma_coarse=params.sigma_coarse,
+        include_unsigned=params.include_unsigned,
+    )
+    return {"descriptors": {"features": _jsonable(feats), "feature_names": list(names)}}
+
+
+@register(
+    "outline.curvature_spectrum",
+    params_model=CurvatureSpectrumParams,
+    inputs={"outline": "json"},
+    outputs={"spectrum": "json"},
+    shard=None,
+    description=(
+        "Multi-scale signed curvature spectrum + bending energy, roughness, and "
+        "FFT mirror symmetry invariants for one closed outline."
+    ),
+    func=outline_ops.curvature_spectrum,
+)
+def _raw_curvature_spectrum(
+    inputs: dict[str, Any], params: CurvatureSpectrumParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    ring = np.column_stack([inputs["outline"]["x"], inputs["outline"]["y"]])
+    return {
+        "spectrum": outline_ops.curvature_spectrum(
+            ring,
+            n_samples=params.n_samples,
+            n_harmonics=params.n_harmonics,
+            sigma_fine=params.sigma_fine,
+            sigma_mid=params.sigma_mid,
+            sigma_coarse=params.sigma_coarse,
+            include_unsigned=params.include_unsigned,
+        )
+    }
+
+
 class EfdParams(BaseModel):
     """Parameters of the raw ``outline.elliptic_fourier`` op."""
 
@@ -2462,6 +2930,55 @@ def _raw_efd_shape_space(inputs: dict[str, Any], params: ShapeSpaceParams, ctx: 
         inputs["cells"],
         n_harmonics=params.n_harmonics,
         n_components=params.n_components,
+    )
+    return {"cells": table, "pca": _jsonable(info)}
+
+
+class CurvatureShapeSpaceParams(BaseModel):
+    """Parameters of ``characterize.curvature_shape_space``."""
+
+    n_samples: int = Field(128, ge=16, description="Fixed arc-length resampling grid points")
+    n_harmonics: int = Field(16, ge=1, description="Number of curvature Fourier harmonics")
+    n_components: int = Field(3, ge=1, description="PCA components to keep (curv_pc1..n)")
+    sigma_fine: float = Field(0.012, ge=0.0, description="Fine cyclic Gaussian band (cycles)")
+    sigma_mid: float = Field(0.03, gt=0.0, description="Midscale cyclic Gaussian band (cycles)")
+    sigma_coarse: float = Field(0.08, gt=0.0, description="Coarse cyclic Gaussian band (cycles)")
+    include_unsigned: bool = Field(True, description="Include unsigned curvature harmonics")
+    append_scalars: bool = Field(
+        True, description="Append bending_energy, contour_roughness, mirror_symmetry, etc."
+    )
+
+
+@register(
+    "characterize.curvature_shape_space",
+    params_model=CurvatureShapeSpaceParams,
+    inputs={"cells": "table:cells"},
+    outputs={"cells": "table", "pca": "json"},
+    shard=None,
+    description=(
+        "Vectorized multi-scale signed curvature PCA shape space & contour invariants "
+        "(bending_energy, contour_roughness, mirror_symmetry, curv_pc1..n)."
+    ),
+    func=characterize_ops.curvature_shape_space,
+    provenance={
+        "algorithm": "Multi-scale signed curvature Fourier spectrum and contour invariants",
+        "implementation": "momia3 vectorized equidistant resampling + batch rfft",
+    },
+)
+def _raw_curvature_shape_space(
+    inputs: dict[str, Any], params: CurvatureShapeSpaceParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    table, info = characterize_ops.curvature_shape_space(
+        inputs["cells"],
+        n_samples=params.n_samples,
+        n_harmonics=params.n_harmonics,
+        n_components=params.n_components,
+        sigma_fine=params.sigma_fine,
+        sigma_mid=params.sigma_mid,
+        sigma_coarse=params.sigma_coarse,
+        include_unsigned=params.include_unsigned,
+        append_scalars=params.append_scalars,
     )
     return {"cells": table, "pca": _jsonable(info)}
 
