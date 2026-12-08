@@ -1413,6 +1413,107 @@ def run_calibrate_basic(
     }
 
 
+class ApplyBasicParams(BaseModel):
+    """``calibrate.apply_basic`` 2D DAG/frame BaSiC flatfield application parameters."""
+
+    batch_id: str = Field(
+        "",
+        description="BaSiC calibration batch key (blank = active FOV batch or 'default').",
+    )
+    channel: str = Field(
+        "",
+        description="Channel name or 0-based index in saved (C, H, W) tensor (blank = infer upstream).",
+    )
+    fallback: Literal["identity", "vignette"] = Field(
+        "identity",
+        description="Action when no BaSiC calibration exists ('identity' passes through; 'vignette' estimates smooth gain).",
+    )
+    smooth_sigma: float = Field(
+        32.0,
+        ge=2.0,
+        description="Gaussian sigma used when fallback='vignette' and no BaSiC calibration exists.",
+    )
+    project_path: str = Field(
+        "",
+        description="Optional .momia3 Project directory (blank = active GUI/run Project).",
+    )
+
+
+@register(
+    "calibrate.apply_basic",
+    params_model=ApplyBasicParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description=(
+        "Apply saved (C, H, W) BaSiC flatfield/darkfield calibration from the active "
+        "Project to a 2D image or ROI crop (use Project -> Fit BaSiC to fit)."
+    ),
+    func=None,
+    provenance={
+        "algorithm": "BaSiC flatfield/darkfield replay",
+        "sources": "Peng et al., Nature Communications 8, 14836 (2017)",
+        "implementation": "momia3.ops.basic_correction.basicpy_apply_2d",
+    },
+)
+def run_calibrate_apply_basic(
+    inputs: dict[str, Any], params: ApplyBasicParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Runner of ``calibrate.apply_basic`` (2D image / ROI DAG compatible)."""
+    from momia3.project import Project
+
+    img = np.asarray(inputs["image"], dtype=np.float32)
+    meta = dict(getattr(ctx, "metadata", {}) or {})
+    p_str = params.project_path.strip()
+    proj: Project | None = None
+    if p_str:
+        proj = Project.open(p_str, read_only=True)
+    elif ctx.project_path is not None and Project.is_project(ctx.project_path):
+        proj = Project.open(ctx.project_path, read_only=True)
+
+    bkey = params.batch_id.strip() or str(meta.get("batch_id") or "").strip()
+    if proj is not None and not bkey:
+        fov_id = meta.get("fov_id")
+        if fov_id is not None:
+            try:
+                bkey = str(proj._fov_row(int(fov_id)).get("batch_id") or "").strip()
+            except Exception:
+                bkey = ""
+        if not bkey:
+            if proj.has_calibration("basic", "default"):
+                bkey = "default"
+            else:
+                avail = proj.list_calibrations().get("basic", [])
+                if len(avail) == 1:
+                    bkey = avail[0]
+
+    ch_sel: str | int | None = params.channel.strip() or meta.get("inferred_channel")
+    bounds = meta.get("bounds")
+
+    if proj is not None and bkey and proj.has_calibration("basic", bkey):
+        cal = proj.load_basic_calibration(bkey)
+        corrected = basic_ops.basicpy_apply_2d(
+            img,
+            cal["flatfield"],
+            cal.get("darkfield"),
+            channel=ch_sel,
+            meta_channels=cal.get("meta", {}).get("channels", ()),
+            bounds_yxyx=bounds,
+        )
+        return {"image": corrected}
+
+    if params.fallback == "vignette":
+        corrected = preprocess_ops.vignetting_correct(
+            img,
+            preprocess_ops.VignettingParams(
+                estimate="single_smooth", smooth_sigma=params.smooth_sigma
+            ),
+        )
+        return {"image": np.asarray(corrected, dtype=np.float32)}
+
+    return {"image": img}
+
+
 class ProjectSegmentThresholdParams(segment_ops.ThresholdParams):
     """``project.segment_threshold`` step parameters."""
 

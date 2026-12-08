@@ -437,7 +437,13 @@ class HeadlessController:
             bounds = self._bounds
             is_full = False
 
-        ctx_key = f"fov={self.fov_id}:t={self.frame}:b={bounds}"
+        batch_id: str | None = None
+        if self.project is not None:
+            try:
+                batch_id = self.project._fov_row(int(self.fov_id)).get("batch_id")
+            except Exception:
+                batch_id = None
+        ctx_key = f"fov={self.fov_id}:t={self.frame}:b={bounds}:batch={batch_id or ''}"
         res = execute_dag(
             self._workflow,
             sources,
@@ -451,6 +457,9 @@ class HeadlessController:
             tolerate_incomplete=True,
             render_thumbnails=False,
             pixel_microns=self._pixel_microns,
+            project_path=str(self.project.root) if self.project is not None else None,
+            fov_id=int(self.fov_id) if self.project is not None else None,
+            batch_id=batch_id,
         )
         self._last_result = res
         return res

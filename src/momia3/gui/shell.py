@@ -695,6 +695,7 @@ class MainShell(QWidget):
         dataset.project.fov_selected.connect(self._load_project_fov)
         dataset.project.save_labels_requested.connect(self.save_active_labels_to_project)
         dataset.project.project_changed.connect(self._on_project_changed)
+        dataset.project.calibration_updated.connect(self._on_project_calibration_updated)
         self._dataset_panel = dataset
 
         viewer = _ViewerPanel(self.tokens)
@@ -893,6 +894,12 @@ class MainShell(QWidget):
         self._workflow_dag = dag
         self._inspector.set_workflow_inspector_widget(node_inspector)
         self._viewer_panel.set_dag_widget(dag)
+        if hasattr(self, "_dataset_panel"):
+            proj_sidebar = self._dataset_panel.project
+            dag.set_project_context(
+                proj_sidebar.active_project,
+                fov_id=proj_sidebar.active_fov_id,
+            )
         node = dag.workflow.node_map().get(dag.workflow.active_node or "")
         desc = dag.catalog.get(node.op) if node is not None else None
         node_inspector.set_node(node, desc, channels=dag.available_channels())
@@ -1126,6 +1133,15 @@ class MainShell(QWidget):
     def _on_project_changed(self, project: Any) -> None:
         self._active_project = project
         self._sync_project_toolbar_state(project)
+        if self._workflow_dag is not None:
+            fov_id = self._dataset_panel.project.active_fov_id if hasattr(self, "_dataset_panel") else None
+            self._workflow_dag.set_project_context(project, fov_id=fov_id)
+
+    def _on_project_calibration_updated(self, project: Any) -> None:
+        self._active_project = project
+        if self._workflow_dag is not None:
+            fov_id = self._dataset_panel.project.active_fov_id if hasattr(self, "_dataset_panel") else None
+            self._workflow_dag.set_project_context(project, fov_id=fov_id, clear_cache=True)
 
     def _overlay_project_labels(self, project: Any, fov_id: int) -> None:
         if self._viewer_panel._hyperview is None:
@@ -1175,10 +1191,16 @@ class MainShell(QWidget):
             resolved_path = project.resolve_source_uri(row["source_uri"])
             scene_index = int(row.get("scene_index") or 0)
             batch_id = row.get("batch_id")
-            has_basic = bool(batch_id and project.has_calibration("basic", batch_id))
+            basic_key = batch_id or "default"
+            has_basic = bool(project.has_calibration("basic", basic_key))
             has_picasso = bool(batch_id and project.has_calibration("picasso", batch_id))
             has_drift = project.has_calibration("alignment", "channel_drift")
             use_calibrated = bool(calibrated and (has_basic or has_picasso or has_drift))
+
+            if self._workflow_dag is not None:
+                self._workflow_dag.set_project_context(
+                    project, fov_id=int(fov_id), batch_id=basic_key if has_basic else batch_id
+                )
 
             if not use_calibrated:
                 self._load_project_image(str(resolved_path), scene=scene_index)

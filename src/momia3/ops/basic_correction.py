@@ -23,6 +23,7 @@ __all__ = [
     "basicpy_fit",
     "basicpy_fit_channels",
     "basicpy_transform",
+    "basicpy_apply_2d",
     "basicpy_apply_multichannel",
     "basicpy_correct",
 ]
@@ -174,3 +175,69 @@ def basicpy_apply_multichannel(
             arr = arr - np.asarray(darkfield, dtype=np.float32)[None, ...]
         return (arr / safe_flat[None, ...]).astype(np.float32, copy=False)
     raise ValueError(f"Expected (C, H, W) or (T, C, H, W) image, got {arr.shape}")
+
+
+def basicpy_apply_2d(
+    image: np.ndarray,
+    flatfield: np.ndarray,
+    darkfield: np.ndarray | None = None,
+    *,
+    channel: str | int | None = None,
+    meta_channels: tuple[str, ...] | list[str] = (),
+    bounds_yxyx: tuple[int, int, int, int] | list[int] | None = None,
+) -> np.ndarray:
+    """Apply a 2-D or ``(C, H, W)`` BaSiC calibration to a 2-D frame or ROI crop."""
+    arr = np.asarray(image, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"basicpy_apply_2d expects a 2-D image, got {arr.shape}")
+
+    flat = np.asarray(flatfield, dtype=np.float32)
+    dark = np.asarray(darkfield, dtype=np.float32) if darkfield is not None else None
+    channels_list = [str(c) for c in meta_channels]
+
+    if flat.ndim == 3:
+        sel = 0
+        if channel is not None and str(channel) != "":
+            ch_str = str(channel)
+            if ch_str in channels_list:
+                sel = channels_list.index(ch_str)
+            elif isinstance(channel, int) or ch_str.isdigit():
+                sel = int(ch_str)
+            elif channels_list:
+                return arr
+        if not (0 <= sel < flat.shape[0]):
+            return arr
+        flat_2d = flat[sel]
+        if dark is not None and dark.ndim == 3:
+            dark_2d = dark[sel] if sel < dark.shape[0] else None
+        else:
+            dark_2d = dark
+    elif flat.ndim == 2:
+        if channels_list and channel is not None and str(channel) != "":
+            ch_str = str(channel)
+            if ch_str not in channels_list and not ch_str.isdigit():
+                return arr
+        flat_2d = flat
+        dark_2d = dark if (dark is not None and dark.ndim == 2) else None
+    else:
+        raise ValueError(f"flatfield must be 2-D or 3-D (C, H, W), got {flat.shape}")
+
+    if bounds_yxyx is not None and flat_2d.shape != arr.shape:
+        y0, y1, x0, x1 = [int(v) for v in bounds_yxyx]
+        if (
+            0 <= y0 < y1 <= flat_2d.shape[0]
+            and 0 <= x0 < x1 <= flat_2d.shape[1]
+            and (y1 - y0, x1 - x0) == arr.shape
+        ):
+            flat_2d = flat_2d[y0:y1, x0:x1]
+            if dark_2d is not None and dark_2d.shape[0] >= y1 and dark_2d.shape[1] >= x1:
+                dark_2d = dark_2d[y0:y1, x0:x1]
+
+    if flat_2d.shape != arr.shape:
+        raise ValueError(
+            f"BaSiC flatfield shape {flat_2d.shape} does not match image shape {arr.shape}"
+        )
+
+    out = arr - dark_2d if dark_2d is not None else arr
+    safe_flat = np.where(np.abs(flat_2d) < 1e-6, np.float32(1.0), flat_2d)
+    return (out / safe_flat).astype(np.float32, copy=False)

@@ -212,6 +212,7 @@ class StepContext:
     n_workers: int = 1
     cache: Any = None
     project_path: Path | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def open_project(self, *, read_only: bool = False):
         """Open the active :class:`momia3.Project` attached to this run."""

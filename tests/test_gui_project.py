@@ -248,3 +248,75 @@ def test_project_sidebar_init_project_from_plain_folder_and_add_images(tmp_path:
     sidebar.add_images([extra])
     assert sidebar.active_project.fovs.height == 2
 
+
+def test_project_sidebar_fit_basic_dialog_and_calibration_run(tmp_path: Path, monkeypatch):
+    """Option 1: ProjectSidebar exposes Fit BaSiC button, FitBasicDialog params, and refreshes tree."""
+    import numpy as np
+    import tifffile
+
+    from momia3 import Project
+    from momia3.gui.project import FitBasicDialog
+    from momia3.ops import basic_correction as bc
+
+    raw_dir = tmp_path / "basic_fit_raw"
+    raw_dir.mkdir()
+    rng = np.random.default_rng(7)
+    for i in range(3):
+        stack = rng.integers(80, 160, size=(2, 24, 24), dtype=np.uint16)
+        tifffile.imwrite(str(raw_dir / f"fov_{i}.tif"), stack, metadata={"axes": "CYX"})
+
+    proj_dir = tmp_path / "fit_basic.momia3"
+    proj = Project.create(
+        proj_dir,
+        name="fit_basic_proj",
+        raw_roots={"RAW_ROOT": raw_dir},
+    )
+    proj.register_fovs(raw_dir, batch_id="B0")
+
+    sidebar = ProjectSidebar(proj_dir)
+    assert sidebar.fit_basic_button.isVisible() or not sidebar.fit_basic_button.isHidden()
+    assert sidebar.calibrated_checkbox.isChecked() is False
+
+    # Inspect FitBasicDialog serialization
+    dlg = FitBasicDialog(sidebar.active_project)
+    ch_names = list(dlg.channel_checks.keys())
+    assert len(ch_names) == 2
+    dlg.channel_checks[ch_names[0]].setChecked(False)  # only ch_names[1] calibrated -> ch_names[0] filled with 1.0
+    dlg.max_fovs_spin.setValue(2)
+    dlg.strategy_combo.setCurrentText("uniform")
+    params = dlg.to_params()
+    assert params["channels"] == [ch_names[1]]
+    assert params["max_fovs"] == 2
+    assert params["sample_strategy"] == "uniform"
+
+    # Mock basicpy_fit (torch-free CI safe) and run via sidebar
+    from types import SimpleNamespace
+
+    def _fake_fit(stack, params=None):
+        _, h, w = stack.shape
+        return SimpleNamespace(
+            flatfield=np.full((h, w), 2.5, dtype=np.float32),
+            darkfield=np.zeros((h, w), dtype=np.float32),
+        )
+
+    monkeypatch.setattr(bc, "basicpy_fit", _fake_fit)
+
+    updated_events = []
+    sidebar.calibration_updated.connect(lambda p: updated_events.append(p.name))
+    out = sidebar.run_basic_calibration(params)
+
+    assert out["summary"]["n_fitted"] == 1
+    assert "B0" in out["summary"]["batches"]
+    assert updated_events == ["fit_basic_proj"]
+    assert sidebar.calibrated_checkbox.isChecked() is True
+    assert sidebar.active_project.has_calibration("basic", "B0")
+    cal = sidebar.active_project.load_basic_calibration("B0")
+    flat = cal["flatfield"]
+    assert flat.shape == (2, 24, 24)
+    assert np.allclose(flat[0], 1.0)
+    assert np.allclose(flat[1], 2.5)
+
+    top_labels = [sidebar.tree.topLevelItem(i).text(0) for i in range(sidebar.tree.topLevelItemCount())]
+    assert any(t.startswith("Calibrations (1)") for t in top_labels)
+
+

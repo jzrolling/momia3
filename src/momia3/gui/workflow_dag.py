@@ -1146,6 +1146,10 @@ class WorkflowDagPanel(QWidget):
         self._preview_layer: Any = None
         self._result_layer: Any = None
         self._json_dialog: WorkflowJsonDialog | None = None
+        self._project_path: str | None = None
+        self._fov_id: int | None = None
+        self._batch_id: str | None = None
+        self._calibration_stamp: int = 0
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -1364,6 +1368,40 @@ class WorkflowDagPanel(QWidget):
         self._hook_roi_layer()
         QTimer.singleShot(25, self.graph_view.fit_workflow)
         self._schedule_run()
+
+    def set_project_context(
+        self,
+        project: Any | None,
+        *,
+        fov_id: int | None = None,
+        batch_id: str | None = None,
+        clear_cache: bool = False,
+    ) -> None:
+        """Bind active Project / FOV / batch metadata for calibration-aware DAG ops."""
+        new_path = str(project.root) if project is not None else None
+        if project is None:
+            fov_id = None
+            batch_id = None
+        elif batch_id is None and fov_id is not None:
+            try:
+                batch_id = project._fov_row(int(fov_id)).get("batch_id")
+            except Exception:
+                batch_id = None
+        changed = (
+            new_path != self._project_path
+            or fov_id != self._fov_id
+            or batch_id != self._batch_id
+        )
+        self._project_path = new_path
+        self._fov_id = int(fov_id) if fov_id is not None else None
+        self._batch_id = str(batch_id) if batch_id is not None else None
+        if clear_cache or changed:
+            self._calibration_stamp += 1
+            self.cache.clear()
+            self._full_frame_cache.clear()
+            self.graph_view.set_cache_text("Cache: 0 MB")
+            if clear_cache and self.isVisible() and not self._disposed:
+                self._schedule_run()
 
     def on_source_dataset_changed(self) -> None:
         """Clear ROI cache and adapt Channel Source nodes when a new dataset is loaded."""
@@ -1726,6 +1764,10 @@ class WorkflowDagPanel(QWidget):
         self._request_id += 1
         req_id = self._request_id
         self.status_label.setText("Running full frame…" if full_frame else "Running ROI…")
+        proj_tag = (
+            f"|proj={self._project_path or ''}|fov={self._fov_id}|batch={self._batch_id or ''}"
+            f"|cal={self._calibration_stamp}"
+        )
         worker = DagWorker(
             req_id,
             self.workflow,
@@ -1733,11 +1775,14 @@ class WorkflowDagPanel(QWidget):
             bounds,
             catalog=self.catalog,
             cache=self._full_frame_cache if full_frame else self.cache,
-            context_key=f"{ctx_key}|bounds={bounds}",
+            context_key=f"{ctx_key}|bounds={bounds}{proj_tag}",
             focused_node_id=self.workflow.active_node,
             is_full_frame=full_frame,
             cancel_check=lambda rid=req_id: self._disposed or rid != self._request_id,
             allow_full_frame_cache=full_frame,
+            project_path=self._project_path,
+            fov_id=self._fov_id,
+            batch_id=self._batch_id,
         )
         self._active_workers.add(worker)
         self._workers_by_id[req_id] = worker

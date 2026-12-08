@@ -112,6 +112,7 @@ _EXCLUDED_OPS = frozenset({
     "localization.compartment_stats",
 })
 _CALIBRATION_OPS = frozenset({
+    "calibrate.apply_basic",
     "preprocess.dark_correct",
     "preprocess.hot_pixel_correct",
     "preprocess.vignetting_correct",
@@ -159,6 +160,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "preprocess.unsharp_mask": ("Basic & Primary Filters", "Convolution & Derivatives", "skimage / torch"),
     "preprocess.ridge_filter": ("Basic & Primary Filters", "Ridge & Vesselness", "skimage"),
     # Calibration & Illumination
+    "calibrate.apply_basic": ("Calibration & Illumination", "Sensor Calibration", "momia3 / BaSiC"),
     "preprocess.dark_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
     "preprocess.hot_pixel_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
     "preprocess.vignetting_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
@@ -1094,6 +1096,9 @@ def execute_dag(
     tolerate_incomplete: bool = True,
     render_thumbnails: bool = True,
     pixel_microns: float | None = None,
+    project_path: str | Path | None = None,
+    fov_id: int | None = None,
+    batch_id: str | None = None,
 ) -> DagExecutionResult:
     """Execute a DAG workflow over an ROI or full frame with bounded memory."""
     ops = catalog if catalog is not None else build_dag_catalog()
@@ -1118,14 +1123,25 @@ def execute_dag(
     t_total0 = time.perf_counter()
     node_sigs: dict[str, str] = {}
     node_kinds: dict[str, PortType] = {}
+    node_channels: dict[str, str] = {}
     live_values: dict[str, Any] = {}
     outputs: dict[str, DagNodeOutput] = {}
     latest_cells: pl.DataFrame | None = None
     all_metrics: list[dict[str, Any]] = []
     latest_image_ref: np.ndarray | None = None
 
+    resolved_project = Path(project_path) if project_path is not None else None
     with tempfile.TemporaryDirectory(prefix="momia3_dag_") as tmpdir:
-        ctx = StepContext(step_id="workflow_dag", workspace=Path(tmpdir))
+        ctx = StepContext(
+            step_id="workflow_dag",
+            workspace=Path(tmpdir),
+            project_path=resolved_project,
+            metadata={
+                "bounds": list(bounds),
+                "fov_id": fov_id,
+                "batch_id": batch_id,
+            },
+        )
 
         for nid in order:
             if cancel_check is not None and cancel_check():
@@ -1211,6 +1227,7 @@ def execute_dag(
                 display_val = val
                 out_kind = "image"
                 latest_image_ref = val
+                node_channels[nid] = p.channel
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 summary = f"{p.channel} {val.shape[1]}×{val.shape[0]}"
             elif node.op == "gui.multi_measure":
@@ -1329,6 +1346,15 @@ def execute_dag(
                 try:
                     spec = get(node.op)
                     validated_params = spec.params_model.model_validate(node.params)
+                    inferred_ch = None
+                    for port in desc.inputs:
+                        ed = in_edges.get(port.name)
+                        if ed is not None and ed.src_node in node_channels:
+                            inferred_ch = node_channels[ed.src_node]
+                            break
+                    if inferred_ch is not None:
+                        node_channels[nid] = inferred_ch
+                    ctx.metadata["inferred_channel"] = inferred_ch
                     raw_res = spec.runner(op_inputs, validated_params, ctx)
                 except Exception as exc:
                     if tolerate_incomplete:

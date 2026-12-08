@@ -3,6 +3,8 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import json
+from pathlib import Path
+
 import numpy as np
 from napari.components import LayerList
 from napari.layers import Image, Labels, Points, Shapes
@@ -782,3 +784,93 @@ def test_apply_frame_then_select_declump_overlays_multilabel_on_canvas():
         dag.dispose()
         dag.close()
         QThreadPool.globalInstance().waitForDone(5000)
+
+
+def test_calibrate_apply_basic_in_dag_catalog_and_roi_execution(tmp_path: Path):
+    """Option 2: calibrate.apply_basic appears in catalog and applies Project BaSiC profiles on ROIs."""
+    import tifffile
+
+    from momia3 import Project
+
+    _app()
+    cat = build_dag_catalog()
+    assert "calibrate.apply_basic" in cat
+    desc = cat["calibrate.apply_basic"]
+    assert desc.available is True
+    assert desc.category == "calibration"
+    assert desc.group == "Calibration & Illumination"
+    assert desc.subgroup == "Sensor Calibration"
+    assert any(p.name == "image" for p in desc.inputs)
+    assert any(p.name == "image" for p in desc.outputs)
+
+    # Create a Project with a known flatfield (Phase=2.0 on right half, GFP=4.0 everywhere)
+    raw_dir = tmp_path / "raw_basic_dag"
+    raw_dir.mkdir()
+    raw_arr = np.full((2, 32, 32), 200, dtype=np.uint16)
+    tifffile.imwrite(str(raw_dir / "fov0.tif"), raw_arr, metadata={"axes": "CYX"})
+
+    proj_dir = tmp_path / "basic_dag.momia3"
+    proj = Project.create(
+        proj_dir,
+        name="basic_dag_test",
+        raw_roots={"RAW_ROOT": raw_dir},
+        channels=["Phase", "GFP"],
+    )
+    proj.register_fovs(raw_dir, batch_id="B1")
+    flat = np.ones((2, 32, 32), dtype=np.float32)
+    flat[0, :, 16:] = 2.0
+    flat[1, :, :] = 4.0
+    proj.save_basic_calibration("B1", flatfield=flat)
+
+    # Execute DAG with upstream gui.channel_source selecting "Phase" -> inferred_channel="Phase"
+    wf = DagWorkflow(
+        nodes=[
+            DagNodeSpec("src", "gui.channel_source", "Ch: Phase", {"channel": "Phase"}, 0, 0),
+            DagNodeSpec("basic", "calibrate.apply_basic", "Apply BaSiC", {"channel": ""}, 200, 0),
+        ],
+        edges=[
+            DagEdgeSpec("src", "image", "basic", "image"),
+        ],
+        active_node="basic",
+    )
+    sources = {"Phase": raw_arr[0].astype(np.float32), "GFP": raw_arr[1].astype(np.float32)}
+    res = execute_dag(
+        wf,
+        sources,
+        bounds=(8, 24, 16, 28),
+        catalog=cat,
+        project_path=proj.root,
+        fov_id=0,
+        batch_id="B1",
+    )
+    out = res.node_outputs["basic"].data
+    assert out is not None
+    assert out.shape == (16, 12)
+    # Pixel region x in [16, 28) has Phase flatfield=2.0 -> 200 / 2.0 = 100.0
+    assert np.allclose(out, 100.0, atol=1e-3)
+
+    # Missing calibration falls back cleanly in 'identity' mode
+    res_id = execute_dag(
+        DagWorkflow(
+            nodes=[
+                DagNodeSpec("src", "gui.channel_source", "Ch: Phase", {"channel": "Phase"}, 0, 0),
+                DagNodeSpec(
+                    "basic",
+                    "calibrate.apply_basic",
+                    "Apply BaSiC",
+                    {"channel": "Phase", "batch_id": "MissingBatch", "fallback": "identity"},
+                    200,
+                    0,
+                ),
+            ],
+            edges=[DagEdgeSpec("src", "image", "basic", "image")],
+            active_node="basic",
+        ),
+        sources,
+        bounds=(0, 16, 0, 16),
+        catalog=cat,
+        project_path=proj.root,
+        fov_id=0,
+    )
+    assert np.allclose(res_id.node_outputs["basic"].data, 200.0)
+

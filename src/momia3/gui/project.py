@@ -15,17 +15,24 @@ Supports two seamless modes in one panel:
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 from typing import Any
 
-from qtpy.QtCore import QSize, QTimer, Qt, Signal
+from qtpy.QtCore import QObject, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
 from qtpy.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QPushButton,
     QSizePolicy,
+    QSpinBox,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -38,7 +45,7 @@ from ..project import Project
 from .icons import line_icon
 from .theme import Tokens, build_stylesheet
 
-__all__ = ["ProjectSidebar"]
+__all__ = ["FitBasicDialog", "ProjectSidebar"]
 
 PATH_ROLE = Qt.UserRole
 IMAGE_ROLE = Qt.UserRole + 1
@@ -70,12 +77,183 @@ class _ProjectTree(QTreeWidget):
             super().dropEvent(event)
 
 
+class _BasicFitSignals(QObject):
+    finished = Signal(object, str)
+
+
+class _BasicFitWorker(QRunnable):
+    """Background runner executing ``calibrate.basic`` without blocking the UI thread."""
+
+    def __init__(self, project_path: Path, params: dict[str, Any]) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.project_path = Path(project_path)
+        self.params = dict(params)
+        self.signals = _BasicFitSignals()
+
+    def run(self) -> None:
+        try:
+            from ..pipeline import REGISTRY, StepContext
+            from ..pipeline.steps import CalibrateBasicParams
+
+            step_params = CalibrateBasicParams(**self.params)
+            res = REGISTRY["calibrate.basic"].runner(
+                {},
+                step_params,
+                StepContext(
+                    step_id="calibrate.basic",
+                    workspace=self.project_path,
+                    project_path=self.project_path,
+                ),
+            )
+            self.signals.finished.emit(res, "")
+        except Exception as exc:
+            self.signals.finished.emit(None, str(exc))
+
+
+class FitBasicDialog(QDialog):
+    """Modal configuration dialog for fitting BaSiC illumination profiles on a Project."""
+
+    def __init__(self, project: Project, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle(f"Fit BaSiC Illumination — {project.name}")
+        self.setMinimumWidth(420)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        if importlib.util.find_spec("torch") is None:
+            warn = QLabel(
+                "PyTorch is not installed in this environment. Fitting BaSiC requires torch "
+                "(Appliable profiles & Calibrated View still work when calibrations already exist)."
+            )
+            warn.setWordWrap(True)
+            warn.setStyleSheet(
+                "background: rgba(245, 158, 11, 0.16); color: #fbbf24; "
+                "border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 6px; padding: 8px;"
+            )
+            root.addWidget(warn)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        ch_box_widget = QWidget()
+        ch_box_layout = QHBoxLayout(ch_box_widget)
+        ch_box_layout.setContentsMargins(0, 0, 0, 0)
+        ch_box_layout.setSpacing(10)
+        self.channel_checks: dict[str, QCheckBox] = {}
+        for ch_name in project.channels or ["Phase"]:
+            cb = QCheckBox(str(ch_name))
+            cb.setChecked(True)
+            self.channel_checks[str(ch_name)] = cb
+            ch_box_layout.addWidget(cb)
+        ch_box_layout.addStretch(1)
+        form.addRow("Channels to fit:", ch_box_widget)
+
+        self.batch_combo = QComboBox()
+        self.batch_combo.addItem("Auto group by batch_id", "__auto_batch_id__")
+        self.batch_combo.addItem("Single batch ('default')", "__default__")
+        batches = (
+            sorted({str(v) for v in project.fovs["batch_id"].to_list() if v})
+            if "batch_id" in project.fovs.columns
+            else []
+        )
+        for bid in batches:
+            self.batch_combo.addItem(f"Batch: {bid}", bid)
+        form.addRow("Batch mode:", self.batch_combo)
+
+        self.strategy_combo = QComboBox()
+        self.strategy_combo.addItems(["random", "uniform", "first"])
+        form.addRow("Sampling strategy:", self.strategy_combo)
+
+        self.max_fovs_spin = QSpinBox()
+        self.max_fovs_spin.setRange(1, 500)
+        self.max_fovs_spin.setValue(24)
+        form.addRow("Max FOVs / frames:", self.max_fovs_spin)
+
+        self.seed_spin = QSpinBox()
+        self.seed_spin.setRange(0, 999999)
+        self.seed_spin.setValue(42)
+        form.addRow("Sampling seed:", self.seed_spin)
+
+        self.working_size_spin = QSpinBox()
+        self.working_size_spin.setRange(0, 1024)
+        self.working_size_spin.setSingleStep(16)
+        self.working_size_spin.setValue(128)
+        self.working_size_spin.setSpecialValueText("Full resolution (None)")
+        form.addRow("Working size:", self.working_size_spin)
+
+        self.max_iter_spin = QSpinBox()
+        self.max_iter_spin.setRange(1, 5000)
+        self.max_iter_spin.setSingleStep(50)
+        self.max_iter_spin.setValue(500)
+        form.addRow("Max iterations:", self.max_iter_spin)
+
+        self.device_combo = QComboBox()
+        self.device_combo.addItems(["cpu", "auto", "cuda", "mps"])
+        form.addRow("Device:", self.device_combo)
+
+        self.darkfield_check = QCheckBox("Estimate darkfield component")
+        self.darkfield_check.setChecked(False)
+        form.addRow("", self.darkfield_check)
+
+        self.overwrite_check = QCheckBox("Overwrite existing calibration keys")
+        self.overwrite_check.setChecked(True)
+        form.addRow("", self.overwrite_check)
+
+        root.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Fit BaSiC")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def to_params(self) -> dict[str, Any]:
+        """Serialize dialog choices into a ``CalibrateBasicParams``-compatible dict."""
+        selected = [name for name, cb in self.channel_checks.items() if cb.isChecked()]
+        all_names = list(self.channel_checks.keys())
+        channels: list[str] | None = None if selected == all_names else selected
+
+        batch_data = self.batch_combo.currentData()
+        batch_by: str | None = "batch_id"
+        batch_id: str | None = None
+        if batch_data == "__auto_batch_id__":
+            batch_by = "batch_id"
+            batch_id = None
+        elif batch_data == "__default__":
+            batch_by = None
+            batch_id = "default"
+        else:
+            batch_by = None
+            batch_id = str(batch_data)
+
+        ws = int(self.working_size_spin.value())
+        return {
+            "channels": channels,
+            "batch_by": batch_by,
+            "batch_id": batch_id,
+            "sample_strategy": str(self.strategy_combo.currentText()),
+            "max_fovs": int(self.max_fovs_spin.value()),
+            "seed": int(self.seed_spin.value()),
+            "working_size": None if ws == 0 else max(16, ws),
+            "max_iterations": int(self.max_iter_spin.value()),
+            "device": str(self.device_combo.currentText()),
+            "get_darkfield": bool(self.darkfield_check.isChecked()),
+            "overwrite": bool(self.overwrite_check.isChecked()),
+        }
+
+
 class ProjectSidebar(QWidget):
     """Left sidebar supporting both plain image folders and ``momia3.Project`` bundles."""
 
     image_selected = Signal(str)
     fov_selected = Signal(object, int, bool)  # (Project, fov_id, calibrated)
     project_changed = Signal(object)  # Project | None
+    calibration_updated = Signal(object)  # Project
     save_labels_requested = Signal()
 
     def __init__(
@@ -92,6 +270,7 @@ class ProjectSidebar(QWidget):
         self.active_project: Project | None = None
         self.active_fov_id: int | None = None
         self.loose_files: list[Path] = []
+        self._basic_workers: set[_BasicFitWorker] = set()
         self.setAcceptDrops(True)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
@@ -131,13 +310,31 @@ class ProjectSidebar(QWidget):
         self.path_label.setMinimumWidth(0)
         root.addWidget(self.path_label)
 
+        self._project_controls_row = QWidget()
+        controls_layout = QHBoxLayout(self._project_controls_row)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(self.tokens.space(0.5))
+
         self.calibrated_checkbox = QCheckBox("Calibrated view")
         self.calibrated_checkbox.setToolTip(
             "Replay BaSiC / drift / PICASSO calibrations on the fly from untouched raw images"
         )
         self.calibrated_checkbox.setVisible(False)
         self.calibrated_checkbox.toggled.connect(self._on_calibrated_toggled)
-        root.addWidget(self.calibrated_checkbox)
+        controls_layout.addWidget(self.calibrated_checkbox)
+        controls_layout.addStretch(1)
+
+        self.fit_basic_button = QPushButton("Fit BaSiC…")
+        self.fit_basic_button.setObjectName("ProjectFitBasicButton")
+        self.fit_basic_button.setToolTip(
+            "Fit per-channel (C, H, W) BaSiC illumination profiles across Project batches"
+        )
+        self.fit_basic_button.setVisible(False)
+        self.fit_basic_button.clicked.connect(self._on_fit_basic_clicked)
+        controls_layout.addWidget(self.fit_basic_button)
+
+        self._project_controls_row.setVisible(False)
+        root.addWidget(self._project_controls_row)
 
         self.tree = _ProjectTree()
         self.tree.setObjectName("ProjectTree")
@@ -179,6 +376,8 @@ class ProjectSidebar(QWidget):
             self.calibrated_checkbox.setChecked(has_cals)
             self.calibrated_checkbox.setVisible(True)
             self.calibrated_checkbox.blockSignals(False)
+            self.fit_basic_button.setVisible(True)
+            self._project_controls_row.setVisible(True)
             self.init_project_button.setVisible(False)
             self.save_labels_button.setVisible(True)
         else:
@@ -187,6 +386,8 @@ class ProjectSidebar(QWidget):
             self.calibrated_checkbox.setChecked(False)
             self.calibrated_checkbox.setVisible(False)
             self.calibrated_checkbox.blockSignals(False)
+            self.fit_basic_button.setVisible(False)
+            self._project_controls_row.setVisible(False)
             self.init_project_button.setVisible(True)
             self.save_labels_button.setVisible(False)
         self.project_changed.emit(self.active_project)
@@ -447,6 +648,74 @@ class ProjectSidebar(QWidget):
         out = self.active_project.save_pipeline(name, spec)
         self.refresh()
         return out
+
+    def _finalize_basic_calibration(self) -> None:
+        if self.active_project is not None:
+            has_cals = any(self.active_project.list_calibrations().values())
+            if has_cals:
+                self.calibrated_checkbox.blockSignals(True)
+                self.calibrated_checkbox.setChecked(True)
+                self.calibrated_checkbox.blockSignals(False)
+            self.refresh()
+            self.calibration_updated.emit(self.active_project)
+            if self.active_fov_id is not None:
+                self.fov_selected.emit(
+                    self.active_project,
+                    int(self.active_fov_id),
+                    bool(self.calibrated_checkbox.isChecked()),
+                )
+
+    def run_basic_calibration(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run ``calibrate.basic`` synchronously on the active Project and refresh UI state."""
+        if self.active_project is None:
+            raise RuntimeError("No active momia3.Project is open.")
+        from ..pipeline import REGISTRY, StepContext
+        from ..pipeline.steps import CalibrateBasicParams
+
+        step_params = CalibrateBasicParams(**(params or {}))
+        res = REGISTRY["calibrate.basic"].runner(
+            {},
+            step_params,
+            StepContext(
+                step_id="calibrate.basic",
+                workspace=self.active_project.root,
+                project_path=self.active_project.root,
+            ),
+        )
+        self._finalize_basic_calibration()
+        return res
+
+    def _on_fit_basic_clicked(self) -> None:
+        if self.active_project is None:
+            QMessageBox.information(self, "Fit BaSiC", "Open or initialize a .momia3 Project first.")
+            return
+        if not self.active_project.fovs:
+            QMessageBox.information(self, "Fit BaSiC", "The active Project has no registered FOVs.")
+            return
+        dlg = FitBasicDialog(self.active_project, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        params = dlg.to_params()
+        if isinstance(params.get("channels"), list) and not params["channels"]:
+            QMessageBox.warning(self, "Fit BaSiC", "Select at least one channel to calibrate.")
+            return
+
+        worker = _BasicFitWorker(self.active_project.root, params)
+        self._basic_workers.add(worker)
+        self.fit_basic_button.setEnabled(False)
+        self.fit_basic_button.setText("Fitting BaSiC…")
+
+        def _done(_result: object, error: str) -> None:
+            self._basic_workers.discard(worker)
+            self.fit_basic_button.setEnabled(True)
+            self.fit_basic_button.setText("Fit BaSiC…")
+            if error:
+                QMessageBox.warning(self, "Fit BaSiC failed", error)
+                return
+            self._finalize_basic_calibration()
+
+        worker.signals.finished.connect(_done)
+        QThreadPool.globalInstance().start(worker)
 
     def _on_calibrated_toggled(self, checked: bool) -> None:
         if self.active_project is not None and self.active_fov_id is not None:

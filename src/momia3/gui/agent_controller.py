@@ -287,17 +287,24 @@ class GuiActionController:
             is_full = scope == "fov"
             bounds = (0, shape_2d[0], 0, shape_2d[1]) if is_full else self._read_bounds_unlocked()
             fid = focus_node_id or dag.workflow.active_node
+            proj_tag = (
+                f"|proj={dag._project_path or ''}|fov={dag._fov_id}|batch={dag._batch_id or ''}"
+                f"|cal={dag._calibration_stamp}"
+            )
             res = gui_execute_dag(
                 dag.workflow,
                 srcs,
                 bounds,
                 catalog=dag.catalog,
                 cache=dag._full_frame_cache if is_full else dag.cache,
-                context_key=f"{ctx_key}|bounds={bounds}",
+                context_key=f"{ctx_key}|bounds={bounds}{proj_tag}",
                 focused_node_id=fid,
                 is_full_frame=is_full,
                 cancel_check=cancel_check,
                 tolerate_incomplete=True,
+                project_path=dag._project_path,
+                fov_id=dag._fov_id,
+                batch_id=dag._batch_id,
             )
             dag._last_result = res
             dag._last_was_full_frame = is_full

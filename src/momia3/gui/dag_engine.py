@@ -105,6 +105,9 @@ def execute_dag(
     allow_full_frame_cache: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     tolerate_incomplete: bool = True,
+    project_path: str | Any | None = None,
+    fov_id: int | None = None,
+    batch_id: str | None = None,
 ) -> DagExecutionResult:
     """Execute a DAG workflow and materialize ``QImage`` micro-thumbnails for GUI cards."""
     res = _core_execute_dag(
@@ -120,6 +123,9 @@ def execute_dag(
         cancel_check=cancel_check,
         tolerate_incomplete=tolerate_incomplete,
         render_thumbnails=True,
+        project_path=project_path,
+        fov_id=fov_id,
+        batch_id=batch_id,
     )
     for out in res.node_outputs.values():
         if out.thumbnail is None and out.thumbnail_rgb is not None:
@@ -148,6 +154,9 @@ class DagWorker(QRunnable):
         is_full_frame: bool,
         cancel_check: Callable[[], bool],
         allow_full_frame_cache: bool = False,
+        project_path: str | Any | None = None,
+        fov_id: int | None = None,
+        batch_id: str | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -162,6 +171,9 @@ class DagWorker(QRunnable):
         self.is_full_frame = is_full_frame
         self.allow_full_frame_cache = bool(allow_full_frame_cache)
         self.cancel_check = cancel_check
+        self.project_path = project_path
+        self.fov_id = fov_id
+        self.batch_id = batch_id
         self.signals = _DagWorkerSignals()
 
     def run(self) -> None:
@@ -177,6 +189,9 @@ class DagWorker(QRunnable):
                 is_full_frame=self.is_full_frame,
                 allow_full_frame_cache=self.allow_full_frame_cache,
                 cancel_check=self.cancel_check,
+                project_path=self.project_path,
+                fov_id=self.fov_id,
+                batch_id=self.batch_id,
             )
             self.signals.finished.emit(self.request_id, res, "", self.is_full_frame)
         except Exception as exc:
