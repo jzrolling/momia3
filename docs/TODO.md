@@ -64,5 +64,6 @@
 - [ ] **Constrained In-App Agent + `GuiActionController` + MCP Bridge**:
   - Let students describe their organism/assay -> Agent inspects `Project.summary()`, proposes a recipe/parameter preset, runs live ROI/FOV verification in GUI, optionally synthesizes a project-local `external/plugin`, and compiles a deterministic `pipeline.json` for offline batch execution.
   - Optional MCP server wrapping `registry.to_mcp()` + `Project` inspection tools.
-- [ ] **Tile Scan Stitching & Microscope Co-Adaptation**:
-  - Integrate `torch_stitch` / Tile-Graph BFS stitching with `calibrations/alignment/tile_layout.parquet` and `StageMapWidget` live tile-scan navigation.
+- [ ] **Tile Scan Stitching & Microscope Co-Adaptation (Dual-Track: Lightweight Built-in + ASHLAR Plugin)**:
+  - **Lightweight built-in (`momia3.stitch.torch_stitch`)**: Retain as the zero-JVM fast/lightweight stitcher; remove forced 0.5–99.5% percentile rescaling in `_write_pyramid`, preserve real `PhysicalSizeX/Y`, reuse solved tile positions across channels, apply `max_shift_um` filtering + Project BaSiC `(C, H, W)` tensors, and connect `calibrations/alignment/tile_layout.parquet` with `StageMapWidget` live tile-scan navigation.
+  - **ASHLAR P2 External Plugin (`stitch.ashlar`)**: Wrap full ASHLAR (multi-cycle `LayerAligner`, outlier regression, streaming tiled OME-TIFF output) as an external P2 plugin supporting isolated `ashlar` CLI/env execution (avoiding `python-bioformats`/`python-javabridge`/JVM dependency conflicts in core) and automatic Project BaSiC `--ffp`/`--dfp` export.
