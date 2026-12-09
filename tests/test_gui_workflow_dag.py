@@ -874,3 +874,94 @@ def test_calibrate_apply_basic_in_dag_catalog_and_roi_execution(tmp_path: Path):
     )
     assert np.allclose(res_id.node_outputs["basic"].data, 200.0)
 
+
+def test_math_mask_to_labels_and_curvature_inshade_nodes():
+    """Verify issues #1, #2, #4: arithmetic ops, mask_to_labels, and curvature/InShaDe nodes."""
+    _app()
+    cat = build_dag_catalog()
+
+    # #1: Basic image arithmetic & scalar math (+, -, *, /, affine, sqrt)
+    for op_name in ("preprocess.image_math", "preprocess.scalar_math", "preprocess.invert_intensity"):
+        assert op_name in cat and cat[op_name].available
+
+    # #2: Explicit mask -> labels connected component labeling
+    assert "segment.mask_to_labels" in cat
+    assert cat["segment.mask_to_labels"].available
+    assert cat["segment.mask_to_labels"].group == "Morphology"
+
+    # #4: Curvature / InShaDe replacements visible in catalog & searchable by 'inshade'
+    for cur_op in (
+        "characterize.curvature_shape_space",
+        "characterize.efd_shape_space",
+        "outline.curvature_shape_descriptors",
+    ):
+        assert cur_op in cat
+        assert cat[cur_op].available is True
+
+    from momia3.gui.workflow_dag import OperatorSearchDialog
+
+    dlg = OperatorSearchDialog(cat)
+    try:
+        dlg.search.setText("inshade")
+        QApplication.processEvents()
+        found_ops = []
+        for i in range(dlg.tree_widget.topLevelItemCount()):
+            hdr = dlg.tree_widget.topLevelItem(i)
+            for j in range(hdr.childCount()):
+                found_ops.append(hdr.child(j).data(0, Qt.UserRole))
+        assert "characterize.curvature_shape_space" in found_ops
+        assert "outline.curvature_shape_descriptors" in found_ops
+    finally:
+        dlg.close()
+
+    # Execute DAG combining image_math + scalar_math + mask_to_labels + curvature_shape_space
+    h, w = 48, 48
+    img_a = np.full((h, w), 100.0, dtype=np.float32)
+    img_b = np.full((h, w), 40.0, dtype=np.float32)
+    # Create two synthetic separated bacteria-like foreground regions in mask_src
+    img_a[8:18, 8:20] = 200.0
+    img_a[28:38, 24:40] = 200.0
+
+    wf = DagWorkflow(
+        nodes=[
+            DagNodeSpec("sa", "gui.channel_source", "Ch: A", {"channel": "A"}, 0, 0),
+            DagNodeSpec("sb", "gui.channel_source", "Ch: B", {"channel": "B"}, 0, 120),
+            DagNodeSpec("diff", "preprocess.image_math", "Diff", {"operation": "subtract"}, 160, 0),
+            DagNodeSpec("scaled", "preprocess.scalar_math", "Scale", {"operation": "affine", "scale": 2.0, "offset": 10.0}, 320, 0),
+            DagNodeSpec("thr", "segment.threshold_segment", "Thr", {"method": "isodata", "dark_foreground": False, "min_size": 10}, 480, 0),
+            DagNodeSpec("m2l", "segment.mask_to_labels", "Mask2Labels", {"connectivity": 2, "min_size": 10}, 640, 0),
+            DagNodeSpec("meas", "gui.multi_measure", "Measure", {"pixel_microns": 0.065}, 800, 0),
+            DagNodeSpec("outl", "outline.extract_outlines", "Outlines", {}, 800, 120),
+            DagNodeSpec("desc", "outline.curvature_shape_descriptors", "InShaDe Desc", {"n_harmonics": 8}, 960, 180),
+            DagNodeSpec("geom", "outline.fill_cells_geometry", "FillGeom", {}, 960, 0),
+            DagNodeSpec("curv", "characterize.curvature_shape_space", "Curvature", {"n_components": 2}, 1120, 0),
+        ],
+        edges=[
+            DagEdgeSpec("sa", "image", "diff", "image_a"),
+            DagEdgeSpec("sb", "image", "diff", "image_b"),
+            DagEdgeSpec("diff", "image", "scaled", "image"),
+            DagEdgeSpec("scaled", "image", "thr", "image"),
+            DagEdgeSpec("thr", "mask", "m2l", "mask"),
+            DagEdgeSpec("m2l", "labels", "meas", "labels"),
+            DagEdgeSpec("sa", "image", "meas", "ch_1"),
+            DagEdgeSpec("m2l", "labels", "outl", "labels"),
+            DagEdgeSpec("sa", "image", "outl", "intensity"),
+            DagEdgeSpec("outl", "outlines", "desc", "outlines"),
+            DagEdgeSpec("meas", "cells", "geom", "cells"),
+            DagEdgeSpec("outl", "outlines", "geom", "outlines"),
+            DagEdgeSpec("geom", "cells", "curv", "cells"),
+        ],
+        active_node="curv",
+    )
+    res = execute_dag(wf, {"A": img_a, "B": img_b}, bounds=(0, h, 0, w), catalog=cat)
+    assert np.allclose(res.node_outputs["diff"].data[0, 0], 60.0)
+    assert np.allclose(res.node_outputs["scaled"].data[0, 0], 130.0)
+    lbl_out = res.node_outputs["m2l"].data
+    assert lbl_out is not None and int(lbl_out.max()) == 2
+    desc_out = res.node_outputs["desc"].data
+    assert desc_out is not None and desc_out["n_cells"] == 2
+    curv_tbl = res.node_outputs["curv"].data
+    assert curv_tbl is not None and curv_tbl.height == 2
+    assert "bending_energy" in curv_tbl.columns
+
+

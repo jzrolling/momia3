@@ -47,6 +47,39 @@ def _label_compressors(level: int = LABEL_ZSTD_LEVEL) -> tuple[Any, ...]:
     return (zarr.codecs.ZstdCodec(level=int(level)),)
 
 
+def _normalize_layer_name(layer: str | None) -> str | None:
+    if layer is None:
+        return None
+    clean = str(layer).strip().replace("/", "_")
+    if not clean or clean == "default":
+        return None
+    return clean
+
+
+def quantize_int16(arr: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Quantize a float array into ``int16`` with symmetric range + ``(scale, offset)``."""
+    data = np.asarray(arr, dtype=np.float32)
+    if data.size == 0:
+        return np.zeros(data.shape, dtype=np.int16), 1.0, 0.0
+    finite = np.isfinite(data)
+    if not np.any(finite):
+        return np.zeros(data.shape, dtype=np.int16), 1.0, 0.0
+    lo = float(np.min(data[finite]))
+    hi = float(np.max(data[finite]))
+    span = hi - lo
+    scale = (span / 65534.0) if span > 1e-12 else 1.0
+    offset = 0.5 * (hi + lo)
+    q = np.clip(np.round((np.where(finite, data, offset) - offset) / scale), -32767.0, 32767.0)
+    return q.astype(np.int16), float(scale), float(offset)
+
+
+def dequantize_int16(q: np.ndarray, scale: float, offset: float) -> np.ndarray:
+    """Dequantize an ``int16`` field array back to ``float32``."""
+    return (np.asarray(q, dtype=np.float32) * float(scale) + float(offset)).astype(
+        np.float32, copy=False
+    )
+
+
 def _select_label_dtype(labels: np.ndarray, adaptive_dtype: bool) -> np.dtype[Any]:
     """Pick uint16 when all labels fit (<= 65535) and adaptive_dtype is enabled."""
     if not adaptive_dtype:
@@ -259,18 +292,36 @@ class ExperimentStore:
             raise KeyError(f"no images array for fov={fov_id} channel={channel!r}")
         return group["images"][channel]
 
-    def labels(self, fov_id: int) -> zarr.Array:
-        """Lazy handle on ``fov_{id}/labels`` (uint32 instance labels).
+    def labels(self, fov_id: int, *, layer: str | None = None) -> zarr.Array:
+        """Lazy handle on ``fov_{id}/labels`` (or ``fov_{id}/label_layers/{layer}``).
 
         Raises
         ------
         KeyError
-            If the labels array does not exist.
+            If the requested labels array does not exist.
         """
         group = self._fov_group(fov_id)
-        if "labels" not in group:
-            raise KeyError(f"no labels array for fov={fov_id}")
-        return group["labels"]
+        norm = _normalize_layer_name(layer)
+        if norm is None:
+            if "labels" not in group:
+                raise KeyError(f"no labels array for fov={fov_id}")
+            return group["labels"]
+        if "label_layers" not in group or norm not in group["label_layers"]:
+            raise KeyError(f"no labels layer {norm!r} for fov={fov_id}")
+        return group["label_layers"][norm]
+
+    def list_labels_layers(self, fov_id: int) -> list[str]:
+        """Return available label layer names for ``fov_id`` (``'default'`` + named layers)."""
+        try:
+            group = self._fov_group(fov_id)
+        except KeyError:
+            return []
+        layers: list[str] = []
+        if "labels" in group:
+            layers.append("default")
+        if "label_layers" in group:
+            layers.extend(sorted(str(k) for k in group["label_layers"].keys()))
+        return layers
 
     def prob(self, fov_id: int) -> zarr.Array:
         """Lazy handle on the optional ``fov_{id}/prob`` probability stack.
@@ -344,27 +395,15 @@ class ExperimentStore:
         fov_id: int,
         labels: np.ndarray,
         *,
+        layer: str | None = None,
         adaptive_dtype: bool = False,
         zstd_level: int = LABEL_ZSTD_LEVEL,
     ) -> zarr.Array:
-        """Write (or replace) the instance-label stack ``(t, y, x)``.
+        """Write (or replace) the instance-label stack ``(t, y, x)`` for ``layer``.
 
-        Parameters
-        ----------
-        fov_id : int
-            Field-of-view index.
-        labels : numpy.ndarray
-            ``(t, y, x)`` integer stack.
-        adaptive_dtype : bool, default False
-            When True, stores ``uint16`` if ``labels.max() <= 65535`` and
-            ``uint32`` otherwise; when False (default), always stores ``uint32``.
-        zstd_level : int, default 5
-            Zstd compression level for the Zarr v3 array.
-
-        Returns
-        -------
-        zarr.Array
-            The written array handle.
+        When ``layer`` is ``None`` or ``"default"``, writes legacy ``fov_{id}/labels``;
+        named layers write to ``fov_{id}/label_layers/{layer}`` so multiple
+        segmentations and ``manual_fix`` coexist without overwriting each other.
         """
         labels = np.asarray(labels)
         if labels.ndim != 3:
@@ -372,10 +411,17 @@ class ExperimentStore:
         target_dtype = _select_label_dtype(labels, adaptive_dtype)
         labels = labels.astype(target_dtype, copy=False)
         group = self._fov_group(fov_id, create=True)
-        if "labels" in group:
-            del group["labels"]
-        arr = group.create_array(
-            "labels",
+        norm = _normalize_layer_name(layer)
+        if norm is None:
+            target_group = group
+            key = "labels"
+        else:
+            target_group = group.require_group("label_layers")
+            key = norm
+        if key in target_group:
+            del target_group[key]
+        arr = target_group.create_array(
+            key,
             shape=labels.shape,
             chunks=self._spatial_chunks(labels.shape),
             dtype=target_dtype,
@@ -383,7 +429,11 @@ class ExperimentStore:
         )
         arr[...] = labels
         logger.info(
-            "wrote labels fov=%d shape=%s dtype=%s", fov_id, labels.shape, target_dtype
+            "wrote labels fov=%d layer=%s shape=%s dtype=%s",
+            fov_id,
+            norm or "default",
+            labels.shape,
+            target_dtype,
         )
         return arr
 
@@ -425,31 +475,11 @@ class ExperimentStore:
         t: int,
         frame_labels: np.ndarray,
         *,
+        layer: str | None = None,
         adaptive_dtype: bool = False,
         zstd_level: int = LABEL_ZSTD_LEVEL,
     ) -> None:
-        """Write one time point of the labels stack in place.
-
-        If the labels array does not exist yet it is created with shape
-        ``(t + 1, y, x)``; if ``t`` lies beyond the current stack depth the
-        first axis is resized. This supports incremental/manual label edits
-        without rewriting the whole stack.
-
-        Parameters
-        ----------
-        fov_id : int
-            Field-of-view index.
-        t : int
-            Time point (non-negative).
-        frame_labels : numpy.ndarray
-            ``(y, x)`` label image.
-        adaptive_dtype : bool, default False
-            When True and creating a new labels stack, picks ``uint16`` if
-            ``frame_labels.max() <= 65535``; transparently promotes to
-            ``uint32`` if a later frame exceeds 65535.
-        zstd_level : int, default 5
-            Zstd compression level used when creating a new labels array.
-        """
+        """Write one time point of ``layer``'s labels stack in place."""
         t = int(t)
         if t < 0:
             raise ValueError(f"t must be non-negative, got {t}")
@@ -458,14 +488,17 @@ class ExperimentStore:
             raise ValueError(
                 f"frame_labels must be (y, x), got shape {frame_labels.shape}"
             )
+        norm = _normalize_layer_name(layer)
         try:
-            arr = self.labels(fov_id)
+            arr = self.labels(fov_id, layer=norm)
         except KeyError:
             group = self._fov_group(fov_id, create=True)
+            target_group = group if norm is None else group.require_group("label_layers")
+            key = "labels" if norm is None else norm
             shape = (t + 1, frame_labels.shape[0], frame_labels.shape[1])
             target_dtype = _select_label_dtype(frame_labels, adaptive_dtype)
-            arr = group.create_array(
-                "labels",
+            arr = target_group.create_array(
+                key,
                 shape=shape,
                 chunks=self._spatial_chunks(shape),
                 dtype=target_dtype,
@@ -473,8 +506,9 @@ class ExperimentStore:
                 compressors=_label_compressors(zstd_level),
             )
             logger.info(
-                "created labels array fov=%d shape=%s dtype=%s",
+                "created labels array fov=%d layer=%s shape=%s dtype=%s",
                 fov_id,
+                norm or "default",
                 shape,
                 target_dtype,
             )
@@ -490,13 +524,116 @@ class ExperimentStore:
         ):
             existing = np.asarray(arr[:], dtype=np.uint32)
             arr = self.write_labels(
-                fov_id, existing, adaptive_dtype=False, zstd_level=zstd_level
+                fov_id, existing, layer=norm, adaptive_dtype=False, zstd_level=zstd_level
             )
         if t >= arr.shape[0]:
             new_shape = (t + 1, arr.shape[1], arr.shape[2])
             logger.info("resizing labels fov=%d %s -> %s", fov_id, arr.shape, new_shape)
             arr.resize(new_shape)
         arr[t] = frame_labels.astype(arr.dtype, copy=False)
+
+    def write_field_frame(
+        self,
+        fov_id: int,
+        t: int,
+        model_tag: str,
+        field_name: str,
+        data: np.ndarray,
+        *,
+        quantize: bool = True,
+        zstd_level: int = LABEL_ZSTD_LEVEL,
+    ) -> zarr.Array:
+        """Persist one frame of a heavy-compute intermediate field (e.g. ``prob``, ``flow``).
+
+        When ``quantize=True`` (default), stores ``int16`` with per-frame
+        ``scale``/``offset`` attrs and Zstd compression (75% smaller than float32).
+        """
+        t = int(t)
+        if t < 0:
+            raise ValueError(f"t must be non-negative, got {t}")
+        arr_in = np.asarray(data, dtype=np.float32)
+        was_2d = arr_in.ndim == 2
+        if was_2d:
+            arr_in = arr_in[np.newaxis, ...]
+        elif arr_in.ndim != 3:
+            raise ValueError(f"field frame must be (y, x) or (c, y, x), got {arr_in.shape}")
+
+        mtag = str(model_tag).strip().replace("/", "_") or "model"
+        fname = str(field_name).strip().replace("/", "_") or "field"
+        fgroup = self._fov_group(fov_id, create=True).require_group("fields").require_group(mtag)
+
+        if quantize:
+            q_data, scale, offset = quantize_int16(arr_in)
+            target_dtype: Any = np.int16
+        else:
+            q_data, scale, offset = arr_in.astype(np.float16), 1.0, 0.0
+            target_dtype = np.float16
+
+        if fname not in fgroup:
+            shape = (t + 1, *q_data.shape)
+            zarr_arr = fgroup.create_array(
+                fname,
+                shape=shape,
+                chunks=self._spatial_chunks(shape),
+                dtype=target_dtype,
+                fill_value=0,
+                compressors=_label_compressors(zstd_level),
+            )
+            zarr_arr.attrs["quantization"] = "int16" if quantize else "float16"
+            zarr_arr.attrs["was_2d"] = bool(was_2d)
+            zarr_arr.attrs["frame_scales"] = {}
+        else:
+            zarr_arr = fgroup[fname]
+            if zarr_arr.shape[1:] != q_data.shape:
+                raise ValueError(
+                    f"field shape {q_data.shape} does not match {zarr_arr.shape[1:]}"
+                )
+            if t >= zarr_arr.shape[0]:
+                zarr_arr.resize((t + 1, *zarr_arr.shape[1:]))
+
+        zarr_arr[t] = q_data
+        scales = dict(zarr_arr.attrs.get("frame_scales") or {})
+        scales[str(t)] = [float(scale), float(offset)]
+        zarr_arr.attrs["frame_scales"] = scales
+        return zarr_arr
+
+    def get_field_frame(
+        self, fov_id: int, t: int, model_tag: str, field_name: str
+    ) -> np.ndarray:
+        """Read and dequantize one frame of ``fov_{id}/fields/{model_tag}/{field_name}``."""
+        mtag = str(model_tag).strip().replace("/", "_")
+        fname = str(field_name).strip().replace("/", "_")
+        group = self._fov_group(fov_id)
+        if "fields" not in group or mtag not in group["fields"] or fname not in group["fields"][mtag]:
+            raise KeyError(f"no field {mtag}/{fname} for fov={fov_id}")
+        zarr_arr = group["fields"][mtag][fname]
+        t = int(t)
+        if not 0 <= t < zarr_arr.shape[0]:
+            raise IndexError(f"t={t} out of range for {zarr_arr.shape[0]} frames")
+        raw = np.asarray(zarr_arr[t])
+        if zarr_arr.attrs.get("quantization") == "int16":
+            scales = dict(zarr_arr.attrs.get("frame_scales") or {})
+            scale, offset = scales.get(str(t), [1.0, 0.0])
+            out = dequantize_int16(raw, float(scale), float(offset))
+        else:
+            out = raw.astype(np.float32, copy=False)
+        if bool(zarr_arr.attrs.get("was_2d", False)) and out.ndim == 3 and out.shape[0] == 1:
+            return out[0]
+        return out
+
+    def list_fields(self, fov_id: int) -> dict[str, list[str]]:
+        """Return ``{model_tag: [field_name, ...]}`` persisted under ``fov_{id}/fields``."""
+        try:
+            group = self._fov_group(fov_id)
+        except KeyError:
+            return {}
+        if "fields" not in group:
+            return {}
+        out: dict[str, list[str]] = {}
+        for mtag in sorted(group["fields"].keys()):
+            sub = group["fields"][mtag]
+            out[str(mtag)] = sorted(str(k) for k in sub.keys())
+        return out
 
     # ------------------------------------------------------------------
     # lazy reads
@@ -531,17 +668,11 @@ class ExperimentStore:
             raise IndexError(f"t={t} out of range for {arr.shape[0]} frames")
         return np.asarray(arr[t])
 
-    def get_labels_frame(self, fov_id: int, t: int) -> np.ndarray:
-        """Read one time point of the labels stack.
-
-        Raises
-        ------
-        KeyError
-            If the labels array does not exist.
-        IndexError
-            If ``t`` is out of range.
-        """
-        arr = self.labels(fov_id)
+    def get_labels_frame(
+        self, fov_id: int, t: int, *, layer: str | None = None
+    ) -> np.ndarray:
+        """Read one time point of ``layer``'s labels stack."""
+        arr = self.labels(fov_id, layer=layer)
         t = int(t)
         if not 0 <= t < arr.shape[0]:
             raise IndexError(f"t={t} out of range for {arr.shape[0]} frames")

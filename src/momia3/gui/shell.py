@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from qtpy.QtCore import QSettings, QSize, QTimer, Qt, Signal
+from qtpy.QtGui import QCursor
 from qtpy.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -42,7 +43,7 @@ from .theme import (
     initialize_application,
 )
 
-__all__ = ["MainShell", "ThemeSettingsDialog"]
+__all__ = ["MainShell", "ThemeSettingsDialog", "launch_shell"]
 
 
 class _Panel(QFrame):
@@ -526,6 +527,7 @@ class _AppToolBar(QFrame):
     save_labels_requested = Signal()
     magic_wand_toggled = Signal(bool)
     workflow_toggled = Signal(bool)
+    cell_edit_toggled = Signal(bool)
     inspector_toggled = Signal(bool)
     roi_manager_requested = Signal()
     plugins_requested = Signal()
@@ -569,6 +571,16 @@ class _AppToolBar(QFrame):
         self.workflow_btn = self._tb_btn("steps", "Workflow", "Toggle ComfyUI-style Workflow DAG", None, checkable=True)
         self.workflow_btn.toggled.connect(self.workflow_toggled.emit)
         lay.addWidget(self.workflow_btn)
+
+        self.cell_edit_btn = self._tb_btn(
+            "op-geometry",
+            "Cell Edit",
+            "Toggle A/B single-cell interaction (click select, Shift+click multi, right-click or Del/M/S to edit)",
+            None,
+            checkable=True,
+        )
+        self.cell_edit_btn.toggled.connect(self.cell_edit_toggled.emit)
+        lay.addWidget(self.cell_edit_btn)
 
         self.roi_btn = self._tb_btn("image", "ROI", "Open ROI Manager", self.roi_manager_requested.emit)
         lay.addWidget(self.roi_btn)
@@ -669,6 +681,10 @@ class MainShell(QWidget):
         self._splitter_initialized = False
         self._composer = None
         self._workflow_mode = False
+        self._cell_edit_mode = False
+        self._split_draw_mode = False
+        self._selected_cell_ids: list[int] = []
+        self._cell_mouse_hooked = False
         self._workflow_popped_out = False
         self._workflow_dag = None
         self._dag_popout = None
@@ -715,6 +731,7 @@ class MainShell(QWidget):
         toolbar.save_labels_requested.connect(self.save_active_labels_to_project)
         toolbar.magic_wand_toggled.connect(self._on_magic_wand_toggled)
         toolbar.workflow_toggled.connect(self.set_workflow_mode)
+        toolbar.cell_edit_toggled.connect(self.set_cell_edit_mode)
         toolbar.roi_manager_requested.connect(self.open_roi_manager)
         toolbar.plugins_requested.connect(self.open_plugins)
         toolbar.inspector_toggled.connect(self.set_inspector_visible)
@@ -824,11 +841,243 @@ class MainShell(QWidget):
         self._theme_dialog.activateWindow()
 
     def _ensure_roi_session(self):
-        from .roi_manager import demo_roi_session
+        from .roi_manager import ROISession
 
         if self._roi_session is None:
-            self._roi_session = demo_roi_session()
+            self._roi_session = ROISession()
         return self._roi_session
+
+    def _active_labels_layer(self) -> Any | None:
+        hv = self._viewer_panel._hyperview
+        if hv is None:
+            return None
+        viewer = hv.viewer
+        for candidate in ("Labels (Project)", "Labels"):
+            if candidate in viewer.layers:
+                return viewer.layers[candidate]
+        for layer in reversed(list(viewer.layers)):
+            if layer.__class__.__name__ == "Labels":
+                return layer
+        return None
+
+    def _sync_selected_cells_to_roi(self, labels_arr: Any) -> None:
+        import numpy as np
+        from ..ops.label_edit import label_contour_points
+
+        selected = list(getattr(self, "_selected_cell_ids", ()))
+        contours: dict[int, np.ndarray] = {}
+        for cid in selected:
+            pts = label_contour_points(labels_arr, cid)
+            if pts is not None:
+                contours[int(cid)] = pts
+        session = self._ensure_roi_session()
+        if self._roi_window is not None:
+            self._roi_window.sync_cell_contours(contours, label="selected_cell")
+        else:
+            session.sync_cell_contours(contours, label="selected_cell")
+
+    def pick_cell_at(self, y: float, x: float, *, additive: bool = False) -> int:
+        """A-primary O(1) cell hit-test on active Labels + B-assist contour highlight."""
+        from ..ops.label_edit import pick_label_at
+
+        layer = self._active_labels_layer()
+        if layer is None:
+            return 0
+        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+        cid = pick_label_at(arr, y, x)
+        selected: list[int] = list(getattr(self, "_selected_cell_ids", ())) if additive else []
+        if cid > 0 and cid not in selected:
+            selected.append(cid)
+        self._selected_cell_ids = selected
+        self._sync_selected_cells_to_roi(arr)
+        return cid
+
+    def delete_selected_cells(self) -> int:
+        """Delete currently selected cell instance(s) in place inside local bbox."""
+        from ..ops.label_edit import delete_label
+
+        layer = self._active_labels_layer()
+        if layer is None:
+            return 0
+        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+        removed = 0
+        for cid in list(getattr(self, "_selected_cell_ids", ())):
+            if delete_label(arr, cid):
+                removed += 1
+        if removed:
+            self._selected_cell_ids = []
+            layer.data = layer.data
+            self._sync_selected_cells_to_roi(arr)
+        return removed
+
+    def merge_selected_cells(self) -> int | None:
+        """Merge multiple selected cells into the first selected cell ID."""
+        from ..ops.label_edit import merge_labels
+
+        layer = self._active_labels_layer()
+        if layer is None:
+            return None
+        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+        target = merge_labels(arr, list(getattr(self, "_selected_cell_ids", ())))
+        if target is not None:
+            self._selected_cell_ids = [target]
+            layer.data = layer.data
+            self._sync_selected_cells_to_roi(arr)
+        return target
+
+    def split_selected_cell(
+        self, p0_yx: tuple[float, float], p1_yx: tuple[float, float]
+    ) -> int | None:
+        """Split the selected cell along segment ``p0_yx -> p1_yx``."""
+        from ..ops.label_edit import split_label_by_line
+
+        selected = list(getattr(self, "_selected_cell_ids", ()))
+        layer = self._active_labels_layer()
+        if layer is None or not selected:
+            return None
+        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+        new_id = split_label_by_line(arr, selected[0], p0_yx, p1_yx)
+        if new_id is not None:
+            self._selected_cell_ids = [selected[0], new_id]
+            layer.data = layer.data
+            self._sync_selected_cells_to_roi(arr)
+        return new_id
+
+    def set_cell_edit_mode(self, enabled: bool) -> None:
+        """Enable or disable interactive A/B cell click/right-click editing on the canvas."""
+        self._cell_edit_mode = bool(enabled)
+        if not self._cell_edit_mode:
+            self._split_draw_mode = False
+        btn = getattr(self._app_toolbar, "cell_edit_btn", None)
+        if btn is not None and btn.isChecked() != self._cell_edit_mode:
+            btn.blockSignals(True)
+            btn.setChecked(self._cell_edit_mode)
+            btn.blockSignals(False)
+
+    def start_cell_split_mode(self) -> None:
+        """Arm one-shot drag-to-split line cut for the currently selected cell."""
+        if getattr(self, "_selected_cell_ids", ()):
+            self._split_draw_mode = True
+
+    def clear_cell_selection(self) -> None:
+        """Clear selected cell IDs and B-assist contour highlights."""
+        self._selected_cell_ids = []
+        self._split_draw_mode = False
+        layer = self._active_labels_layer()
+        if layer is not None:
+            arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+            self._sync_selected_cells_to_roi(arr)
+
+    def show_cell_context_menu(self, global_pos: Any = None, *, y: float | None = None, x: float | None = None) -> QMenu:
+        """Build and show the A/B cell-editing right-click context menu."""
+        if y is not None and x is not None:
+            layer = self._active_labels_layer()
+            if layer is not None:
+                from ..ops.label_edit import pick_label_at
+
+                arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+                cid = pick_label_at(arr, y, x)
+                if cid > 0 and cid not in self._selected_cell_ids:
+                    self.pick_cell_at(y, x, additive=False)
+
+        sel = list(getattr(self, "_selected_cell_ids", ()))
+        menu = QMenu(self)
+        hdr = menu.addAction(
+            f"Selected: {', '.join(f'#{c}' for c in sel)}" if sel else "No cell selected"
+        )
+        hdr.setEnabled(False)
+        menu.addSeparator()
+
+        act_split = menu.addAction("Split Cell (Draw Line)  [S]")
+        act_split.setEnabled(len(sel) == 1)
+        act_split.triggered.connect(self.start_cell_split_mode)
+
+        act_merge = menu.addAction(f"Merge Selected ({len(sel)})  [M]")
+        act_merge.setEnabled(len(sel) >= 2)
+        act_merge.triggered.connect(self.merge_selected_cells)
+
+        act_del = menu.addAction("Delete Selected  [Del]")
+        act_del.setEnabled(len(sel) >= 1)
+        act_del.triggered.connect(self.delete_selected_cells)
+
+        menu.addSeparator()
+        act_clear = menu.addAction("Clear Selection  [Esc]")
+        act_clear.setEnabled(bool(sel))
+        act_clear.triggered.connect(self.clear_cell_selection)
+
+        act_save = menu.addAction("Save Edits to manual_fix")
+        has_proj = getattr(self, "_active_project", None) is not None
+        act_save.setEnabled(has_proj and self._active_labels_layer() is not None)
+        act_save.triggered.connect(self.save_active_labels_to_project)
+
+        if global_pos is not None:
+            menu.exec(global_pos)
+        return menu
+
+    def _on_canvas_mouse_drag(self, _viewer: Any, event: Any):
+        pos = getattr(event, "position", None)
+        if pos is None or len(pos) < 2:
+            return
+        y, x = float(pos[-2]), float(pos[-1])
+        btn = getattr(event, "button", 1)
+
+        if btn == 2 and (self._cell_edit_mode or self._active_labels_layer() is not None):
+            if self._cell_edit_mode:
+                self.show_cell_context_menu(QCursor.pos(), y=y, x=x)
+            return
+
+        if btn != 1:
+            return
+
+        if self._split_draw_mode and self._selected_cell_ids:
+            p0 = (y, x)
+            yield
+            while getattr(event, "type", "") == "mouse_move":
+                yield
+            p1_pos = getattr(event, "position", pos)
+            p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
+            self._split_draw_mode = False
+            self.split_selected_cell(p0, p1)
+            return
+
+        if self._cell_edit_mode:
+            mods = QApplication.keyboardModifiers()
+            if mods & Qt.AltModifier and self._selected_cell_ids:
+                p0 = (y, x)
+                yield
+                while getattr(event, "type", "") == "mouse_move":
+                    yield
+                p1_pos = getattr(event, "position", pos)
+                p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
+                self.split_selected_cell(p0, p1)
+                return
+            additive = bool(mods & Qt.ShiftModifier)
+            self.pick_cell_at(y, x, additive=additive)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if self._cell_edit_mode:
+            from qtpy.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
+
+            focus = QApplication.focusWidget()
+            if not isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                key = event.key()
+                if key in (Qt.Key_Delete, Qt.Key_Backspace):
+                    if self.delete_selected_cells():
+                        event.accept()
+                        return
+                elif key == Qt.Key_M:
+                    if self.merge_selected_cells() is not None:
+                        event.accept()
+                        return
+                elif key == Qt.Key_S and event.modifiers() == Qt.NoModifier:
+                    self.start_cell_split_mode()
+                    event.accept()
+                    return
+                elif key == Qt.Key_Escape:
+                    self.clear_cell_selection()
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
 
     def _notify(self, _message: str) -> None:
         # Minimalist shell omits a dedicated status bar; composer shows task feedback inline.
@@ -1019,6 +1268,9 @@ class MainShell(QWidget):
             self._viewer_panel.set_dimension_controls(dimensions)
             self._hyperview_controls = panel
             self._hyperview_dimensions = dimensions
+        if not self._cell_mouse_hooked and hasattr(widget.viewer, "mouse_drag_callbacks"):
+            widget.viewer.mouse_drag_callbacks.append(self._on_canvas_mouse_drag)
+            self._cell_mouse_hooked = True
         self._ensure_composer()
 
     def _sync_magic_button(self, enabled: bool) -> None:
@@ -1358,6 +1610,35 @@ class MainShell(QWidget):
         self._roi_window.show()
         self._roi_window.raise_()
         self._roi_window.activateWindow()
+
+
+def launch_shell(
+    path: str | Path | None = None,
+    *,
+    exec_app: bool = True,
+) -> MainShell:
+    """Launch the unified ``MainShell`` GUI (optional image file, folder, or ``.momia3`` Project)."""
+    import sys
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+    initialize_application(app=app)
+    shell = MainShell()
+    shell._qt_app = app
+    if path is not None:
+        candidate = Path(path).expanduser().resolve()
+        if candidate.is_dir():
+            shell._dataset_panel.project.open_project(candidate)
+        elif candidate.exists():
+            shell._dataset_panel.project.open_project(candidate.parent)
+            shell._load_project_image(str(candidate))
+    shell.show()
+    shell.raise_()
+    shell.activateWindow()
+    if exec_app:
+        app.exec()
+    return shell
 
 
 def _section(text: str) -> QLabel:

@@ -62,6 +62,12 @@ __all__ = [
 Shard = Literal["frame", "fov"]
 """Shard hints of §3.2: ``"frame"`` maps over (fov, frame), ``"fov"`` over FOVs."""
 
+PersistenceTier = Literal["ephemeral", "heavy", "product"]
+"""Storage policy: ``"ephemeral"`` (<100ms, RAM-only), ``"heavy"`` (fields/GPU), ``"product"`` (final labels/tables)."""
+
+ChannelRole = Literal["any", "phase", "fluorescence"]
+"""Expected input channel semantic role for Recipe portability."""
+
 Runner = Callable[[dict[str, Any], BaseModel, "StepContext"], dict[str, Any]]
 """Engine protocol: named resolved inputs + validated params + context -> outputs."""
 
@@ -111,6 +117,10 @@ class OpSpec:
     verify: tuple[str, ...] = ()
     func: Callable[..., Any] | None = None
     provenance: Mapping[str, str] = field(default_factory=dict)
+    persistence: PersistenceTier = "ephemeral"
+    requires_columns: tuple[str, ...] = ()
+    provides_columns: tuple[str, ...] = ()
+    channel_role: ChannelRole = "any"
 
 
 REGISTRY: dict[str, OpSpec] = {}
@@ -130,6 +140,10 @@ def register(
     func: Callable[..., Any] | None = None,
     provenance: Mapping[str, str] | None = None,
     runner: Runner | None = None,
+    persistence: PersistenceTier = "ephemeral",
+    requires_columns: Sequence[str] = (),
+    provides_columns: Sequence[str] = (),
+    channel_role: ChannelRole = "any",
 ) -> Callable[[Runner], Runner] | Runner:
     """Register an operation in :data:`REGISTRY`.
 
@@ -161,6 +175,10 @@ def register(
             verify=tuple(verify),
             func=func if func is not None else fn,
             provenance=dict(provenance or {}),
+            persistence=persistence,
+            requires_columns=tuple(requires_columns),
+            provides_columns=tuple(provides_columns),
+            channel_role=channel_role,
         )
 
     if runner is not None:
@@ -300,6 +318,10 @@ def describe(name: str) -> dict[str, Any]:
         "outputs": dict(spec.outputs),
         "params": spec.params_model.model_json_schema(),
         "provenance": dict(spec.provenance),
+        "persistence": spec.persistence,
+        "requires_columns": list(spec.requires_columns),
+        "provides_columns": list(spec.provides_columns),
+        "channel_role": spec.channel_role,
     }
 
 
@@ -333,6 +355,10 @@ def to_mcp() -> list[dict[str, Any]]:
                     "required": [],
                 },
                 "x-momia3-op": spec.name,
+                "x-momia3-persistence": spec.persistence,
+                "x-momia3-channel-role": spec.channel_role,
+                "x-momia3-requires-columns": list(spec.requires_columns),
+                "x-momia3-provides-columns": list(spec.provides_columns),
             }
         )
     return tools

@@ -1703,22 +1703,64 @@ def _infer_channels_from_df(df: Any) -> tuple[str, ...]:
 
 
 class OmniposeRunParams(segment_ops.OmniposeParams):
-    """segment.omnipose step parameters."""
+    """segment.omnipose / segment.omnipose_infer step parameters."""
 
     channel: str | None = Field(
         None, description="Channel to segment; None uses the first store channel"
     )
+    save_mode: Literal["labels", "fields", "both"] = Field(
+        "labels",
+        description="Persist 'labels', intermediate 'fields' (int16+scale), or 'both'.",
+    )
+    labels_layer: str = Field(
+        "default",
+        description="Target labels layer name ('default', 'omnipose', 'manual_fix', ...).",
+    )
+    model_tag: str = Field(
+        "omnipose",
+        description="Subdirectory under fov_N/fields/ when save_mode persists fields.",
+    )
+    quantize_fields: bool = Field(
+        True, description="Store fields as int16 + scale/offset (75% smaller than float32)."
+    )
 
 
 def _omnipose_frame_shard(args: tuple[str, int, int, str, dict[str, Any]]) -> int:
-    """Segment one frame with Omnipose and write its labels into the store."""
+    """Segment one frame with Omnipose and persist labels and/or int16 fields."""
     store_path, fov_id, t, channel, params_dict = args
+    p = dict(params_dict)
+    save_mode = str(p.pop("save_mode", "labels"))
+    labels_layer = str(p.pop("labels_layer", "default"))
+    model_tag = str(p.pop("model_tag", "omnipose"))
+    quantize_fields = bool(p.pop("quantize_fields", True))
+
     store = ExperimentStore.open(store_path, mode="a")
     image = store.get_frame(fov_id, channel, t)
-    from momia3.models.omnipose_lite.segmenter import omnipose_labels
+    from momia3.models.omnipose_lite.segmenter import OmniposeSegmenter
 
-    labels = omnipose_labels(image, segment_ops.OmniposeParams(**params_dict))
-    store.set_labels_frame(fov_id, t, labels.astype(np.uint32))
+    seg = OmniposeSegmenter(segment_ops.OmniposeParams(**p))
+    if save_mode in ("fields", "both"):
+        res = seg.predict(image)
+        if res.distance is not None:
+            store.write_field_frame(
+                fov_id, t, model_tag, "dist", res.distance, quantize=quantize_fields
+            )
+        if res.flow is not None:
+            store.write_field_frame(
+                fov_id, t, model_tag, "flow", res.flow, quantize=quantize_fields
+            )
+        if res.boundary is not None:
+            store.write_field_frame(
+                fov_id, t, model_tag, "boundary", res.boundary, quantize=quantize_fields
+            )
+        if save_mode == "both":
+            store.set_labels_frame(
+                fov_id, t, res.labels.astype(np.uint32), layer=labels_layer
+            )
+        return int(res.labels.max())
+
+    labels = seg.predict_labels(image)
+    store.set_labels_frame(fov_id, t, labels.astype(np.uint32), layer=labels_layer)
     return int(labels.max())
 
 
@@ -1730,11 +1772,12 @@ def _omnipose_frame_shard(args: tuple[str, int, int, str, dict[str, Any]]) -> in
     shard="frame",
     description=(
         "Omnipose (reference CPnet weights) segmentation of every (fov, frame) "
-        "shard of an experiment store; labels are written in place. Weights are "
-        "resolved externally (MOMIA3_OMNIPOSE_WEIGHTS or ~/.cellpose/models)."
+        "shard of an experiment store; supports saving labels, int16 fields, or both."
     ),
     verify=("fov_*/labels",),
     func=None,
+    persistence="heavy",
+    channel_role="phase",
 )
 def run_omnipose(
     inputs: dict[str, Any], params: OmniposeRunParams, ctx: StepContext
@@ -1743,15 +1786,28 @@ def run_omnipose(
     store_path = Path(inputs["experiment"])
     store = ExperimentStore.open(store_path, mode="a")
     channel = params.channel or store.channels[0]
+    seg_fields = set(segment_ops.OmniposeParams.model_fields.keys())
     seg_params = segment_ops.OmniposeParams(
-        **{k: v for k, v in params.model_dump(mode="json").items() if k != "channel"}
+        **{k: v for k, v in params.model_dump(mode="json").items() if k in seg_fields}
     )
+    shard_params = seg_params.model_dump(mode="json")
+    shard_params.update(
+        save_mode=params.save_mode,
+        labels_layer=params.labels_layer,
+        model_tag=params.model_tag,
+        quantize_fields=params.quantize_fields,
+    )
+    if params.save_mode in ("fields", "both"):
+        shard_params["return_flow"] = True
     items: list[tuple[str, int, int, str, dict[str, Any]]] = []
     for fov_id in store.fov_ids:
         shape = store.shape(fov_id, channel)
-        store.write_labels(fov_id, np.zeros(shape, dtype=np.uint32))
+        if params.save_mode in ("labels", "both"):
+            store.write_labels(
+                fov_id, np.zeros(shape, dtype=np.uint32), layer=params.labels_layer
+            )
         items += [
-            (str(store_path), fov_id, t, channel, seg_params.model_dump(mode="json"))
+            (str(store_path), fov_id, t, channel, shard_params)
             for t in range(shape[0])
         ]
 
@@ -1784,6 +1840,8 @@ def run_omnipose(
     shard="frame",
     description="Instance labels of one 2D image with the Omnipose CPnet backend.",
     func=None,
+    persistence="heavy",
+    channel_role="phase",
 )
 def _raw_omnipose_frame(
     inputs: dict[str, Any], params: segment_ops.OmniposeParams, ctx: StepContext
@@ -1792,6 +1850,84 @@ def _raw_omnipose_frame(
     from momia3.models.omnipose_lite.segmenter import omnipose_labels
 
     return {"labels": omnipose_labels(inputs["image"], params)}
+
+
+@register(
+    "segment.reconstruct",
+    params_model=segment_ops.ReconstructParams,
+    inputs={"dist": "array?", "prob": "array?", "mask": "array?"},
+    outputs={"labels": "array"},
+    shard="frame",
+    description=(
+        "CPU instance reconstruction from saved dist/prob fields or binary mask "
+        "(tune thresholds/min_size without re-running GPU inference)."
+    ),
+    func=segment_ops.reconstruct,
+    persistence="ephemeral",
+)
+def _raw_reconstruct(
+    inputs: dict[str, Any], params: segment_ops.ReconstructParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {
+        "labels": segment_ops.reconstruct(
+            dist=inputs.get("dist"),
+            prob=inputs.get("prob"),
+            mask=inputs.get("mask"),
+            params=params,
+        )
+    }
+
+
+class ReconstructStoreParams(segment_ops.ReconstructParams):
+    """Parameters of batch ``segment.reconstruct_store`` from persisted int16 fields."""
+
+    model_tag: str = Field("omnipose", description="Field group under fov_N/fields/")
+    field_name: str = Field("dist", description="Field name ('dist' or 'prob') to reconstruct")
+    labels_layer: str = Field("omnipose", description="Target named labels layer in derived.zarr")
+
+
+@register(
+    "segment.reconstruct_store",
+    params_model=ReconstructStoreParams,
+    inputs={"experiment": "store"},
+    outputs={"experiment": "store"},
+    shard="frame",
+    description=(
+        "Reconstruct named labels/<layer> on CPU from persisted int16+scale fields "
+        "across an ExperimentStore without re-running GPU inference."
+    ),
+    func=segment_ops.reconstruct,
+    persistence="product",
+)
+def run_reconstruct_store(
+    inputs: dict[str, Any], params: ReconstructStoreParams, ctx: StepContext
+) -> dict[str, Any]:
+    """Batch CPU reconstruction from persisted ``fov_N/fields/{model_tag}``."""
+    del ctx
+    store_path = Path(inputs["experiment"])
+    store = ExperimentStore.open(store_path, mode="a")
+    rec_params = segment_ops.ReconstructParams(
+        **{
+            k: v
+            for k, v in params.model_dump(mode="json").items()
+            if k in segment_ops.ReconstructParams.model_fields
+        }
+    )
+    for fov_id in store.fov_ids:
+        avail = store.list_fields(fov_id).get(params.model_tag, [])
+        if params.field_name not in avail:
+            continue
+        group = store._fov_group(fov_id)
+        zarr_arr = group["fields"][params.model_tag][params.field_name]
+        for t in range(int(zarr_arr.shape[0])):
+            field_arr = store.get_field_frame(fov_id, t, params.model_tag, params.field_name)
+            if params.field_name == "prob" and field_arr.ndim == 3:
+                lbl = segment_ops.reconstruct(prob=field_arr, params=rec_params)
+            else:
+                lbl = segment_ops.reconstruct(dist=field_arr, params=rec_params)
+            store.set_labels_frame(fov_id, t, lbl, layer=params.labels_layer)
+    return {"experiment": store_path}
 
 
 # raw-op registrations ("<module>.<function>") — preprocess
@@ -2134,6 +2270,40 @@ def _raw_morph_filter(inputs: dict[str, Any], params: BaseModel, ctx: StepContex
     return {"image": preprocess_ops.morph_filter(inputs["image"], params)}
 
 
+@register(
+    "preprocess.image_math",
+    params_model=preprocess_ops.ImageMathParams,
+    inputs={"image_a": "array", "image_b": "array?"},
+    outputs={"image": "array"},
+    shard="frame",
+    description=(
+        "Two-image tensor arithmetic (+, -, *, /, add, subtract, multiply, divide, "
+        "absdiff, min, max, weighted_sum, norm_diff) with optional clamping."
+    ),
+    func=preprocess_ops.image_math,
+)
+def _raw_image_math(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.image_math(inputs["image_a"], inputs.get("image_b"), params)}
+
+
+@register(
+    "preprocess.scalar_math",
+    params_model=preprocess_ops.ScalarMathParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    description=(
+        "Single-image scalar arithmetic & math transforms (affine a*I+b, add, subtract, "
+        "multiply, divide, abs, square, sqrt, log1p, power, clip)."
+    ),
+    func=preprocess_ops.scalar_math,
+)
+def _raw_scalar_math(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.scalar_math(inputs["image"], params)}
+
+
 # ---------------------------------------------------------------------------
 # raw-op registrations — segment
 # ---------------------------------------------------------------------------
@@ -2360,6 +2530,23 @@ def _raw_invert_mask(inputs: dict[str, Any], params: BaseModel, ctx: StepContext
 def _raw_combine_masks(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
     del ctx
     return {"mask": segment_ops.combine_masks(inputs["mask_a"], inputs.get("mask_b"), params)}
+
+
+@register(
+    "segment.mask_to_labels",
+    params_model=segment_ops.MaskToLabelsParams,
+    inputs={"mask": "array"},
+    outputs={"labels": "array"},
+    shard="frame",
+    description=(
+        "Convert a 2D binary foreground mask into sequential int32 connected-component "
+        "instance labels (mask 2 labels) with optional size/hole cleanup."
+    ),
+    func=segment_ops.mask_to_labels,
+)
+def _raw_mask_to_labels(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"labels": segment_ops.mask_to_labels(inputs["mask"], params)}
 
 
 class PatchifyParams(BaseModel):
@@ -2670,6 +2857,13 @@ class ResampleEquidistantParams(BaseModel):
     n_samples: int = Field(128, ge=16, description="Fixed arc-length grid points")
 
 
+def _rings_list_from_outlines(raw: Any) -> list[np.ndarray]:
+    """Normalize either label->ring dict or list-of-ring-dicts into [(N, 2), ...]."""
+    if isinstance(raw, Mapping):
+        return list(_outlines_from_json(raw).values())
+    return [np.column_stack([r["x"], r["y"]]).astype(np.float64) for r in raw]
+
+
 @register(
     "outline.resample_equidistant",
     params_model=ResampleEquidistantParams,
@@ -2683,8 +2877,7 @@ def _raw_resample_equidistant(
     inputs: dict[str, Any], params: ResampleEquidistantParams, ctx: StepContext
 ) -> dict[str, Any]:
     del ctx
-    raw = inputs["outlines"]
-    rings_in = [np.column_stack([r["x"], r["y"]]) for r in raw]
+    rings_in = _rings_list_from_outlines(inputs["outlines"])
     rings, perims, valid = outline_ops.resample_equidistant(
         rings_in, n_samples=params.n_samples
     )
@@ -2704,8 +2897,8 @@ def _raw_resample_equidistant(
     outputs={"descriptors": "json"},
     shard=None,
     description=(
-        "Batch multi-scale signed curvature shape descriptors and geometric invariants "
-        "(bending energy, roughness, mirror symmetry, harmonic spectra)."
+        "Fast InShaDe replacement: batch multi-scale signed curvature shape descriptors "
+        "and geometric invariants (bending energy, roughness, mirror symmetry, harmonic spectra)."
     ),
     func=outline_ops.curvature_shape_descriptors,
 )
@@ -2713,8 +2906,7 @@ def _raw_curvature_shape_descriptors(
     inputs: dict[str, Any], params: CurvatureSpectrumParams, ctx: StepContext
 ) -> dict[str, Any]:
     del ctx
-    raw = inputs["outlines"]
-    rings_in = [np.column_stack([r["x"], r["y"]]) for r in raw]
+    rings_in = _rings_list_from_outlines(inputs["outlines"])
     feats, names = outline_ops.curvature_shape_descriptors(
         rings_in,
         n_samples=params.n_samples,
@@ -2831,6 +3023,7 @@ def _raw_elliptic_fourier(inputs: dict[str, Any], params: EfdParams, ctx: StepCo
     shard=None,
     description="Write outline geometry and curvature scalars into a cells table.",
     func=outline_ops.fill_cells_geometry,
+    provides_columns=("outline", "perimeter_um", "bending_energy"),
 )
 def _raw_fill_cells_geometry(inputs: dict[str, Any], params: EmptyParams, ctx: StepContext) -> dict[str, Any]:
     del params, ctx
@@ -3024,6 +3217,8 @@ class ShapeSpaceParams(BaseModel):
         "outlines; appends efd_pc1..n float columns (null without outlines)."
     ),
     func=characterize_ops.efd_shape_space,
+    requires_columns=("outline",),
+    provides_columns=("efd_pc1", "efd_pc2", "efd_pc3"),
 )
 def _raw_efd_shape_space(inputs: dict[str, Any], params: ShapeSpaceParams, ctx: StepContext) -> dict[str, Any]:
     del ctx
@@ -3057,14 +3252,23 @@ class CurvatureShapeSpaceParams(BaseModel):
     outputs={"cells": "table", "pca": "json"},
     shard=None,
     description=(
-        "Vectorized multi-scale signed curvature PCA shape space & contour invariants "
-        "(bending_energy, contour_roughness, mirror_symmetry, curv_pc1..n)."
+        "Fast InShaDe replacement: vectorized multi-scale signed curvature PCA shape space "
+        "& contour invariants (bending_energy, contour_roughness, mirror_symmetry, curv_pc1..n)."
     ),
     func=characterize_ops.curvature_shape_space,
     provenance={
         "algorithm": "Multi-scale signed curvature Fourier spectrum and contour invariants",
         "implementation": "momia3 vectorized equidistant resampling + batch rfft",
     },
+    requires_columns=("outline",),
+    provides_columns=(
+        "bending_energy",
+        "contour_roughness",
+        "mirror_symmetry",
+        "curv_pc1",
+        "curv_pc2",
+        "curv_pc3",
+    ),
 )
 def _raw_curvature_shape_space(
     inputs: dict[str, Any], params: CurvatureShapeSpaceParams, ctx: StepContext

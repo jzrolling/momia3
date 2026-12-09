@@ -1173,10 +1173,11 @@ class Project:
         fov_id: int,
         labels: np.ndarray,
         *,
+        layer: str | None = None,
         adaptive_dtype: bool = True,
         zstd_level: int = LABEL_ZSTD_LEVEL,
     ) -> Any:
-        """Write lossless Zstd-compressed instance labels for ``fov_id``.
+        """Write lossless Zstd-compressed instance labels for ``fov_id`` under ``layer``.
 
         Accepts either a 2D ``(Y, X)`` frame (promoted to ``(1, Y, X)``) or a 3D
         ``(T, Y, X)`` stack. Uses adaptive ``uint16``/``uint32`` by default.
@@ -1188,6 +1189,7 @@ class Project:
         return self.store.write_labels(
             int(fov_id),
             arr,
+            layer=layer,
             adaptive_dtype=adaptive_dtype,
             zstd_level=zstd_level,
         )
@@ -1198,6 +1200,7 @@ class Project:
         t: int,
         frame_labels: np.ndarray,
         *,
+        layer: str | None = None,
         adaptive_dtype: bool = True,
         zstd_level: int = LABEL_ZSTD_LEVEL,
     ) -> None:
@@ -1207,23 +1210,75 @@ class Project:
             int(fov_id),
             int(t),
             frame_labels,
+            layer=layer,
             adaptive_dtype=adaptive_dtype,
             zstd_level=zstd_level,
         )
 
-    def has_labels(self, fov_id: int) -> bool:
+    def list_labels_layers(self, fov_id: int) -> list[str]:
+        """List available label layer names for ``fov_id`` (``'default'``, ``'manual_fix'``, ...)."""
+        return self.store.list_labels_layers(int(fov_id))
+
+    def resolve_labels_layer(self, fov_id: int, preferred: str | None = None) -> str | None:
+        """Resolve which label layer to display/measure (prefers ``preferred`` -> ``manual_fix`` -> ``default``)."""
+        avail = self.list_labels_layers(int(fov_id))
+        if not avail:
+            return None
+        if preferred and preferred in avail:
+            return preferred
+        if "manual_fix" in avail:
+            return "manual_fix"
+        active = self.manifest.get("active_labels_layer")
+        if active and active in avail:
+            return str(active)
+        if "default" in avail:
+            return "default"
+        return avail[0]
+
+    def has_labels(self, fov_id: int, *, layer: str | None = None) -> bool:
         """Return True if compressed labels exist in ``derived.zarr`` for ``fov_id``."""
+        if layer is None:
+            return bool(self.list_labels_layers(int(fov_id)))
         try:
-            self.store.labels(int(fov_id))
+            self.store.labels(int(fov_id), layer=layer)
             return True
         except KeyError:
             return False
 
-    def get_labels(self, fov_id: int, t: int | None = None) -> np.ndarray:
+    def get_labels(
+        self, fov_id: int, t: int | None = None, *, layer: str | None = None
+    ) -> np.ndarray:
         """Read labels for ``fov_id`` (one 2D frame if ``t`` is set, else full ``(T, Y, X)``)."""
+        resolved = self.resolve_labels_layer(int(fov_id), preferred=layer) if layer is None else layer
         if t is not None:
-            return self.store.get_labels_frame(int(fov_id), int(t))
-        return np.asarray(self.store.labels(int(fov_id))[:])
+            return self.store.get_labels_frame(int(fov_id), int(t), layer=resolved)
+        return np.asarray(self.store.labels(int(fov_id), layer=resolved)[:])
+
+    def write_field_frame(
+        self,
+        fov_id: int,
+        t: int,
+        model_tag: str,
+        field_name: str,
+        data: np.ndarray,
+        *,
+        quantize: bool = True,
+    ) -> Any:
+        """Persist one heavy-compute intermediate field frame (``int16 + scale`` by default)."""
+        self._ensure_writable()
+        return self.store.write_field_frame(
+            int(fov_id), int(t), model_tag, field_name, data, quantize=quantize
+        )
+
+    def get_field_frame(
+        self, fov_id: int, t: int, model_tag: str, field_name: str
+    ) -> np.ndarray:
+        """Read and dequantize one heavy-compute intermediate field frame."""
+        return self.store.get_field_frame(int(fov_id), int(t), model_tag, field_name)
+
+    def list_fields(self, fov_id: int) -> dict[str, list[str]]:
+        """List persisted heavy-compute field arrays for ``fov_id``."""
+        return self.store.list_fields(int(fov_id))
 
     @property
     def labeled_fov_ids(self) -> tuple[int, ...]:

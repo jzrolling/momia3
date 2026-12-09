@@ -622,9 +622,13 @@ class ProjectSidebar(QWidget):
         self.add_images(paths)
 
     def save_labels_to_project(
-        self, labels: Any, *, fov_id: int | None = None
+        self, labels: Any, *, fov_id: int | None = None, layer: str = "manual_fix"
     ) -> int:
-        """Persist a 2D/3D label array back into the active Project's ``derived.zarr``."""
+        """Persist a 2D/3D label array back into the active Project's ``derived.zarr``.
+
+        Defaults to ``layer="manual_fix"`` so interactive user edits never overwrite
+        algorithmic segmentations.
+        """
         if self.active_project is None:
             raise RuntimeError("No active momia3.Project is open.")
         target_fov = self.active_fov_id if fov_id is None else int(fov_id)
@@ -635,7 +639,7 @@ class ProjectSidebar(QWidget):
         arr = np.asarray(labels)
         if arr.ndim == 2:
             arr = arr[np.newaxis, ...]
-        self.active_project.write_labels(target_fov, arr)
+        self.active_project.write_labels(target_fov, arr, layer=layer)
         self.refresh()
         return target_fov
 

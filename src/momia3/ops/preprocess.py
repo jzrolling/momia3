@@ -80,6 +80,8 @@ __all__ = [
     "ContrastEnhanceParams",
     "InvertIntensityParams",
     "GrayMorphParams",
+    "ImageMathParams",
+    "ScalarMathParams",
     "illumination_correct",
     "dark_correct",
     "hot_pixel_correct",
@@ -106,6 +108,8 @@ __all__ = [
     "contrast_enhance",
     "invert_intensity",
     "morph_filter",
+    "image_math",
+    "scalar_math",
 ]
 
 _EPS = 1e-12
@@ -1847,3 +1851,135 @@ def morph_filter(
     return _apply_2d_or_stack(
         image, lambda p: ops.grey_morphology(p, params.operation, fp)
     )
+
+
+class ImageMathParams(BaseModel):
+    """Parameters of ``image_math`` (two-image tensor arithmetic)."""
+
+    operation: Literal[
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "absdiff",
+        "min",
+        "max",
+        "weighted_sum",
+        "norm_diff",
+    ] = Field("subtract", description="Binary arithmetic operation (+, -, *, /, absdiff, min, max, weighted_sum, norm_diff)")
+    weight_a: float = Field(1.0, description="Multiplier for image_a in weighted_sum")
+    weight_b: float = Field(1.0, description="Multiplier for image_b in weighted_sum")
+    eps: float = Field(1e-6, gt=0.0, description="Denominator floor to guard division by zero")
+    clip_min: float | None = Field(None, description="Optional lower output clamp")
+    clip_max: float | None = Field(None, description="Optional upper output clamp")
+
+
+def _clamp_optional(arr: np.ndarray, lo: float | None, hi: float | None) -> np.ndarray:
+    if lo is not None or hi is not None:
+        arr = np.clip(arr, -np.inf if lo is None else float(lo), np.inf if hi is None else float(hi))
+    return np.asarray(arr, dtype=np.float32)
+
+
+def image_math(
+    image_a: np.ndarray,
+    image_b: np.ndarray | None = None,
+    params: ImageMathParams | None = None,
+) -> np.ndarray:
+    """Elementwise arithmetic (+, -, *, /, absdiff, min, max, weighted_sum, norm_diff) on two images."""
+    params = params or ImageMathParams()
+    a = np.asarray(image_a, dtype=np.float32)
+    if a.ndim not in (2, 3):
+        raise ValueError(f"image_math expects 2D or 3D image_a, got {a.shape}")
+    if image_b is None:
+        return _clamp_optional(a.copy(), params.clip_min, params.clip_max)
+
+    b = np.asarray(image_b, dtype=np.float32)
+    if b.shape != a.shape:
+        if not (a.ndim == 3 and b.ndim == 2 and a.shape[1:] == b.shape):
+            raise ValueError(f"image_b shape {b.shape} is incompatible with image_a shape {a.shape}")
+        b = np.broadcast_to(b, a.shape)
+
+    op = params.operation
+    eps = float(params.eps)
+    if op == "add":
+        out = a + b
+    elif op == "subtract":
+        out = a - b
+    elif op == "multiply":
+        out = a * b
+    elif op == "divide":
+        safe_b = np.where(np.abs(b) >= eps, b, np.where(b < 0, -eps, eps))
+        out = a / safe_b
+    elif op == "absdiff":
+        out = np.abs(a - b)
+    elif op == "min":
+        out = np.minimum(a, b)
+    elif op == "max":
+        out = np.maximum(a, b)
+    elif op == "weighted_sum":
+        out = float(params.weight_a) * a + float(params.weight_b) * b
+    else:  # norm_diff
+        out = (a - b) / (np.abs(a) + np.abs(b) + eps)
+    return _clamp_optional(out, params.clip_min, params.clip_max)
+
+
+class ScalarMathParams(BaseModel):
+    """Parameters of ``scalar_math`` (single-image affine & elementwise math)."""
+
+    operation: Literal[
+        "affine",
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "abs",
+        "square",
+        "sqrt",
+        "log1p",
+        "power",
+        "clip",
+    ] = Field("affine", description="Elementwise scalar/math transform")
+    scale: float = Field(1.0, description="Multiplier (or divisor for divide)")
+    offset: float = Field(0.0, description="Scalar offset added (or subtracted)")
+    exponent: float = Field(1.0, description="Exponent for power operation")
+    clip_min: float | None = Field(None, description="Optional lower output clamp")
+    clip_max: float | None = Field(None, description="Optional upper output clamp")
+
+
+def scalar_math(
+    image: np.ndarray, params: ScalarMathParams | None = None
+) -> np.ndarray:
+    """Apply scalar arithmetic or elementwise math transforms to a 2D image or stack."""
+    params = params or ScalarMathParams()
+    arr = np.asarray(image, dtype=np.float32)
+    if arr.ndim not in (2, 3):
+        raise ValueError(f"scalar_math expects 2D or 3D image, got {arr.shape}")
+
+    op = params.operation
+    scale = float(params.scale)
+    offset = float(params.offset)
+    if op == "affine":
+        out = arr * scale + offset
+    elif op == "add":
+        out = arr + offset
+    elif op == "subtract":
+        out = arr - offset
+    elif op == "multiply":
+        out = arr * scale
+    elif op == "divide":
+        if abs(scale) < 1e-12:
+            raise ValueError("scalar_math divide requires non-zero scale")
+        out = arr / scale
+    elif op == "abs":
+        out = np.abs(arr)
+    elif op == "square":
+        out = arr * arr
+    elif op == "sqrt":
+        out = np.sqrt(np.maximum(arr, 0.0))
+    elif op == "log1p":
+        out = np.log1p(np.maximum(arr, 0.0))
+    elif op == "power":
+        out = np.power(np.maximum(arr, 0.0), float(params.exponent))
+    else:  # clip
+        out = arr
+    return _clamp_optional(out, params.clip_min, params.clip_max)

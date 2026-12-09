@@ -159,6 +159,8 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "preprocess.convolve": ("Basic & Primary Filters", "Convolution & Derivatives", "scipy / torch"),
     "preprocess.unsharp_mask": ("Basic & Primary Filters", "Convolution & Derivatives", "skimage / torch"),
     "preprocess.ridge_filter": ("Basic & Primary Filters", "Ridge & Vesselness", "skimage"),
+    "preprocess.image_math": ("Basic & Primary Filters", "Arithmetic & Tensor Ops", "numpy / momia3"),
+    "preprocess.scalar_math": ("Basic & Primary Filters", "Arithmetic & Tensor Ops", "numpy / momia3"),
     # Calibration & Illumination
     "calibrate.apply_basic": ("Calibration & Illumination", "Sensor Calibration", "momia3 / BaSiC"),
     "preprocess.dark_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
@@ -178,10 +180,12 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "segment.combine_masks": ("Morphology", "Binary Mask Operations", "momia3"),
     "segment.label_morphology": ("Morphology", "Instance Label Operations", "skimage"),
     "segment.cleanup_labels": ("Morphology", "Instance Label Operations", "momia3 / skimage"),
+    "segment.mask_to_labels": ("Morphology", "Instance Label Operations", "skimage"),
     # Segmentation & Geometry
     "segment.threshold_segment": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "skimage"),
     "segment.omnipose_frame": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "omnipose / torch"),
     "segment.declump": ("Segmentation & Geometry", "Distance & Instance Splitting", "momia3 / skimage"),
+    "segment.reconstruct": ("Segmentation & Geometry", "Distance & Instance Splitting", "momia3 / CPU"),
     "segment.compute_dist": ("Segmentation & Geometry", "Distance & Instance Splitting", "scipy"),
     "outline.extract_outlines": ("Segmentation & Geometry", "Outlines & Midlines", "momia3"),
     "midline.extract_midlines": ("Segmentation & Geometry", "Outlines & Midlines", "momia3"),
@@ -204,7 +208,9 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "outline.fill_cells_geometry": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "midline.fill_cells_midline": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.contact_metrics": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
-    "characterize.curvature_shape_space": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
+    "characterize.curvature_shape_space": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3 / InShaDe-alt"),
+    "characterize.efd_shape_space": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
+    "outline.curvature_shape_descriptors": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3 / InShaDe-alt"),
     "characterize.orientation_coherence": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.assign_pole_age": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.growth_stats": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
@@ -324,6 +330,10 @@ class DagOpDescriptor:
     group: str = "Measure & Characterize"
     subgroup: str = "General"
     origin: str = "momia3"
+    persistence: Literal["ephemeral", "heavy", "product"] = "ephemeral"
+    requires_columns: tuple[str, ...] = ()
+    provides_columns: tuple[str, ...] = ()
+    channel_role: Literal["any", "phase", "fluorescence"] = "any"
 
 
 @dataclass
@@ -427,6 +437,8 @@ def _classify_output_port(spec: OpSpec) -> tuple[str, PortType] | None:
         return "midlines", "midlines"
     if spec.name == "characterize.find_puncta":
         return "puncta", "points"
+    if spec.name in ("characterize.curvature_shape_space", "characterize.efd_shape_space"):
+        return "cells", "table"
     if len(spec.outputs) != 1:
         return None
     out_key, out_kind = next(iter(spec.outputs.items()))
@@ -606,6 +618,10 @@ def build_dag_catalog(project_dir: str | Path | None = None) -> dict[str, DagOpD
             group=grp,
             subgroup=subgrp,
             origin=origin,
+            persistence=spec.persistence,
+            requires_columns=spec.requires_columns,
+            provides_columns=spec.provides_columns,
+            channel_role=spec.channel_role,
         )
 
     grp_order = {name: i for i, name in enumerate(OP_GROUP_ORDER)}
@@ -874,6 +890,14 @@ def _summarize_metrics(op_name: str, raw_out: Any) -> tuple[str, dict[str, Any]]
         coh = float(raw_out.get("coherence", 0.0))
         return f"coherence {coh:.3f}", {"coherence": coh}
 
+    if op_name == "outline.curvature_shape_descriptors" and isinstance(raw_out, Mapping):
+        feats = raw_out.get("features") or []
+        names = raw_out.get("feature_names") or []
+        return f"{len(feats)} cells · {len(names)} desc", {
+            "n_cells": len(feats),
+            "n_descriptors": len(names),
+        }
+
     if isinstance(raw_out, Mapping):
         scalar_means: dict[str, Any] = {}
         for key, val in raw_out.items():
@@ -956,6 +980,35 @@ def topological_sort_dag(workflow: DagWorkflow) -> list[str]:
     if remaining:
         raise ValueError(f"Cycle detected in workflow involving nodes: {sorted(remaining)}")
     return order
+
+
+def check_column_contracts(
+    workflow: DagWorkflow,
+    catalog: Mapping[str, DagOpDescriptor] | None = None,
+) -> list[str]:
+    """Check CellProfiler-style ``requires_columns`` / ``provides_columns`` along table edges."""
+    ops = catalog if catalog is not None else build_dag_catalog()
+    nmap = workflow.node_map()
+    order = topological_sort_dag(workflow)
+    provided: dict[str, set[str]] = {}
+    warnings: list[str] = []
+    for nid in order:
+        node = nmap[nid]
+        desc = ops.get(node.op)
+        if desc is None:
+            continue
+        cols: set[str] = set()
+        for edge in workflow.edges:
+            if edge.dst_node == nid:
+                cols.update(provided.get(edge.src_node, set()))
+        missing = [c for c in desc.requires_columns if c not in cols]
+        if missing and any(e.dst_node == nid for e in workflow.edges):
+            warnings.append(
+                f"Node {node.id!r} ({node.op}) expects table column(s) {missing} from upstream."
+            )
+        cols.update(desc.provides_columns)
+        provided[nid] = cols
+    return warnings
 
 
 def validate_dag(
@@ -1099,6 +1152,7 @@ def execute_dag(
     project_path: str | Path | None = None,
     fov_id: int | None = None,
     batch_id: str | None = None,
+    keep_all_outputs: bool = False,
 ) -> DagExecutionResult:
     """Execute a DAG workflow over an ROI or full frame with bounded memory."""
     ops = catalog if catalog is not None else build_dag_catalog()
@@ -1418,7 +1472,7 @@ def execute_dag(
             live_values[nid] = val
             thumb_rgb = render_micro_thumbnail_rgb(out_kind, display_val) if render_thumbnails else None
 
-            keep_data = (nid == focus_id) or (not is_full_frame and (y1 - y0) * (x1 - x0) <= MAX_LIVE_DAG_PIXELS)
+            keep_data = bool(keep_all_outputs) or (nid == focus_id) or (not is_full_frame and (y1 - y0) * (x1 - x0) <= MAX_LIVE_DAG_PIXELS)
             outputs[nid] = DagNodeOutput(
                 node_id=nid,
                 op=node.op,
@@ -1440,7 +1494,7 @@ def execute_dag(
                     downstream_refs[src_id] -= 1
                     if downstream_refs[src_id] <= 0 and src_id != focus_id:
                         live_values.pop(src_id, None)
-                        if src_id in outputs and outputs[src_id].data is not None:
+                        if not keep_all_outputs and src_id in outputs and outputs[src_id].data is not None:
                             outputs[src_id].data = None
 
     live_values.clear()
@@ -1555,7 +1609,7 @@ def load_workflow_json(payload: Mapping[str, Any] | str) -> DagWorkflow:
     steps = data.get("steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError("Workflow JSON must contain a non-empty 'steps' list.")
-    layout = data.get("layout") or {}
+    layout = data.get("layout") or data.get("ui_layout") or {}
     layout_nodes = layout.get("nodes") or {}
     catalog = build_dag_catalog()
 

@@ -75,6 +75,7 @@ __all__ = [
     "PipelineError",
     "RunResult",
     "StepRecord",
+    "is_dag_pipeline",
     "load_pipeline",
     "run",
     "validate",
@@ -232,6 +233,214 @@ def _kinds_compatible(src: str, dst: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def is_dag_pipeline(pipeline: Mapping[str, Any]) -> bool:
+    """Return True if ``pipeline`` is a GUI/Agent-compiled ``DagWorkflow`` JSON."""
+    steps = pipeline.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return False
+    if "layout" in pipeline or "ui_layout" in pipeline or "compiled_from" in pipeline:
+        return True
+    return any(
+        isinstance(s, Mapping) and str(s.get("op", "")).startswith("gui.")
+        for s in steps
+    )
+
+
+def _validate_dag_pipeline(
+    pipeline: Mapping[str, Any], *, project: Path | None = None
+) -> list[str]:
+    from momia3.pipeline.dag import build_dag_catalog, load_workflow_json, validate_dag
+    from momia3.pipeline.plugins import load_external_plugins, verify_external_plugins_lock
+
+    load_external_plugins(project if (project is not None and project.is_dir()) else None)
+    errors = list(verify_external_plugins_lock(pipeline))
+    try:
+        wf = load_workflow_json(pipeline)
+    except Exception as exc:
+        return errors + [f"invalid DagWorkflow JSON: {exc}"]
+    cat = build_dag_catalog()
+    errors.extend(validate_dag(wf, cat))
+    return errors
+
+
+def _run_dag_fov_worker(
+    args: tuple[str, int, dict[str, Any], bool],
+) -> tuple[int, dict[int, np.ndarray], Any]:
+    """Execute one compiled ``DagWorkflow`` across all frames of ``fov_id``."""
+    project_str, fov_id, pipeline_dict, has_apply_basic = args
+    from momia3.pipeline.dag import (
+        build_dag_catalog,
+        execute_dag,
+        load_workflow_json,
+        topological_sort_dag,
+    )
+    from momia3.project import Project
+
+    proj = Project.open(project_str, read_only=True)
+    row = proj._fov_row(int(fov_id))
+    batch_id = row.get("batch_id")
+    basic_key = batch_id or "default"
+    has_basic = (not has_apply_basic) and bool(proj.has_calibration("basic", basic_key))
+    has_picasso = bool(batch_id and proj.has_calibration("picasso", batch_id))
+    has_drift = proj.has_calibration("alignment", "channel_drift")
+    px_um = float(row["pixel_microns"]) if row.get("pixel_microns") is not None else None
+
+    raw = proj.open_raw_fov(int(fov_id))
+    if not raw.channels:
+        return int(fov_id), {}, None
+
+    first_arr = np.asarray(raw.channels[0].data)
+    n_frames = int(first_arr.shape[0]) if first_arr.ndim >= 3 else 1
+    h, w = int(first_arr.shape[-2]), int(first_arr.shape[-1])
+    bounds = (0, h, 0, w)
+
+    wf = load_workflow_json(pipeline_dict)
+    cat = build_dag_catalog()
+    order = topological_sort_dag(wf)
+
+    labels_by_t: dict[int, np.ndarray] = {}
+    cells_frames: list[pl.DataFrame] = []
+
+    for t in range(n_frames):
+        sources: dict[str, np.ndarray] = {}
+        for ch in raw.channels:
+            if has_basic or has_picasso or has_drift:
+                plane = proj.get_calibrated_frame(
+                    int(fov_id),
+                    ch.name,
+                    t=t,
+                    apply_basic=has_basic,
+                    apply_drift=has_drift,
+                    apply_picasso=has_picasso,
+                )
+            else:
+                arr = ch.data
+                if getattr(arr, "ndim", 2) <= 2:
+                    plane = np.asarray(arr)
+                elif arr.ndim == 3:
+                    plane = np.asarray(arr[t])
+                else:
+                    plane = np.asarray(arr[t, 0])
+            sources[ch.name] = plane
+
+        res = execute_dag(
+            wf,
+            sources,
+            bounds,
+            catalog=cat,
+            focused_node_id=wf.active_node,
+            is_full_frame=True,
+            render_thumbnails=False,
+            tolerate_incomplete=False,
+            keep_all_outputs=True,
+            pixel_microns=px_um,
+            project_path=proj.root,
+            fov_id=int(fov_id),
+            batch_id=batch_id,
+        )
+
+        # Persist final labels layer (last topological labels output)
+        final_lbl: np.ndarray | None = None
+        for nid in reversed(order):
+            out = res.node_outputs.get(nid)
+            if out is not None and out.kind == "labels" and out.data is not None:
+                final_lbl = np.asarray(out.data, dtype=np.uint32)
+                break
+        if final_lbl is not None:
+            labels_by_t[t] = final_lbl
+
+        if res.cells_table is not None and res.cells_table.height > 0:
+            df = res.cells_table.with_columns(
+                pl.lit(int(fov_id)).cast(pl.Int32).alias("fov_id"),
+                pl.lit(int(t)).cast(pl.Int32).alias("frame"),
+            )
+            if "label" in df.columns:
+                df = df.with_columns(
+                    (
+                        pl.lit(int(fov_id) * 1_000_000 + int(t) * 10_000).cast(pl.UInt64)
+                        + pl.col("label").cast(pl.UInt64)
+                    ).alias("cell_key")
+                )
+            cells_frames.append(df)
+
+    merged_cells = pl.concat(cells_frames, how="diagonal_relaxed") if cells_frames else None
+    return int(fov_id), labels_by_t, merged_cells
+
+
+def _run_dag_on_project(
+    pipeline: Mapping[str, Any],
+    project_dir: Path,
+    *,
+    n_workers: int = 1,
+) -> RunResult:
+    """Execute a compiled ``DagWorkflow`` JSON across all included FOVs of a ``Project``."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    from momia3.project import Project
+
+    t0 = time.perf_counter()
+    proj = Project.open(project_dir)
+    if "included" in proj.fovs.columns:
+        fov_ids = [
+            int(r["fov_id"])
+            for r in proj.fovs.iter_rows(named=True)
+            if bool(r.get("included", True))
+        ]
+    else:
+        fov_ids = [int(r["fov_id"]) for r in proj.fovs.iter_rows(named=True)]
+
+    steps = [s for s in pipeline.get("steps", []) if isinstance(s, Mapping)]
+    has_apply_basic = any(str(s.get("op", "")) == "calibrate.apply_basic" for s in steps)
+    labels_layer = str(pipeline.get("labels_layer") or "default")
+
+    items = [(str(proj.root), fid, dict(pipeline), has_apply_basic) for fid in fov_ids]
+    if n_workers > 1 and len(items) > 1:
+        with ProcessPoolExecutor(max_workers=int(n_workers)) as pool:
+            results = list(pool.map(_run_dag_fov_worker, items))
+    else:
+        results = [_run_dag_fov_worker(item) for item in items]
+
+    n_labeled = 0
+    n_tables = 0
+    for fov_id, labels_by_t, cells_df in results:
+        if labels_by_t:
+            max_t = max(labels_by_t.keys())
+            sample = next(iter(labels_by_t.values()))
+            stack = np.zeros((max_t + 1, *sample.shape), dtype=np.uint32)
+            for t_idx, arr in labels_by_t.items():
+                stack[t_idx] = arr
+            proj.write_labels(fov_id, stack, layer=labels_layer)
+            n_labeled += 1
+        if cells_df is not None and cells_df.height > 0:
+            proj.write_cells(cells_df, partition_key=f"fov={fov_id}", channels=proj.channels)
+            n_tables += 1
+
+    import hashlib
+
+    dur = time.perf_counter() - t0
+    dag_key = hashlib.sha256(
+        json.dumps({"op": "dag.project_run", "n_fovs": len(fov_ids), "steps": steps}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    rec = StepRecord(
+        step_id="dag_batch",
+        op="dag.project_run",
+        status="computed",
+        cache_key=dag_key,
+        duration_s=dur,
+        outputs={
+            "labels": f"derived.zarr ({n_labeled} fov)",
+            "cells": f"tables/cells ({n_tables} fov)",
+        },
+    )
+    return RunResult(
+        name=str(pipeline.get("name", "dag_workflow")),
+        workspace=proj.root,
+        steps=[rec],
+        stats={"computed": len(results), "cached": 0},
+        outputs={"dag_batch": {"n_fovs": len(results), "n_labeled": n_labeled, "n_tables": n_tables}},
+    )
+
+
 def validate(
     pipeline: Mapping[str, Any],
     *,
@@ -267,6 +476,8 @@ def validate(
     proj_root = Path(project).resolve() if project is not None else (
         Path(str(pipeline["project"])) if isinstance(pipeline.get("project"), str) else None
     )
+    if is_dag_pipeline(pipeline):
+        return _validate_dag_pipeline(pipeline, project=proj_root)
     load_external_plugins(proj_root if (proj_root is not None and proj_root.is_dir()) else None)
     errors.extend(verify_external_plugins_lock(pipeline))
     steps = pipeline.get("steps")
@@ -648,6 +859,13 @@ def run(
     errors = validate(pipeline, project=project_dir)
     if errors:
         raise PipelineError(errors)
+
+    if is_dag_pipeline(pipeline):
+        if project_dir is None:
+            raise PipelineError(
+                "DagWorkflow recipes require a momia3.Project (pass project=... or 'momia3 project run <proj> <recipe.json>')."
+            )
+        return _run_dag_on_project(pipeline, project_dir, n_workers=int(n_workers))
 
     if workspace is not None:
         ws = Path(workspace).resolve()

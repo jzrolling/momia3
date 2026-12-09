@@ -53,6 +53,8 @@
   - [x] Register `basicpy_torch` flatfield fitting as a `calibrate.basic` pipeline step.
   - Migrate `masked_mosaic_picasso` (spectral unmixing) & multi-channel `drift_corr_global`.
   - [x] Replace legacy `InShaDe` with vectorized multi-scale signed curvature spectrum (`characterize.curvature_shape_space` / `outline.curvature_shape_descriptors`) + contour geometry (`contour_roughness`, `bending_energy`, `mirror_symmetry`).
+  - [x] **Inference/Reconstruction Split + Multi-Layer Labels + Two-Gate QC + A/B Cell Editor**: `segment.omnipose` `save_mode='fields'|'both'` (`int16 + scale` under `fov_N/fields/`) + CPU `segment.reconstruct` / `segment.reconstruct_store`; named `label_layers/<name>` with `manual_fix` isolation; CellProfiler-style `OpSpec` contracts (`persistence`, `requires_columns`, `provides_columns`, `channel_role`); `segmentation_gate` & `lineage_gate`; O(1) `label_edit` + `ROIVispyOverlay` selective contour projection.
+  - Add **GEMATRIA / `RodFrame` Standard Cell Coordinate Tensors**: Persist normalized `(N_cells, L, D)` cell-coordinate tensors (`derived.zarr/fov_N/tensors/rod.<ch>`) and NMF subcellular protein-allocation decomposition.
   - Add **Spot-vs-Donut** local photometry + Hungarian barcode decoding for FISH / puncta workflows.
   - Add **Demograph + Length-Binned Septal/Polar Localization** operator (with Wilson 95% CI).
 - [ ] **Non-Image Tabular Analytics (built on `Project.scan_cells(with_fov_meta=True)`)**:

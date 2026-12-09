@@ -320,3 +320,156 @@ def test_project_sidebar_fit_basic_dialog_and_calibration_run(tmp_path: Path, mo
     assert any(t.startswith("Calibrations (1)") for t in top_labels)
 
 
+def test_multilayer_labels_int16_fields_reconstruct_cell_editor_and_qc_gates(tmp_path: Path):
+    """Verify inference/reconstruct split, int16+scale fields, multi-labels, contracts, A/B edit & QC gates."""
+    import numpy as np
+    import polars as pl
+    import tifffile
+    from scipy import ndimage as ndi
+
+    from momia3 import Project
+    from momia3.gui.dag_engine import DagEdgeSpec, DagNodeSpec, DagWorkflow, build_dag_catalog
+    from momia3.gui.roi_manager import ROISession
+    from momia3.ops.label_edit import (
+        delete_label,
+        label_contour_points,
+        merge_labels,
+        pick_label_at,
+        split_label_by_line,
+    )
+    from momia3.ops.maskqc import lineage_gate, segmentation_gate
+    from momia3.pipeline.dag import check_column_contracts
+    from momia3.pipeline.registry import REGISTRY, StepContext
+    from momia3.pipeline.steps import ReconstructStoreParams
+
+    raw_dir = tmp_path / "raw_multi"
+    raw_dir.mkdir()
+    img = np.full((1, 48, 48), 50, dtype=np.uint16)
+    tifffile.imwrite(str(raw_dir / "fov0.tif"), img, metadata={"axes": "CYX"})
+
+    proj = Project.create(tmp_path / "multi.momia3", name="multi_test", raw_roots={"RAW_ROOT": raw_dir})
+    proj.register_fovs(raw_dir)
+
+    # 1. int16 + scale field persistence & dequantization accuracy
+    mask = np.zeros((48, 48), dtype=bool)
+    mask[8:20, 8:28] = True
+    mask[28:40, 20:42] = True
+    dist_true = ndi.distance_transform_edt(mask).astype(np.float32)
+    proj.write_field_frame(0, 0, "omnipose", "dist", dist_true, quantize=True)
+    dist_read = proj.get_field_frame(0, 0, "omnipose", "dist")
+    assert dist_read.shape == (48, 48)
+    assert np.allclose(dist_read, dist_true, atol=1e-3)
+    assert proj.list_fields(0) == {"omnipose": ["dist"]}
+
+    # 2. CPU reconstruct_store -> writes named labels layer 'omnipose'
+    REGISTRY["segment.reconstruct_store"].runner(
+        {"experiment": proj.derived_zarr_path},
+        ReconstructStoreParams(model_tag="omnipose", field_name="dist", labels_layer="omnipose", min_size=10),
+        StepContext(step_id="rec", workspace=proj.root),
+    )
+    assert "omnipose" in proj.list_labels_layers(0)
+    lbl_omni = proj.get_labels(0, t=0, layer="omnipose")
+    assert int(lbl_omni.max()) == 2
+
+    # 3. Multi-layer coexistence & manual_fix priority
+    lbl_thresh = np.zeros((48, 48), dtype=np.uint16)
+    lbl_thresh[8:20, 8:28] = 1
+    proj.write_labels(0, lbl_thresh, layer="default")
+    assert proj.resolve_labels_layer(0) == "default"
+
+    lbl_manual = lbl_omni.copy()
+    proj.write_labels(0, lbl_manual, layer="manual_fix")
+    assert set(proj.list_labels_layers(0)) == {"default", "omnipose", "manual_fix"}
+    assert proj.resolve_labels_layer(0) == "manual_fix"
+
+    # 4. A-primary O(1) hit-test & local split/merge/delete + B-assist contour projection
+    picked = pick_label_at(lbl_manual, 14, 18)
+    assert picked > 0
+    new_id = split_label_by_line(lbl_manual, picked, (6, 18), (22, 18))
+    assert new_id is not None and new_id > 2
+    pts = label_contour_points(lbl_manual, picked)
+    assert pts is not None and len(pts) >= 4
+    sess = ROISession()
+    added = sess.sync_cell_contours({picked: pts})
+    assert added == [f"cell:{picked}"]
+    merged = merge_labels(lbl_manual, [picked, new_id])
+    assert merged == picked
+    assert delete_label(lbl_manual, picked) is True
+    assert pick_label_at(lbl_manual, 14, 18) == 0
+
+    # 5. Two-Gate QC (segmentation_gate + lineage_gate)
+    qc_seg = segmentation_gate(lbl_omni, pixel_microns=0.065)
+    assert qc_seg["gate"] == "segmentation" and qc_seg["metrics"]["n_cells"] == 2
+    cells_df = pl.DataFrame({"cell_key": [1, 2, 3], "area_um2": [1.0, 2.0, 0.9]})
+    edges_df = pl.DataFrame({"edge_type": ["continue", "split", "split"], "src_cell_key": [1, 1, 1], "dst_cell_key": [2, 2, 3]})
+    qc_lin = lineage_gate(cells_df, edges_df)
+    assert qc_lin["gate"] == "lineage" and qc_lin["status"] in ("warn", "fail")
+
+    # 6. CellProfiler-style column contract warnings
+    cat = build_dag_catalog()
+    assert cat["segment.reconstruct"].available
+    assert cat["characterize.curvature_shape_space"].requires_columns == ("outline",)
+    wf_bad = DagWorkflow(
+        nodes=[
+            DagNodeSpec("meas", "gui.multi_measure", "Measure", {}, 0, 0),
+            DagNodeSpec("curv", "characterize.curvature_shape_space", "Curv", {}, 200, 0),
+        ],
+        edges=[DagEdgeSpec("meas", "cells", "curv", "cells")],
+    )
+    warns = check_column_contracts(wf_bad, cat)
+    assert len(warns) == 1 and "outline" in warns[0]
+
+
+def test_dag_workflow_runs_via_momia3_project_run_cli(tmp_path: Path):
+    """End-to-end: DagWorkflow JSON runs across all Project FOVs via `momia3 project run`."""
+    import numpy as np
+    import tifffile
+    from typer.testing import CliRunner
+
+    from momia3 import Project
+    from momia3.gui.dag_engine import DagEdgeSpec, DagNodeSpec, DagWorkflow, export_workflow_json
+    from momia3.pipeline.cli import app
+
+    raw_dir = tmp_path / "raw_dag_proj"
+    raw_dir.mkdir()
+    for i in range(2):
+        img = np.full((1, 40, 40), 180, dtype=np.uint16)
+        img[0, 10:22, 10:28] = 50
+        tifffile.imwrite(str(raw_dir / f"fov_{i}.tif"), img, metadata={"axes": "CYX"})
+
+    proj = Project.create(tmp_path / "dag_batch.momia3", name="dag_batch_proj", raw_roots={"RAW_ROOT": raw_dir})
+    proj.register_fovs(raw_dir)
+    ch0 = proj.channels[0]
+
+    wf = DagWorkflow(
+        name="phase_seg_measure",
+        nodes=[
+            DagNodeSpec("src", "gui.channel_source", f"Ch: {ch0}", {"channel": ch0}, 0, 0),
+            DagNodeSpec("norm", "preprocess.normalize", "Normalize", {}, 150, 0),
+            DagNodeSpec("thr", "segment.threshold_segment", "Threshold", {"method": "isodata", "dark_foreground": True, "min_size": 10}, 300, 0),
+            DagNodeSpec("m2l", "segment.mask_to_labels", "Mask2Labels", {"connectivity": 2, "min_size": 10}, 450, 0),
+            DagNodeSpec("meas", "gui.multi_measure", "Measure", {"pixel_microns": 0.065}, 600, 0),
+        ],
+        edges=[
+            DagEdgeSpec("src", "image", "norm", "image"),
+            DagEdgeSpec("norm", "image", "thr", "image"),
+            DagEdgeSpec("thr", "mask", "m2l", "mask"),
+            DagEdgeSpec("m2l", "labels", "meas", "labels"),
+            DagEdgeSpec("src", "image", "meas", "ch_1"),
+        ],
+        active_node="meas",
+    )
+    pipe_path = proj.save_pipeline("phase_seg", export_workflow_json(wf))
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["project", "run", str(proj.root), str(pipe_path), "--workers", "1"])
+    assert res.exit_code == 0, res.output
+    proj_reloaded = Project.open(proj.root, read_only=True)
+    assert proj_reloaded.labeled_fov_ids == (0, 1)
+    df = proj_reloaded.scan_cells().collect()
+    assert df.height >= 2
+    assert set(df["fov_id"].to_list()) == {0, 1}
+
+
+
+

@@ -72,3 +72,39 @@ def test_app_toolbar_theme_switching_and_inspector_toggle():
         dlg.close()
     finally:
         shell.close()
+
+
+def test_cli_gui_command_and_launch_shell(tmp_path):
+    """Verify issue #5: momia3 gui CLI entrypoint opens unified MainShell cleanly."""
+    from typer.testing import CliRunner
+
+    from momia3.gui.shell import MainShell, launch_shell
+    from momia3.pipeline.cli import app
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["gui", "--help"])
+    assert res.exit_code == 0
+    assert "MainShell" in res.output
+
+    shell = launch_shell(tmp_path, exec_app=False)
+    try:
+        assert isinstance(shell, MainShell)
+        assert shell.isVisible()
+
+        # Cell Edit toolbar toggle & right-click context menu state
+        assert hasattr(shell._app_toolbar, "cell_edit_btn")
+        shell.set_cell_edit_mode(True)
+        assert shell._app_toolbar.cell_edit_btn.isChecked() is True
+        shell._selected_cell_ids = [1]
+        menu = shell.show_cell_context_menu()
+        texts = [a.text() for a in menu.actions() if a.text()]
+        assert any("Split Cell" in t for t in texts)
+        assert any("Merge Selected" in t for t in texts)
+        assert any("Delete Selected" in t for t in texts)
+        shell.start_cell_split_mode()
+        assert shell._split_draw_mode is True
+        shell.clear_cell_selection()
+        assert shell._selected_cell_ids == [] and shell._split_draw_mode is False
+    finally:
+        shell.close()
+

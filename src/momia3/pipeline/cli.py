@@ -2,6 +2,8 @@
 
 Commands
 --------
+``momia3 gui [PATH]``
+    Launch the unified momia3 MainShell workstation GUI.
 ``momia3 list-ops``
     List every registered operation (name, version, shard, description).
 ``momia3 describe OP``
@@ -43,6 +45,19 @@ project_app = typer.Typer(
     add_completion=False,
 )
 app.add_typer(project_app, name="project")
+
+
+@app.command("gui")
+def gui_cmd(
+    path: Path | None = typer.Argument(
+        None,
+        help="Optional image file, image folder, or .momia3 Project directory to open.",
+    ),
+) -> None:
+    """Launch the unified momia3 MainShell workstation GUI."""
+    from momia3.gui.shell import launch_shell
+
+    launch_shell(path, exec_app=True)
 
 
 @app.command("list-ops")

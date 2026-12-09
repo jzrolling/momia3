@@ -144,6 +144,43 @@ class ROISession:
             self.current.rois[action.roi_id] = action.before.clone()
         return True
 
+    def sync_cell_contours(
+        self,
+        contours: dict[int, np.ndarray],
+        *,
+        label: str = "cell",
+        color: str = "#f2b45e",
+    ) -> list[str]:
+        """Project selected/flagged cell contours (B-assist) without touching manual ROIs."""
+        stale = [
+            rid
+            for rid, r in self.current.rois.items()
+            if rid.startswith("cell:") or r.state == "cell_pick"
+        ]
+        for rid in stale:
+            self.current.rois.pop(rid, None)
+
+        added: list[str] = []
+        for cid, pts in contours.items():
+            arr = np.asarray(pts, dtype=float)
+            if arr.ndim != 2 or len(arr) < 3:
+                continue
+            # ROI polygon geometry expects (x, y) vertices
+            xy = [[float(p[1]), float(p[0])] for p in arr]
+            rid = f"cell:{int(cid)}"
+            self.current.rois[rid] = ROI(
+                roi_id=rid,
+                name=f"Cell #{int(cid)}",
+                kind="polygon",
+                geometry={"points": xy},
+                cell_key=int(cid),
+                state="cell_pick",
+                color=color,
+                label=label,
+            )
+            added.append(rid)
+        return added
+
     def update(self) -> bool:
         """Commit the draft and keep one previous committed set."""
         if self.current.rois == self.base.rois:
@@ -823,6 +860,20 @@ class ROIManagerWindow(QWidget):
             self.controller = None
         self.closed.emit()
         super().closeEvent(event)
+
+    def sync_cell_contours(
+        self,
+        contours: dict[int, np.ndarray],
+        *,
+        label: str = "cell",
+        color: str = "#f2b45e",
+    ) -> list[str]:
+        """Update B-assist cell contour projections in the ROI table and Vispy overlay."""
+        added = self.session.sync_cell_contours(contours, label=label, color=color)
+        self.refresh_table()
+        if self.controller is not None:
+            self.controller.sync_overlay()
+        return added
 
     def attach_viewer(self, viewer: Any) -> None:
         if self.controller is None:

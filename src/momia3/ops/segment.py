@@ -122,7 +122,12 @@ __all__ = [
     "get_segmenter",
     "build_patch_grid",
     "patchify",
-    "unpatchify",    "mask_qc",
+    "unpatchify",
+    "mask_qc",
+    "MaskToLabelsParams",
+    "mask_to_labels",
+    "ReconstructParams",
+    "reconstruct",
 ]
 
 
@@ -1277,3 +1282,131 @@ def combine_masks(
     if int(params.min_size) > 1:
         out = np.asarray(_remove_small(out, int(params.min_size)), dtype=bool)
     return out
+
+
+class MaskToLabelsParams(BaseModel):
+    """Parameters of ``mask_to_labels`` (connected-component labeling)."""
+
+    connectivity: Literal[1, 2] = Field(
+        2, description="Pixel connectivity (1 = 4-connected, 2 = 8-connected)"
+    )
+    min_size: int = Field(
+        0, ge=0, description="Minimum connected component size in pixels (0 keeps all)"
+    )
+    max_size: int | None = Field(
+        None, ge=1, description="Optional maximum connected component size in pixels"
+    )
+    fill_holes: bool = Field(
+        False, description="Fill interior background holes inside foreground components"
+    )
+    hole_size: float = Field(
+        0.0, ge=0.0, description="Fill holes smaller than hole_size % of instance area"
+    )
+
+
+def mask_to_labels(
+    mask: np.ndarray, params: MaskToLabelsParams | None = None
+) -> np.ndarray:
+    """Label connected components of a 2D binary mask into sequential ``int32`` instance IDs."""
+    params = params or MaskToLabelsParams()
+    arr = np.asarray(mask) != 0
+    if arr.ndim != 2:
+        raise ValueError(f"mask_to_labels expects a 2D mask, got {arr.shape}")
+    if params.fill_holes and float(params.hole_size) == 0.0:
+        arr = ndimage.binary_fill_holes(arr)
+    lbl = measure.label(arr, connectivity=int(params.connectivity))
+    if int(params.min_size) > 0 or params.max_size is not None or float(params.hole_size) > 0.0:
+        lbl = cleanup_labels(
+            lbl,
+            min_size=int(params.min_size),
+            max_size=params.max_size,
+            hole_size=float(params.hole_size),
+        )
+    return np.asarray(lbl, dtype=np.int32)
+
+
+class ReconstructParams(BaseModel):
+    """Parameters of CPU ``reconstruct_instances`` (post-inference step)."""
+
+    mask_threshold: float = Field(
+        0.0, description="Foreground threshold on distance/probability map"
+    )
+    prob_threshold: float = Field(
+        0.5, ge=0.0, le=1.0, description="Cell interior threshold when reconstructing from prob"
+    )
+    dist_smooth_sigma: float = Field(
+        0.8, ge=0.0, description="Gaussian smoothing sigma on distance surface before seed extraction"
+    )
+    peak_min_distance: int = Field(
+        3, ge=1, description="Minimum distance between instance seeds (px)"
+    )
+    min_size: int = Field(15, ge=0, description="Minimum instance size (px)")
+    max_size: int | None = Field(None, ge=1, description="Maximum instance size (px)")
+    hole_size: float = Field(3.0, ge=0.0, description="Hole limit as % of instance area")
+
+
+def reconstruct(
+    dist: np.ndarray | None = None,
+    prob: np.ndarray | None = None,
+    mask: np.ndarray | None = None,
+    params: ReconstructParams | None = None,
+) -> np.ndarray:
+    """Reconstruct ``int32`` instance labels on CPU from saved inference fields or mask.
+
+    Supports three lightweight inputs without re-running GPU inference:
+    1. ``dist`` (2D Omnipose distance/EDT field): thresholds ``dist > mask_threshold``
+       and runs seeded distance watershed (`declump`).
+    2. ``prob`` (``(3, y, x)`` probability map): delegates to ``prob_to_labels``.
+    3. ``mask`` (2D binary foreground): delegates to ``declump``.
+    """
+    params = params or ReconstructParams()
+    if dist is not None:
+        d = np.asarray(dist, dtype=np.float32)
+        if d.ndim != 2:
+            raise ValueError(f"dist must be 2D, got {d.shape}")
+        fg = d > float(params.mask_threshold)
+        if not np.any(fg):
+            return np.zeros(d.shape, dtype=np.int32)
+        lbl = declump(
+            fg,
+            dist=np.maximum(d, 0.0),
+            params=DeclumpParams(
+                dist_smooth_sigma=params.dist_smooth_sigma,
+                peak_min_distance=params.peak_min_distance,
+                min_size=params.min_size,
+                max_size=params.max_size,
+                hole_size=params.hole_size,
+            ),
+        )
+        return np.asarray(lbl, dtype=np.int32)
+
+    if prob is not None:
+        p = np.asarray(prob, dtype=np.float32)
+        lbl = prob_to_labels(
+            p,
+            ProbToLabelsParams(
+                cell_threshold=params.prob_threshold,
+                min_size=params.min_size,
+                max_size=params.max_size,
+                hole_size=params.hole_size,
+            ),
+        )
+        return np.asarray(lbl, dtype=np.int32)
+
+    if mask is not None:
+        m = np.asarray(mask) != 0
+        if not np.any(m):
+            return np.zeros(m.shape, dtype=np.int32)
+        lbl = declump(
+            m,
+            params=DeclumpParams(
+                dist_smooth_sigma=params.dist_smooth_sigma,
+                peak_min_distance=params.peak_min_distance,
+                min_size=params.min_size,
+                max_size=params.max_size,
+                hole_size=params.hole_size,
+            ),
+        )
+        return np.asarray(lbl, dtype=np.int32)
+
+    raise ValueError("reconstruct_instances requires at least one of dist, prob, or mask")
