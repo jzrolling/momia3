@@ -214,6 +214,9 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "characterize.orientation_coherence": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.assign_pole_age": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.growth_stats": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
+    "analytics.embed_pca_umap": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / PCA+UMAP"),
+    "analytics.length_binned_localization": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / GEMATRIA"),
+    "analytics.render_plots": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / matplotlib"),
 }
 
 _LABEL_PALETTE = np.array(
@@ -437,7 +440,11 @@ def _classify_output_port(spec: OpSpec) -> tuple[str, PortType] | None:
         return "midlines", "midlines"
     if spec.name == "characterize.find_puncta":
         return "puncta", "points"
-    if spec.name in ("characterize.curvature_shape_space", "characterize.efd_shape_space"):
+    if spec.name in (
+        "characterize.curvature_shape_space",
+        "characterize.efd_shape_space",
+        "analytics.embed_pca_umap",
+    ):
         return "cells", "table"
     if len(spec.outputs) != 1:
         return None

@@ -1385,6 +1385,8 @@ class MainShell(QWidget):
     def _on_project_changed(self, project: Any) -> None:
         self._active_project = project
         self._sync_project_toolbar_state(project)
+        if hasattr(self, "_inspector") and hasattr(self._inspector, "results_panel"):
+            self._inspector.results_panel.set_project(project)
         if self._workflow_dag is not None:
             fov_id = self._dataset_panel.project.active_fov_id if hasattr(self, "_dataset_panel") else None
             self._workflow_dag.set_project_context(project, fov_id=fov_id)

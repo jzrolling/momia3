@@ -635,6 +635,101 @@ class ExperimentStore:
             out[str(mtag)] = sorted(str(k) for k in sub.keys())
         return out
 
+    def write_rod_tensor(
+        self,
+        fov_id: int,
+        channel: str,
+        data: np.ndarray,
+        cell_keys: np.ndarray | list[int],
+        *,
+        polarities: np.ndarray | list[int] | None = None,
+        dtype: str = "float32",
+        zstd_level: int = LABEL_ZSTD_LEVEL,
+    ) -> zarr.Group:
+        """Persist standardized ``(N_cells, L, D)`` RodFrame cell tensors under ``fov_{id}/tensors/rod.{channel}``."""
+        arr = np.asarray(data, dtype=np.float16 if dtype == "float16" else np.float32)
+        if arr.ndim != 3:
+            raise ValueError(f"rod tensor must be (N, L, D), got {arr.shape}")
+        keys = np.asarray(cell_keys, dtype=np.uint64)
+        if keys.ndim != 1 or keys.shape[0] != arr.shape[0]:
+            raise ValueError(f"cell_keys length {keys.shape} must match N={arr.shape[0]}")
+
+        ch_clean = str(channel).strip().replace("/", "_") or "channel"
+        tgroup = self._fov_group(fov_id, create=True).require_group("tensors")
+        key = f"rod.{ch_clean}"
+        if key in tgroup:
+            del tgroup[key]
+        sub = tgroup.create_group(key)
+        n_cells, n_l, n_d = arr.shape
+        chunks = (min(max(1, n_cells), 256), max(1, n_l), max(1, n_d))
+        d_arr = sub.create_array(
+            "data",
+            shape=arr.shape,
+            chunks=chunks,
+            dtype=arr.dtype,
+            compressors=_label_compressors(zstd_level),
+        )
+        d_arr[...] = arr
+        k_arr = sub.create_array(
+            "cell_keys",
+            shape=keys.shape,
+            chunks=(min(max(1, n_cells), 4096),),
+            dtype=np.uint64,
+            compressors=_label_compressors(zstd_level),
+        )
+        k_arr[...] = keys
+        has_pol = polarities is not None
+        if polarities is not None:
+            pol = np.asarray(polarities, dtype=np.int8)
+            if pol.ndim != 1 or pol.shape[0] != n_cells:
+                raise ValueError(f"polarities shape {pol.shape} must match N={n_cells}")
+            p_arr = sub.create_array(
+                "polarities",
+                shape=pol.shape,
+                chunks=(min(max(1, n_cells), 4096),),
+                dtype=np.int8,
+                compressors=_label_compressors(zstd_level),
+            )
+            p_arr[...] = pol
+        sub.attrs["channel"] = str(channel)
+        sub.attrs["n_cells"] = int(n_cells)
+        sub.attrs["n_l"] = int(n_l)
+        sub.attrs["n_d"] = int(n_d)
+        sub.attrs["polarity_aligned"] = bool(has_pol)
+        return sub
+
+    def get_rod_tensor(self, fov_id: int, channel: str) -> dict[str, Any]:
+        """Read ``(N_cells, L, D)`` RodFrame cell tensors + aligned ``cell_keys`` for ``fov_id``."""
+        ch_clean = str(channel).strip().replace("/", "_")
+        group = self._fov_group(fov_id)
+        key = f"rod.{ch_clean}"
+        if "tensors" not in group or key not in group["tensors"]:
+            raise KeyError(f"no rod tensor for fov={fov_id} channel={channel!r}")
+        sub = group["tensors"][key]
+        return {
+            "data": np.asarray(sub["data"][:], dtype=np.float32),
+            "cell_keys": np.asarray(sub["cell_keys"][:], dtype=np.uint64),
+            "polarities": np.asarray(sub["polarities"][:], dtype=np.int8)
+            if "polarities" in sub
+            else None,
+            "meta": dict(sub.attrs),
+        }
+
+    def list_rod_tensors(self, fov_id: int) -> list[str]:
+        """List channel names with persisted ``rod.<channel>`` tensors for ``fov_id``."""
+        try:
+            group = self._fov_group(fov_id)
+        except KeyError:
+            return []
+        if "tensors" not in group:
+            return []
+        out: list[str] = []
+        for k in sorted(group["tensors"].keys()):
+            ks = str(k)
+            if ks.startswith("rod."):
+                out.append(ks[4:])
+        return out
+
     # ------------------------------------------------------------------
     # lazy reads
     # ------------------------------------------------------------------

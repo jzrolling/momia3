@@ -9,10 +9,14 @@ import polars as pl
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
+    QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -77,6 +81,8 @@ class ResultsPanel(QWidget):
         self.setStyleSheet(build_stylesheet(self.tokens))
         self._df: pl.DataFrame | None = None
         self._metrics: list[dict[str, Any]] = []
+        self._project: Any = None
+        self.plot_checks: dict[str, QCheckBox] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -137,6 +143,114 @@ class ResultsPanel(QWidget):
         self.cells_table.setAlternatingRowColors(True)
         self.cells_table.setSortingEnabled(True)
         root.addWidget(self.cells_table, 1)
+
+        # Standard Static Plots — selectable checklist + one-click export
+        plots_label = QLabel("STANDARD STATIC PLOTS")
+        plots_label.setProperty("role", "section")
+        root.addWidget(plots_label)
+
+        plots_card = QFrame()
+        plots_card.setObjectName("StaticPlotsCard")
+        pl_lay = QVBoxLayout(plots_card)
+        pl_lay.setContentsMargins(6, 6, 6, 6)
+        pl_lay.setSpacing(4)
+
+        from ..analytics.plots import list_plots
+
+        for spec in list_plots():
+            cb = QCheckBox(spec.title)
+            cb.setChecked(spec.default_checked)
+            cb.setToolTip(spec.description)
+            self.plot_checks[spec.plot_id] = cb
+            pl_lay.addWidget(cb)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.plot_format_combo = QComboBox()
+        self.plot_format_combo.addItems(["png", "svg"])
+        self.plot_format_combo.setFixedWidth(64)
+        btn_row.addWidget(self.plot_format_combo)
+
+        self.generate_plots_button = QPushButton("Generate Selected Plots")
+        self.generate_plots_button.setObjectName("GeneratePlotsButton")
+        self.generate_plots_button.setToolTip(
+            "One-click export of checked static plots to <project>/figures (or chosen folder)"
+        )
+        self.generate_plots_button.clicked.connect(self._generate_plots_clicked)
+        btn_row.addWidget(self.generate_plots_button, 1)
+        pl_lay.addLayout(btn_row)
+
+        self.plot_status_label = QLabel("")
+        self.plot_status_label.setProperty("role", "dim")
+        self.plot_status_label.setWordWrap(True)
+        pl_lay.addWidget(self.plot_status_label)
+        root.addWidget(plots_card)
+
+    def set_project(self, project: Any | None) -> None:
+        """Bind active ``momia3.Project`` so one-click plots export into ``<project>/figures``."""
+        self._project = project
+
+    def selected_plot_ids(self) -> list[str]:
+        """Return checked plot IDs in registry order."""
+        return [pid for pid, cb in self.plot_checks.items() if cb.isChecked()]
+
+    def export_selected_plots(
+        self,
+        output_dir: str | Path,
+        *,
+        rod_tensors: Any = None,
+        edges_df: pl.DataFrame | None = None,
+    ) -> dict[str, str]:
+        """Render all checked static plots into ``output_dir``."""
+        from ..analytics.plots import render_selected_plots
+
+        chosen = self.selected_plot_ids()
+        if not chosen:
+            return {}
+        cells_df = self._df
+        if self._project is not None:
+            if cells_df is None and any(self._project.tables_dir.glob("cells/**/*.parquet")):
+                cells_df = self._project.scan_cells().collect()
+            if edges_df is None and any(self._project.tables_dir.glob("edges/**/*.parquet")):
+                edges_df = self._project.scan_edges().collect()
+            if rod_tensors is None and self._project.store.fov_ids:
+                chs = self._project.list_rod_tensors(self._project.store.fov_ids[0])
+                if chs:
+                    rod_tensors = self._project.load_all_rod_tensors(chs[0])
+        fmt = str(self.plot_format_combo.currentText())
+        saved = render_selected_plots(
+            chosen,
+            output_dir=output_dir,
+            cells_df=cells_df,
+            edges_df=edges_df,
+            rod_tensors=rod_tensors,
+            fmt=fmt,  # type: ignore[arg-type]
+        )
+        if saved:
+            self.plot_status_label.setText(
+                f"Exported {len(saved)} plot(s) to {Path(output_dir)}"
+            )
+        else:
+            self.plot_status_label.setText(
+                "No plots generated (missing required cells/tensors/edges for selected plots)."
+            )
+        return saved
+
+    def _generate_plots_clicked(self) -> None:
+        if not self.selected_plot_ids():
+            QMessageBox.information(self, "Static Plots", "Select at least one plot to generate.")
+            return
+        if self._project is not None:
+            out_dir: str | Path = self._project.root / "figures"
+        else:
+            chosen = QFileDialog.getExistingDirectory(self, "Choose output directory for figures")
+            if not chosen:
+                return
+            out_dir = chosen
+        try:
+            self.export_selected_plots(out_dir)
+        except Exception as exc:
+            QMessageBox.warning(self, "Plot Export Failed", str(exc))
 
     def clear_results(self) -> None:
         self._df = None

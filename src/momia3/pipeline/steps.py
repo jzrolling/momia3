@@ -3971,3 +3971,176 @@ def _raw_vignetting_correct(
 ) -> dict[str, Any]:
     del ctx
     return {"image": preprocess_ops.vignetting_correct(inputs["image"], params, inputs.get("gain"))}
+
+
+# ---------------------------------------------------------------------------
+# Track B downstream analytics (GEMATRIA / RodFrame / PCA & UMAP / static plots)
+# ---------------------------------------------------------------------------
+
+from momia3.analytics import (
+    EmbedParams as _AnalyticsEmbedParams,
+    GematriaNmfParams as _AnalyticsGematriaNmfParams,
+    LengthLocalizationParams as _AnalyticsLengthLocParams,
+    LineageConservationParams as _AnalyticsLineageParams,
+    PLOT_REGISTRY as _PLOT_REGISTRY,
+    embed_pca_umap as _analytics_embed_pca_umap,
+    gematria_nmf as _analytics_gematria_nmf,
+    length_binned_localization as _analytics_length_loc,
+    lineage_conservation as _analytics_lineage_cons,
+    render_selected_plots as _analytics_render_plots,
+)
+
+
+@register(
+    "analytics.length_binned_localization",
+    params_model=_AnalyticsLengthLocParams,
+    inputs={"cells": "table:cells"},
+    outputs={"localization": "table"},
+    shard=None,
+    description=(
+        "Bin cells by length and compute septal/polar/diffuse localization fractions "
+        "with Wilson 95% confidence intervals."
+    ),
+    func=_analytics_length_loc,
+    requires_columns=("length_um",),
+    provides_columns=("septal_frac", "septal_ci_low", "septal_ci_high", "polar_frac"),
+)
+def _raw_length_binned_localization(
+    inputs: dict[str, Any], params: _AnalyticsLengthLocParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {"localization": _analytics_length_loc(inputs["cells"], params=params)}
+
+
+@register(
+    "analytics.gematria_nmf",
+    params_model=_AnalyticsGematriaNmfParams,
+    inputs={"tensors": "array"},
+    outputs={"weights": "table", "nmf": "json"},
+    shard=None,
+    description=(
+        "GEMATRIA-style pure-NumPy NMF decomposition over standardized (N, L, D) "
+        "RodFrame cell coordinate tensors."
+    ),
+    func=_analytics_gematria_nmf,
+    persistence="product",
+    provides_columns=("nmf_0", "nmf_dominant_mode"),
+)
+def _raw_gematria_nmf(
+    inputs: dict[str, Any], params: _AnalyticsGematriaNmfParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    res = _analytics_gematria_nmf(inputs["tensors"], params=params)
+    return {
+        "weights": res["weights_table"],
+        "nmf": {
+            "reconstruction_error": res["reconstruction_error"],
+            "explained_variance_ratio": res["explained_variance_ratio"],
+            "basis_shape": list(res["basis_maps"].shape),
+        },
+    }
+
+
+@register(
+    "analytics.lineage_conservation",
+    params_model=_AnalyticsLineageParams,
+    inputs={"cells": "table:cells", "edges": "table:edges"},
+    outputs={"metrics": "table", "summary": "json"},
+    shard=None,
+    description=(
+        "Compute mother-daughter and sister-sister trait correlations and division "
+        "size homeostasis from cells and lineage edges tables."
+    ),
+    func=_analytics_lineage_cons,
+)
+def _raw_lineage_conservation(
+    inputs: dict[str, Any], params: _AnalyticsLineageParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    res = _analytics_lineage_cons(inputs["cells"], inputs["edges"], params=params)
+    return {"metrics": res["metrics_table"], "summary": res["summary"]}
+
+
+@register(
+    "analytics.embed_pca_umap",
+    params_model=_AnalyticsEmbedParams,
+    inputs={"cells": "table:cells"},
+    outputs={"cells": "table", "embedding_info": "json"},
+    shard=None,
+    description=(
+        "Compute standardized PCA (NumPy SVD) and/or optional UMAP 2D single-cell "
+        "embeddings on a cells table."
+    ),
+    func=_analytics_embed_pca_umap,
+    provides_columns=("pca_1", "pca_2"),
+)
+def _raw_embed_pca_umap(
+    inputs: dict[str, Any], params: _AnalyticsEmbedParams, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    df, info = _analytics_embed_pca_umap(inputs["cells"], params=params)
+    return {"cells": df, "embedding_info": info}
+
+
+class RenderPlotsParams(BaseModel):
+    """Parameters for one-click standard static plot export (``analytics.render_plots``)."""
+
+    plots: list[str] = Field(
+        default_factory=lambda: [
+            pid for pid, spec in _PLOT_REGISTRY.items() if spec.default_checked
+        ],
+        description="Selected plot IDs from PLOT_REGISTRY",
+    )
+    output_dir: str = Field(
+        "",
+        description="Target directory for exported figures (blank = <project>/figures or <workspace>/figures)",
+    )
+    channel: str = Field(
+        "",
+        description="Optional RodFrame tensor channel name to load from Project derived.zarr",
+    )
+    fmt: Literal["png", "svg"] = Field("png", description="Output figure format")
+    dpi: int = Field(180, ge=72, le=600, description="Output DPI for raster formats")
+
+
+@register(
+    "analytics.render_plots",
+    params_model=RenderPlotsParams,
+    inputs={"cells": "table:cells?"},
+    outputs={"saved_plots": "json"},
+    shard=None,
+    description="Batch-render selected standard static publication plots (PNG/SVG) in one click.",
+    func=_analytics_render_plots,
+    persistence="product",
+)
+def _raw_render_plots(
+    inputs: dict[str, Any], params: RenderPlotsParams, ctx: StepContext
+) -> dict[str, Any]:
+    from momia3.project import Project
+
+    cells_df = inputs.get("cells")
+    edges_df = None
+    rod_tensors = None
+    out_dir = Path(params.output_dir) if params.output_dir.strip() else (ctx.workspace / "figures")
+
+    if ctx.project_path is not None and Project.is_project(ctx.project_path):
+        proj = Project.open(ctx.project_path, read_only=True)
+        if not params.output_dir.strip():
+            out_dir = proj.root / "figures"
+        if cells_df is None and any(proj.tables_dir.glob("cells/**/*.parquet")):
+            cells_df = proj.scan_cells().collect()
+        if any(proj.tables_dir.glob("edges/**/*.parquet")):
+            edges_df = proj.scan_edges().collect()
+        if params.channel.strip():
+            rod_tensors = proj.load_all_rod_tensors(params.channel.strip())
+
+    saved = _analytics_render_plots(
+        params.plots,
+        output_dir=out_dir,
+        cells_df=cells_df,
+        edges_df=edges_df,
+        rod_tensors=rod_tensors,
+        fmt=params.fmt,
+        dpi=params.dpi,
+    )
+    return {"saved_plots": saved}

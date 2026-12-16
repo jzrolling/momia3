@@ -1280,6 +1280,68 @@ class Project:
         """List persisted heavy-compute field arrays for ``fov_id``."""
         return self.store.list_fields(int(fov_id))
 
+    def write_rod_tensor(
+        self,
+        fov_id: int,
+        channel: str,
+        data: np.ndarray,
+        cell_keys: np.ndarray | Sequence[int],
+        *,
+        polarities: np.ndarray | Sequence[int] | None = None,
+        dtype: str = "float32",
+    ) -> Any:
+        """Persist ``(N_cells, L, D)`` RodFrame cell tensors into ``derived.zarr``."""
+        self._ensure_writable()
+        return self.store.write_rod_tensor(
+            int(fov_id),
+            channel,
+            data,
+            cell_keys,
+            polarities=polarities,
+            dtype=dtype,
+        )
+
+    def get_rod_tensor(self, fov_id: int, channel: str) -> dict[str, Any]:
+        """Read ``(N_cells, L, D)`` RodFrame cell tensors for one FOV."""
+        return self.store.get_rod_tensor(int(fov_id), channel)
+
+    def list_rod_tensors(self, fov_id: int) -> list[str]:
+        """List channel names with persisted ``rod.<channel>`` tensors for ``fov_id``."""
+        return self.store.list_rod_tensors(int(fov_id))
+
+    def load_all_rod_tensors(
+        self, channel: str, *, fov_ids: Sequence[int] | None = None
+    ) -> dict[str, Any]:
+        """Concatenate persisted ``rod.<channel>`` tensors across multiple FOVs."""
+        target_fovs = list(self.store.fov_ids) if fov_ids is None else [int(f) for f in fov_ids]
+        data_parts: list[np.ndarray] = []
+        key_parts: list[np.ndarray] = []
+        pol_parts: list[np.ndarray] = []
+        all_have_pol = True
+        for fid in target_fovs:
+            if channel not in self.list_rod_tensors(fid):
+                continue
+            rec = self.get_rod_tensor(fid, channel)
+            data_parts.append(rec["data"])
+            key_parts.append(rec["cell_keys"])
+            if rec["polarities"] is None:
+                all_have_pol = False
+            else:
+                pol_parts.append(rec["polarities"])
+        if not data_parts:
+            return {
+                "data": np.empty((0, 0, 0), dtype=np.float32),
+                "cell_keys": np.empty((0,), dtype=np.uint64),
+                "polarities": None,
+                "channel": channel,
+            }
+        return {
+            "data": np.concatenate(data_parts, axis=0),
+            "cell_keys": np.concatenate(key_parts, axis=0),
+            "polarities": np.concatenate(pol_parts, axis=0) if all_have_pol and pol_parts else None,
+            "channel": channel,
+        }
+
     @property
     def labeled_fov_ids(self) -> tuple[int, ...]:
         """Sorted FOV IDs that currently have labels persisted in ``derived.zarr``."""
