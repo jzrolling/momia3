@@ -54,6 +54,17 @@ from skimage import exposure, filters, morphology, restoration
 from skimage.registration import phase_cross_correlation
 
 from ..backend import HAS_TORCH, Ops
+from ._fast_kernels import (
+    deconvolve_deconwolf,
+    fast_bilateral_2d,
+    fast_canny_2d,
+    fast_clahe_2d,
+    fast_deconvolve_rl_2d,
+    fast_ridge_2d,
+    fast_tv_chambolle_2d,
+    has_cv2,
+    make_psf_2d,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +93,7 @@ __all__ = [
     "GrayMorphParams",
     "ImageMathParams",
     "ScalarMathParams",
+    "DeconvolveParams",
     "illumination_correct",
     "dark_correct",
     "hot_pixel_correct",
@@ -110,6 +122,7 @@ __all__ = [
     "morph_filter",
     "image_math",
     "scalar_math",
+    "deconvolve",
 ]
 
 _EPS = 1e-12
@@ -300,8 +313,8 @@ class DualBandpassParams(BaseModel):
 class DenoiseParams(BaseModel):
     """Parameters of :func:`denoise`."""
 
-    method: Literal["nlm", "gaussian", "bilateral"] = Field(
-        "nlm", description="Denoising algorithm"
+    method: Literal["nlm", "gaussian", "bilateral", "tv"] = Field(
+        "nlm", description="Denoising algorithm (nlm, gaussian, bilateral, tv)"
     )
     sigma: float = Field(
         1.0, gt=0, description="Gaussian sigma / bilateral spatial sigma (px)"
@@ -313,6 +326,16 @@ class DenoiseParams(BaseModel):
     )
     patch_size: int = Field(5, ge=1, description="NLM patch size (px)")
     patch_distance: int = Field(6, ge=1, description="NLM search radius (px)")
+    weight: float = Field(
+        0.1, gt=0.0, le=10.0, description="Total-variation (tv) regularization weight"
+    )
+    n_iter: int = Field(
+        30, ge=1, le=300, description="Total-variation (tv) Chambolle iterations"
+    )
+    backend: Literal["auto", "numba", "cv2", "skimage"] = Field(
+        "auto",
+        description="Compute backend for bilateral/tv (auto prefers cv2/numba acceleration)",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1105,10 +1128,18 @@ def denoise(image: np.ndarray, params: DenoiseParams | None = None) -> np.ndarra
     if params.method == "gaussian":
         out = ndimage.gaussian_filter(work, sigma=params.sigma)
     elif params.method == "bilateral":
-        out = restoration.denoise_bilateral(
+        out = fast_bilateral_2d(
             work,
             sigma_color=params.sigma * float(work.std() + _EPS),
             sigma_spatial=params.sigma,
+            backend=params.backend,
+        )
+    elif params.method == "tv":
+        out = fast_tv_chambolle_2d(
+            work,
+            weight=float(params.weight),
+            n_iter=int(params.n_iter),
+            backend=params.backend,
         )
     else:  # nlm
         sigma_est = _estimate_noise(work)
@@ -1367,13 +1398,30 @@ def _apply_2d_or_stack(
 
 
 def _morphology_footprint(
-    shape: Literal["disk", "square", "diamond", "star"], radius: int
-) -> np.ndarray:
-    """Construct a 2D structuring element using ``skimage.morphology``."""
+    shape: Literal["disk", "square", "diamond", "star"],
+    radius: int,
+    *,
+    decomposed: bool = False,
+) -> np.ndarray | list[tuple[np.ndarray, int]]:
+    """Construct a 2D structuring element using ``skimage.morphology``.
+
+    When ``decomposed=True`` and ``radius >= 3``, returns a sequence
+    decomposition for ``disk``/``diamond`` (~3.5x faster on CPU).
+    """
     r = max(1, int(radius))
     if shape == "disk":
+        if decomposed and r >= 3:
+            try:
+                return morphology.disk(r, decomposition="sequence")
+            except TypeError:  # pragma: no cover - older skimage
+                pass
         return morphology.disk(r)
     if shape == "diamond":
+        if decomposed and r >= 3:
+            try:
+                return morphology.diamond(r, decomposition="sequence")
+            except TypeError:  # pragma: no cover
+                pass
         return morphology.diamond(r)
     if shape == "star":
         return morphology.star(r)
@@ -1692,22 +1740,42 @@ def unsharp_mask(
 class EdgeFilterParams(BaseModel):
     """Parameters of edge_filter."""
 
-    method: Literal["sobel", "scharr", "prewitt", "roberts", "laplace", "farid"] = Field(
-        "sobel", description="Gradient/edge operator"
+    method: Literal["sobel", "scharr", "prewitt", "roberts", "laplace", "farid", "canny"] = Field(
+        "sobel", description="Gradient/edge operator (including Canny)"
     )
     ksize: int = Field(3, ge=3, le=15, description="Kernel size for laplace")
     absolute: bool = Field(True, description="Return absolute magnitude for signed operators")
-    backend: Literal["auto", "numpy", "torch"] = Field(
-        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    sigma: float = Field(1.5, ge=0.0, le=20.0, description="Gaussian smoothing sigma for Canny")
+    low_threshold: float | None = Field(
+        None, ge=0.0, description="Optional Canny lower hysteresis threshold"
+    )
+    high_threshold: float | None = Field(
+        None, ge=0.0, description="Optional Canny upper hysteresis threshold"
+    )
+    backend: Literal["auto", "numpy", "torch", "cv2", "skimage"] = Field(
+        "auto", description="Compute backend (auto prefers torch/cv2/skimage)"
     )
 
 
 def edge_filter(
     image: np.ndarray, params: EdgeFilterParams | None = None
 ) -> np.ndarray:
-    """Compute 2D edge magnitude using gradient/Laplace operators."""
+    """Compute 2D edge magnitude using gradient, Laplace, or Canny operators."""
     params = params or EdgeFilterParams()
-    ops = _resolve_ops(params.backend)
+    if params.method == "canny":
+        be = "auto" if params.backend in ("auto", "numpy", "torch") else params.backend
+        return _apply_2d_or_stack(
+            image,
+            lambda p: fast_canny_2d(
+                p,
+                sigma=float(params.sigma),
+                low_threshold=params.low_threshold,
+                high_threshold=params.high_threshold,
+                backend=be,
+            ),
+        )
+    ops_be = "auto" if params.backend in ("cv2", "skimage") else params.backend
+    ops = _resolve_ops(ops_be)
     return _apply_2d_or_stack(
         image,
         lambda p: ops.edge_filter(
@@ -1728,6 +1796,9 @@ class RidgeFilterParams(BaseModel):
     black_ridges: bool = Field(
         True, description="Detect dark ridges (True for phase bacteria; False for fluorescence)"
     )
+    backend: Literal["auto", "numba", "skimage"] = Field(
+        "auto", description="Compute backend (auto uses closed-form 2D Numba Hessian)"
+    )
 
 
 _RIDGE_DISPATCH: dict[str, Callable[..., np.ndarray]] = {
@@ -1746,9 +1817,15 @@ def ridge_filter(
     s_min = float(params.sigma_min)
     s_max = max(float(params.sigma_max), s_min)
     sigmas = np.arange(s_min, s_max + 1e-6, max(float(params.sigma_step), 0.1))
-    fn = _RIDGE_DISPATCH[params.method]
     return _apply_2d_or_stack(
-        image, lambda p: fn(p, sigmas=sigmas, black_ridges=params.black_ridges)
+        image,
+        lambda p: fast_ridge_2d(
+            p,
+            method=params.method,
+            sigmas=sigmas,
+            black_ridges=params.black_ridges,
+            backend=params.backend,
+        ),
     )
 
 
@@ -1763,6 +1840,9 @@ class ContrastEnhanceParams(BaseModel):
     gamma: float = Field(1.0, gt=0.0, le=10.0, description="Gamma exponent or log gain")
     gain: float = Field(10.0, gt=0.0, le=50.0, description="Sigmoid contrast gain")
     cutoff: float = Field(0.5, ge=0.0, le=1.0, description="Sigmoid cutoff in [0, 1]")
+    backend: Literal["auto", "cv2", "skimage"] = Field(
+        "auto", description="Compute backend for CLAHE (auto prefers cv2 when installed)"
+    )
 
 
 def contrast_enhance(
@@ -1778,8 +1858,11 @@ def contrast_enhance(
         unit = (plane - lo) / (hi - lo)
         if params.method == "clahe":
             ksize = int(params.kernel_size) if params.kernel_size > 0 else None
-            return exposure.equalize_adapthist(
-                unit, kernel_size=ksize, clip_limit=float(params.clip_limit)
+            return fast_clahe_2d(
+                unit,
+                kernel_size=ksize,
+                clip_limit=float(params.clip_limit),
+                backend=params.backend,
             )
         if params.method == "equalize_hist":
             return exposure.equalize_hist(unit)
@@ -1836,8 +1919,8 @@ class GrayMorphParams(BaseModel):
         "disk", description="Structuring element shape"
     )
     radius: int = Field(2, ge=1, le=25, description="Structuring element radius (px)")
-    backend: Literal["auto", "numpy", "torch"] = Field(
-        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    backend: Literal["auto", "numpy", "torch", "cv2", "skimage"] = Field(
+        "auto", description="Compute backend (auto uses Torch/cv2/decomposed skimage)"
     )
 
 
@@ -1846,10 +1929,68 @@ def morph_filter(
 ) -> np.ndarray:
     """Apply grayscale morphology (erosion, dilation, opening, closing, top-hat, gradient, reconstruction)."""
     params = params or GrayMorphParams()
-    fp = _morphology_footprint(params.shape, int(params.radius))
-    ops = _resolve_ops(params.backend)
+    op = params.operation
+    r = int(params.radius)
+
+    # Optional OpenCV C++/SIMD path for standard 2D morphological operations
+    cv2_supported = op in (
+        "erosion",
+        "dilation",
+        "opening",
+        "closing",
+        "white_tophat",
+        "black_tophat",
+        "gradient",
+    )
+    if (params.backend == "cv2" or (params.backend == "auto" and not HAS_TORCH and has_cv2())) and cv2_supported:
+        from ._fast_kernels import _get_cv2
+
+        cv2 = _get_cv2()
+        fp_arr = np.asarray(_morphology_footprint(params.shape, r, decomposed=False), dtype=np.uint8)
+        cv_op_map = {
+            "erosion": cv2.MORPH_ERODE,
+            "dilation": cv2.MORPH_DILATE,
+            "opening": cv2.MORPH_OPEN,
+            "closing": cv2.MORPH_CLOSE,
+            "white_tophat": cv2.MORPH_TOPHAT,
+            "black_tophat": cv2.MORPH_BLACKHAT,
+            "gradient": cv2.MORPH_GRADIENT,
+        }
+        return _apply_2d_or_stack(
+            image, lambda p: cv2.morphologyEx(p, cv_op_map[op], fp_arr)
+        )
+
+    # Torch path when requested or auto + torch available
+    if params.backend == "torch" or (params.backend == "auto" and HAS_TORCH):
+        fp = _morphology_footprint(params.shape, r, decomposed=False)
+        ops = _resolve_ops("torch" if params.backend == "torch" else "auto")
+        return _apply_2d_or_stack(image, lambda p: ops.grey_morphology(p, op, fp))
+
+    # Fast CPU path: sequence-decomposed disk/diamond is ~3.5x faster than dense footprint
+    use_decomp = (
+        params.backend != "skimage"
+        and op not in ("reconstruction_dilate", "reconstruction_erode")
+    )
+    fp = _morphology_footprint(params.shape, r, decomposed=use_decomp)
+    if isinstance(fp, (list, tuple)):
+        dispatch = {
+            "erosion": morphology.erosion,
+            "dilation": morphology.dilation,
+            "opening": morphology.opening,
+            "closing": morphology.closing,
+            "white_tophat": morphology.white_tophat,
+            "black_tophat": morphology.black_tophat,
+        }
+        if op in dispatch:
+            return _apply_2d_or_stack(image, lambda p: dispatch[op](p, fp))
+        if op == "gradient":
+            return _apply_2d_or_stack(
+                image, lambda p: morphology.dilation(p, fp) - morphology.erosion(p, fp)
+            )
+
+    ops = _resolve_ops("numpy")
     return _apply_2d_or_stack(
-        image, lambda p: ops.grey_morphology(p, params.operation, fp)
+        image, lambda p: ops.grey_morphology(p, op, np.asarray(fp, dtype=bool))
     )
 
 
@@ -1923,6 +2064,92 @@ def image_math(
     return _clamp_optional(out, params.clip_min, params.clip_max)
 
 
+# ---------------------------------------------------------------------------
+# Deconvolution (Accelerated FFT Richardson-Lucy + Deconwolf CLI bridge)
+# ---------------------------------------------------------------------------
+
+
+class DeconvolveParams(BaseModel):
+    """Parameters of :func:`deconvolve` (Richardson-Lucy & Deconwolf)."""
+
+    method: Literal["richardson_lucy", "deconwolf"] = Field(
+        "richardson_lucy",
+        description="Deconvolution engine: built-in accelerated FFT Richardson-Lucy or Deconwolf ('dw') CLI",
+    )
+    num_iter: int = Field(15, ge=1, le=200, description="Number of deconvolution iterations")
+    psf_type: Literal["gaussian", "airy"] = Field(
+        "gaussian", description="Built-in PSF model when no external PSF is supplied"
+    )
+    psf_size: int = Field(15, ge=3, le=129, description="PSF kernel size in pixels (odd)")
+    psf_sigma: float = Field(1.5, gt=0.1, le=20.0, description="Gaussian PSF sigma (px)")
+    pixel_size_nm: float = Field(65.0, gt=1.0, le=2000.0, description="Pixel size in nm (for Airy PSF)")
+    wavelength_nm: float = Field(520.0, gt=200.0, le=1200.0, description="Emission wavelength in nm (for Airy PSF)")
+    na: float = Field(1.4, gt=0.1, le=1.7, description="Objective numerical aperture (for Airy PSF)")
+    psf_path: str | None = Field(
+        None, description="Optional path to an external 2D/3D PSF TIFF file"
+    )
+    accelerated: bool = Field(
+        True, description="Enable Biggs-Andrews vector extrapolation in Richardson-Lucy"
+    )
+    tile_size: int = Field(
+        0, ge=0, le=8192, description="Deconwolf tile size in pixels (0 = no tiling)"
+    )
+    use_gpu: bool = Field(False, description="Enable GPU/OpenCL in Deconwolf ('--gpu')")
+    fallback_to_rl: bool = Field(
+        True, description="Fall back to built-in FFT Richardson-Lucy if Deconwolf ('dw') is not installed"
+    )
+    backend: Literal["auto", "numba", "torch", "skimage"] = Field(
+        "auto", description="Compute backend for Richardson-Lucy"
+    )
+
+
+def deconvolve(
+    image: np.ndarray,
+    params: DeconvolveParams | None = None,
+    *,
+    psf: np.ndarray | None = None,
+) -> np.ndarray:
+    """Deconvolve a 2D image or (t/z, y, x) stack with Richardson-Lucy or Deconwolf."""
+    params = params or DeconvolveParams()
+    if psf is not None:
+        psf_arr = np.asarray(psf, dtype=np.float32)
+    elif params.psf_path:
+        import tifffile
+
+        psf_arr = np.asarray(tifffile.imread(params.psf_path), dtype=np.float32)
+    else:
+        psf_arr = make_psf_2d(
+            kind=params.psf_type,
+            size=int(params.psf_size),
+            sigma=float(params.psf_sigma),
+            pixel_size_nm=float(params.pixel_size_nm),
+            wavelength_nm=float(params.wavelength_nm),
+            na=float(params.na),
+        )
+
+    if params.method == "deconwolf":
+        return deconvolve_deconwolf(
+            image,
+            psf_arr,
+            num_iter=int(params.num_iter),
+            tile_size=int(params.tile_size),
+            use_gpu=bool(params.use_gpu),
+            fallback_to_rl=bool(params.fallback_to_rl),
+        )
+
+    psf_2d = psf_arr if psf_arr.ndim == 2 else psf_arr[psf_arr.shape[0] // 2]
+    return _apply_2d_or_stack(
+        image,
+        lambda p: fast_deconvolve_rl_2d(
+            p,
+            psf_2d,
+            num_iter=int(params.num_iter),
+            accelerated=bool(params.accelerated),
+            backend=params.backend,
+        ),
+    )
+
+
 class ScalarMathParams(BaseModel):
     """Parameters of ``scalar_math`` (single-image affine & elementwise math)."""
 
@@ -1983,3 +2210,89 @@ def scalar_math(
     else:  # clip
         out = arr
     return _clamp_optional(out, params.clip_min, params.clip_max)
+
+
+# ---------------------------------------------------------------------------
+# Deconvolution (Accelerated FFT Richardson-Lucy + Deconwolf CLI bridge)
+# ---------------------------------------------------------------------------
+
+
+class DeconvolveParams(BaseModel):
+    """Parameters of :func:`deconvolve` (Richardson-Lucy & Deconwolf)."""
+
+    method: Literal["richardson_lucy", "deconwolf"] = Field(
+        "richardson_lucy",
+        description="Deconvolution engine: built-in accelerated FFT Richardson-Lucy or Deconwolf ('dw') CLI",
+    )
+    num_iter: int = Field(15, ge=1, le=200, description="Number of deconvolution iterations")
+    psf_type: Literal["gaussian", "airy"] = Field(
+        "gaussian", description="Built-in PSF model when no external PSF is supplied"
+    )
+    psf_size: int = Field(15, ge=3, le=129, description="PSF kernel size in pixels (odd)")
+    psf_sigma: float = Field(1.5, gt=0.1, le=20.0, description="Gaussian PSF sigma (px)")
+    pixel_size_nm: float = Field(65.0, gt=1.0, le=2000.0, description="Pixel size in nm (for Airy PSF)")
+    wavelength_nm: float = Field(520.0, gt=200.0, le=1200.0, description="Emission wavelength in nm (for Airy PSF)")
+    na: float = Field(1.4, gt=0.1, le=1.7, description="Objective numerical aperture (for Airy PSF)")
+    psf_path: str | None = Field(
+        None, description="Optional path to an external 2D/3D PSF TIFF file"
+    )
+    accelerated: bool = Field(
+        True, description="Enable Biggs-Andrews vector extrapolation in Richardson-Lucy"
+    )
+    tile_size: int = Field(
+        0, ge=0, le=8192, description="Deconwolf tile size in pixels (0 = no tiling)"
+    )
+    use_gpu: bool = Field(False, description="Enable GPU/OpenCL in Deconwolf ('--gpu')")
+    fallback_to_rl: bool = Field(
+        True, description="Fall back to built-in FFT Richardson-Lucy if Deconwolf ('dw') is not installed"
+    )
+    backend: Literal["auto", "numba", "torch", "skimage"] = Field(
+        "auto", description="Compute backend for Richardson-Lucy"
+    )
+
+
+def deconvolve(
+    image: np.ndarray,
+    params: DeconvolveParams | None = None,
+    *,
+    psf: np.ndarray | None = None,
+) -> np.ndarray:
+    """Deconvolve a 2D image or (t/z, y, x) stack with Richardson-Lucy or Deconwolf."""
+    params = params or DeconvolveParams()
+    if psf is not None:
+        psf_arr = np.asarray(psf, dtype=np.float32)
+    elif params.psf_path:
+        import tifffile
+
+        psf_arr = np.asarray(tifffile.imread(params.psf_path), dtype=np.float32)
+    else:
+        psf_arr = make_psf_2d(
+            kind=params.psf_type,
+            size=int(params.psf_size),
+            sigma=float(params.psf_sigma),
+            pixel_size_nm=float(params.pixel_size_nm),
+            wavelength_nm=float(params.wavelength_nm),
+            na=float(params.na),
+        )
+
+    if params.method == "deconwolf":
+        return deconvolve_deconwolf(
+            image,
+            psf_arr,
+            num_iter=int(params.num_iter),
+            tile_size=int(params.tile_size),
+            use_gpu=bool(params.use_gpu),
+            fallback_to_rl=bool(params.fallback_to_rl),
+        )
+
+    psf_2d = psf_arr if psf_arr.ndim == 2 else psf_arr[psf_arr.shape[0] // 2]
+    return _apply_2d_or_stack(
+        image,
+        lambda p: fast_deconvolve_rl_2d(
+            p,
+            psf_2d,
+            num_iter=int(params.num_iter),
+            accelerated=bool(params.accelerated),
+            backend=params.backend,
+        ),
+    )

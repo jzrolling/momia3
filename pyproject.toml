@@ -23,6 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cv = ["opencv-python-headless>=4.9"]
 gpu = ["torch>=2.2"]
 inference = ["torch>=2.2", "omnipose>=1.1.4", "fastremap>=1.13"]
 io = [

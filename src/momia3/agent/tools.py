@@ -493,32 +493,39 @@ class SearchOpsParams(BaseModel):
 
     query: str = Field("", description="Keyword substring matching op name, group, or description")
     category: str = Field("", description="Optional category filter (enhance, segment, geometry, measure, characterize)")
+    tier: Literal["all", "core", "advanced"] = Field(
+        "all", description="Filter by progressive-disclosure tier (core operators are always ranked first)"
+    )
     limit: int = Field(8, ge=1, le=12, description="Maximum results to return (kept small to save context)")
 
 
 @register_tool(
     "search_ops",
     toolset="image_dag",
-    description="Search registered DAG operators by keyword/category with compact port & parameter summaries (L1 lookup).",
+    description="Search registered DAG operators by keyword/category/tier with compact port & parameter summaries (L1 lookup).",
     params_model=SearchOpsParams,
 )
 def _tool_search_ops(controller: AgentController, params: SearchOpsParams) -> ToolOutcome:
     catalog = controller.get_catalog()
     q = params.query.strip().lower()
     cat = params.category.strip().lower()
+    ordered = sorted(catalog.values(), key=lambda d: (0 if d.tier == "core" else 1, d.op))
     matches: list[dict[str, Any]] = []
-    for desc in catalog.values():
+    for desc in ordered:
         if not desc.available:
+            continue
+        if params.tier != "all" and desc.tier != params.tier:
             continue
         if cat and str(desc.category).lower() != cat:
             continue
-        hay = f"{desc.op} {desc.short_name} {desc.group} {desc.subgroup} {desc.description}".lower()
+        hay = f"{desc.op} {desc.short_name} {desc.group} {desc.subgroup} {desc.origin} {desc.tier} {desc.description}".lower()
         if q and q not in hay:
             continue
         matches.append(
             {
                 "op": desc.op,
                 "category": desc.category,
+                "tier": desc.tier,
                 "inputs": [f"{p.name}:{p.kind}{'' if p.required else '?'}" for p in desc.inputs],
                 "outputs": [f"{p.name}:{p.kind}" for p in desc.outputs],
                 "description": desc.description[:120],

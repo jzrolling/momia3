@@ -22,13 +22,16 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+from pydantic import BaseModel, Field
 from scipy import ndimage, stats
+from skimage import exposure
 from skimage.feature import graycomatrix, graycoprops, local_binary_pattern
 from skimage.measure import regionprops_table
 
 from .. import keys as _keys
 from .. import schema as _schema
 from ._batch import FrameBatch
+from ._fast_kernels import fast_blur_effect, fast_shannon_entropy
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,8 @@ __all__ = [
     "texture_lbp",
     "add_features",
     "HARALICK_PROPS",
+    "ImageQCParams",
+    "image_qc",
 ]
 
 _EPS = 1e-12
@@ -757,3 +762,71 @@ def add_features(cells_table: pa.Table, feature_dict: dict[str, Any]) -> pa.Tabl
             column = pa.array(arr)
         out = out.append_column(name, column)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Frame-level image quality control (focus blur, entropy, contrast, SNR)
+# ---------------------------------------------------------------------------
+
+
+class ImageQCParams(BaseModel):
+    """Parameters of :func:`image_qc`."""
+
+    blur_h_size: int = Field(
+        11, ge=3, le=51, description="Window size (odd px) for Crete et al. perceptual blur metric"
+    )
+    entropy_bins: int = Field(
+        256, ge=16, le=4096, description="Histogram bin count for quantized Shannon entropy"
+    )
+    low_contrast_fraction: float = Field(
+        0.05,
+        gt=0.0,
+        le=0.5,
+        description="Dynamic-range threshold fraction for skimage.exposure.is_low_contrast",
+    )
+
+
+def image_qc(
+    image: np.ndarray, params: ImageQCParams | None = None
+) -> dict[str, float | bool]:
+    """Compute fast frame-level focus/contrast/noise QC metrics for a 2D image.
+
+    Returns a JSON-safe dictionary containing:
+    - ``blur_effect``: Crete et al. perceptual blur in ``[0, 1]`` (lower = sharper)
+    - ``shannon_entropy``: quantized histogram entropy in bits
+    - ``is_low_contrast``: boolean flag from ``skimage.exposure.is_low_contrast``
+    - ``dynamic_range``: ``p99 - p01`` intensity span
+    - ``snr_est``: robust ``(p99 - p50) / noise_sigma`` estimate
+    """
+    params = params or ImageQCParams()
+    arr = np.asarray(image, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2:
+        raise ValueError(f"image_qc expects a 2D image, got {arr.shape}")
+
+    blur = fast_blur_effect(arr, h_size=int(params.blur_h_size))
+    entropy = fast_shannon_entropy(arr, nbins=int(params.entropy_bins))
+    # Normalize float image into [0, 1] before is_low_contrast when unbounded
+    lo, hi = float(arr.min()), float(arr.max())
+    if hi - lo <= _EPS:
+        low_contrast = True
+    else:
+        low_contrast = bool(
+            exposure.is_low_contrast(
+                arr, fraction_threshold=float(params.low_contrast_fraction)
+            )
+        )
+    p01, p50, p99 = np.percentile(arr, [1.0, 50.0, 99.0])
+    dyn_range = float(p99 - p01)
+    # Robust MAD noise estimate from Laplacian high-pass
+    hp = arr - ndimage.uniform_filter(arr, size=3)
+    sigma_noise = float(1.4826 * np.median(np.abs(hp - np.median(hp))))
+    snr = float((p99 - p50) / max(sigma_noise, 1e-6))
+    return {
+        "blur_effect": float(blur),
+        "shannon_entropy": float(entropy),
+        "is_low_contrast": bool(low_contrast),
+        "dynamic_range": dyn_range,
+        "snr_est": snr,
+    }

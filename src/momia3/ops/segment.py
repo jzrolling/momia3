@@ -27,6 +27,14 @@ from pydantic import BaseModel, Field
 from scipy import ndimage
 from skimage import feature, filters, measure, morphology, segmentation
 
+from ._fast_kernels import (
+    fast_convex_hull_object,
+    fast_find_boundaries,
+    fast_hysteresis_threshold,
+    fast_threshold_li,
+    has_cv2,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -144,8 +152,23 @@ class ThresholdParams(BaseModel):
     ``overlap_threshold=0.5``, dilation on, opening off).
     """
 
-    method: Literal["isodata", "sauvola", "local", "composite"] = Field(
-        "composite", description="Thresholding algorithm"
+    method: Literal[
+        "isodata",
+        "otsu",
+        "li",
+        "triangle",
+        "yen",
+        "sauvola",
+        "niblack",
+        "local",
+        "multiotsu",
+        "hysteresis",
+        "manual",
+        "percentile",
+        "composite",
+    ] = Field(
+        "composite",
+        description="Thresholding algorithm (global, local, hysteresis, manual, percentile, composite)",
     )
     dark_foreground: bool = Field(
         True, description="Cells darker than background (phase contrast)"
@@ -154,8 +177,34 @@ class ThresholdParams(BaseModel):
     local_offset: float = Field(
         0.0, description="Offset subtracted from the local threshold (method='local')"
     )
-    sauvola_window: int = Field(9, ge=3, description="Sauvola window size (px)")
-    sauvola_k: float = Field(0.05, gt=0, description="Sauvola sensitivity k")
+    sauvola_window: int = Field(9, ge=3, description="Sauvola/Niblack window size (px)")
+    sauvola_k: float = Field(0.05, gt=0, description="Sauvola/Niblack sensitivity k")
+    threshold_value: float = Field(
+        0.5, description="Fixed intensity cutoff for method='manual'"
+    )
+    percentile: float = Field(
+        90.0,
+        ge=0.0,
+        le=100.0,
+        description="Percentile cutoff for method='percentile' (lower tail if dark_foreground)",
+    )
+    hysteresis_low: float | None = Field(
+        None,
+        description="Lower hysteresis threshold (None = auto from Otsu * 0.6)",
+    )
+    hysteresis_high: float | None = Field(
+        None,
+        description="Upper hysteresis threshold (None = auto from Otsu)",
+    )
+    multiotsu_classes: int = Field(
+        3, ge=2, le=5, description="Number of intensity classes for method='multiotsu'"
+    )
+    multiotsu_class_index: int = Field(
+        0,
+        ge=0,
+        le=3,
+        description="Threshold index (0..classes-2) chosen from multiotsu cutoffs",
+    )
     min_size: int = Field(
         10, ge=0, description="Minimum object size kept in final mask (px)"
     )
@@ -298,14 +347,47 @@ def threshold_segment(
         raise ValueError(f"threshold_segment expects a 2D image, got {work.shape}")
     if params.method == "isodata":
         mask = _mask_isodata(work, params.dark_foreground)
+    elif params.method == "otsu":
+        mask = _binarize(work, float(filters.threshold_otsu(work)), params.dark_foreground)
+    elif params.method == "li":
+        mask = _binarize(work, fast_threshold_li(work), params.dark_foreground)
+    elif params.method == "triangle":
+        mask = _binarize(work, float(filters.threshold_triangle(work)), params.dark_foreground)
+    elif params.method == "yen":
+        mask = _binarize(work, float(filters.threshold_yen(work)), params.dark_foreground)
     elif params.method == "sauvola":
         mask = _mask_sauvola(
             work, params.dark_foreground, params.sauvola_window, params.sauvola_k
         )
+    elif params.method == "niblack":
+        window = max(3, int(params.sauvola_window) | 1)
+        th = filters.threshold_niblack(work, window_size=window, k=float(params.sauvola_k))
+        mask = _binarize(work, th, params.dark_foreground)
     elif params.method == "local":
         mask = _mask_local(
             work, params.dark_foreground, params.block_size, params.local_offset
         )
+    elif params.method == "multiotsu":
+        thresholds = filters.threshold_multiotsu(work, classes=int(params.multiotsu_classes))
+        idx = min(int(params.multiotsu_class_index), len(thresholds) - 1)
+        mask = _binarize(work, float(thresholds[idx]), params.dark_foreground)
+    elif params.method == "hysteresis":
+        signal_img = -work if params.dark_foreground else work
+        if params.hysteresis_high is not None and params.hysteresis_low is not None:
+            lo = -float(params.hysteresis_high) if params.dark_foreground else float(params.hysteresis_low)
+            hi = -float(params.hysteresis_low) if params.dark_foreground else float(params.hysteresis_high)
+        else:
+            otsu = float(filters.threshold_otsu(signal_img))
+            s_min = float(signal_img.min())
+            hi = otsu
+            lo = s_min + 0.6 * (otsu - s_min)
+        mask = fast_hysteresis_threshold(signal_img, lo, hi)
+    elif params.method == "manual":
+        mask = _binarize(work, float(params.threshold_value), params.dark_foreground)
+    elif params.method == "percentile":
+        q = float(100.0 - params.percentile) if params.dark_foreground else float(params.percentile)
+        th = float(np.percentile(work, q))
+        mask = _binarize(work, th, params.dark_foreground)
     else:
         mask = _mask_composite(work, params)
     if params.min_size > 1:
@@ -1135,8 +1217,8 @@ class BinaryMorphParams(BaseModel):
     max_num_iter: int = Field(
         0, ge=0, description="Iteration cap for thin (0 = run until convergence)"
     )
-    backend: Literal["auto", "numpy", "torch"] = Field(
-        "auto", description="Compute backend (auto uses PyTorch when installed)"
+    backend: Literal["auto", "numpy", "torch", "cv2", "skimage"] = Field(
+        "auto", description="Compute backend (auto uses Torch/cv2/fast Numba)"
     )
 
 
@@ -1152,11 +1234,28 @@ def binary_morphology(
         raise ValueError(f"binary_morphology expects a 2D mask, got {work.shape}")
 
     op = params.operation
-    ops = _resolve_ops(params.backend)
     if op in ("erosion", "dilation", "opening", "closing"):
-        fp = _morphology_footprint(params.shape, int(params.radius))
-        if ops.use_torch:
+        if params.backend == "cv2" or (params.backend == "auto" and has_cv2()):
+            from ._fast_kernels import _get_cv2
+
+            cv2 = _get_cv2()
+            fp_u8 = np.asarray(_morphology_footprint(params.shape, int(params.radius)), dtype=np.uint8)
+            cv_map = {
+                "erosion": cv2.MORPH_ERODE,
+                "dilation": cv2.MORPH_DILATE,
+                "opening": cv2.MORPH_OPEN,
+                "closing": cv2.MORPH_CLOSE,
+            }
+            return cv2.morphologyEx(work.astype(np.uint8), cv_map[op], fp_u8) > 0
+
+        ops_be = "auto" if params.backend in ("auto", "skimage") else params.backend
+        ops = _resolve_ops(ops_be)
+        if ops.use_torch and params.backend != "skimage":
+            fp = _morphology_footprint(params.shape, int(params.radius), decomposed=False)
             return ops.grey_morphology(work.astype(np.float32), op, fp) > 0.5
+        fp = _morphology_footprint(
+            params.shape, int(params.radius), decomposed=(params.backend != "skimage")
+        )
         fn = {
             "erosion": morphology.erosion,
             "dilation": morphology.dilation,
@@ -1181,7 +1280,9 @@ def binary_morphology(
             segmentation.clear_border(work, buffer_size=int(params.buffer_size)), dtype=bool
         )
     if op == "convex_hull":
-        return np.asarray(morphology.convex_hull_object(work), dtype=bool)
+        if params.backend == "skimage":
+            return np.asarray(morphology.convex_hull_object(work), dtype=bool)
+        return fast_convex_hull_object(work)
     if op == "skeletonize":
         return np.asarray(morphology.skeletonize(work), dtype=bool)
     iters = int(params.max_num_iter) if int(params.max_num_iter) > 0 else None
@@ -1196,13 +1297,24 @@ class LabelMorphParams(BaseModel):
         "erode_labels",
         "clear_border",
         "relabel_sequential",
+        "find_boundaries",
+        "join_segmentations",
     ] = Field("expand_labels", description="Instance label morphological operation")
     distance: int = Field(2, ge=1, le=50, description="Expansion/erosion distance (px)")
     buffer_size: int = Field(0, ge=0, description="Border margin (px) for clear_border")
+    boundary_mode: Literal["inner", "outer", "thick"] = Field(
+        "inner", description="Boundary mode for operation='find_boundaries'"
+    )
+    connectivity: Literal[1, 2] = Field(
+        1, description="Neighborhood connectivity (1=4-connected, 2=8-connected)"
+    )
 
 
 def label_morphology(
-    labels: np.ndarray, params: LabelMorphParams | None = None
+    labels: np.ndarray,
+    params: LabelMorphParams | None = None,
+    *,
+    labels_b: np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply morphological operations to a 2D integer instance-label image."""
     params = params or LabelMorphParams()
@@ -1218,15 +1330,71 @@ def label_morphology(
     if op == "erode_labels":
         if not np.any(lbl):
             return lbl.copy()
-        boundaries = (lbl == 0) | segmentation.find_boundaries(lbl, mode="inner")
+        boundaries = (lbl == 0) | fast_find_boundaries(lbl, mode="inner", connectivity=1)
         dist = ndimage.distance_transform_edt(~boundaries)
         return np.where(dist > float(params.distance), lbl, 0).astype(lbl.dtype, copy=False)
     if op == "clear_border":
         return np.asarray(
             segmentation.clear_border(lbl, buffer_size=int(params.buffer_size)), dtype=lbl.dtype
         )
+    if op == "find_boundaries":
+        bd = fast_find_boundaries(
+            lbl, mode=params.boundary_mode, connectivity=int(params.connectivity)
+        )
+        return np.where(bd, lbl if params.boundary_mode == "inner" else 1, 0).astype(
+            lbl.dtype, copy=False
+        )
+    if op == "join_segmentations":
+        if labels_b is None:
+            raise ValueError("label_morphology(operation='join_segmentations') requires labels_b")
+        other = np.asarray(labels_b)
+        if other.shape != lbl.shape:
+            raise ValueError(f"labels_b shape {other.shape} != labels shape {lbl.shape}")
+        joined = segmentation.join_segmentations(lbl, other)
+        return np.asarray(joined, dtype=lbl.dtype)
     relabeled, _, _ = segmentation.relabel_sequential(lbl)
     return np.asarray(relabeled, dtype=lbl.dtype)
+
+
+class LabelsToMaskParams(BaseModel):
+    """Parameters of :func:`labels_to_mask`."""
+
+    include_ids: list[int] | None = Field(
+        None,
+        description="Optional whitelist of instance label IDs to keep (None = all > 0)",
+    )
+    exclude_ids: list[int] | None = Field(
+        None,
+        description="Optional blacklist of instance label IDs to exclude",
+    )
+    boundaries_only: bool = Field(
+        False,
+        description="If True, return only the 1-px inner boundaries of foreground instances",
+    )
+    connectivity: Literal[1, 2] = Field(
+        1, description="Boundary connectivity when boundaries_only=True"
+    )
+
+
+def labels_to_mask(
+    labels: np.ndarray, params: LabelsToMaskParams | None = None
+) -> np.ndarray:
+    """Convert a 2D integer instance-label image into a 2D boolean foreground mask."""
+    params = params or LabelsToMaskParams()
+    lbl = np.asarray(labels)
+    if lbl.ndim != 2:
+        raise ValueError(f"labels_to_mask expects a 2D labels image, got {lbl.shape}")
+    if params.include_ids is not None:
+        keep_ids = np.asarray(params.include_ids, dtype=lbl.dtype)
+        work = np.where(np.isin(lbl, keep_ids), lbl, 0)
+    else:
+        work = lbl
+    if params.exclude_ids:
+        drop_ids = np.asarray(params.exclude_ids, dtype=lbl.dtype)
+        work = np.where(np.isin(work, drop_ids), 0, work)
+    if params.boundaries_only:
+        return fast_find_boundaries(work, mode="inner", connectivity=int(params.connectivity))
+    return np.asarray(work > 0, dtype=bool)
 
 
 class InvertMaskParams(BaseModel):

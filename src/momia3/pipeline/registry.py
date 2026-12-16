@@ -68,6 +68,9 @@ PersistenceTier = Literal["ephemeral", "heavy", "product"]
 ChannelRole = Literal["any", "phase", "fluorescence"]
 """Expected input channel semantic role for Recipe portability."""
 
+OpTier = Literal["core", "advanced"]
+"""Progressive-disclosure UI/agent tier: ``"core"`` (default palette) vs ``"advanced"`` (on-demand/search)."""
+
 Runner = Callable[[dict[str, Any], BaseModel, "StepContext"], dict[str, Any]]
 """Engine protocol: named resolved inputs + validated params + context -> outputs."""
 
@@ -121,6 +124,7 @@ class OpSpec:
     requires_columns: tuple[str, ...] = ()
     provides_columns: tuple[str, ...] = ()
     channel_role: ChannelRole = "any"
+    tier: OpTier = "core"
 
 
 REGISTRY: dict[str, OpSpec] = {}
@@ -144,6 +148,7 @@ def register(
     requires_columns: Sequence[str] = (),
     provides_columns: Sequence[str] = (),
     channel_role: ChannelRole = "any",
+    tier: OpTier = "core",
 ) -> Callable[[Runner], Runner] | Runner:
     """Register an operation in :data:`REGISTRY`.
 
@@ -179,6 +184,7 @@ def register(
             requires_columns=tuple(requires_columns),
             provides_columns=tuple(provides_columns),
             channel_role=channel_role,
+            tier=tier,
         )
 
     if runner is not None:

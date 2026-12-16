@@ -2304,6 +2304,24 @@ def _raw_scalar_math(inputs: dict[str, Any], params: BaseModel, ctx: StepContext
     return {"image": preprocess_ops.scalar_math(inputs["image"], params)}
 
 
+@register(
+    "preprocess.deconvolve",
+    params_model=preprocess_ops.DeconvolveParams,
+    inputs={"image": "array"},
+    outputs={"image": "array"},
+    shard="frame",
+    persistence="heavy",
+    description=(
+        "2D/3D microscopy deconvolution via built-in Biggs-Andrews accelerated FFT "
+        "Richardson-Lucy (CPU/Torch) or Deconwolf ('dw') CLI with Gaussian/Airy/external PSF."
+    ),
+    func=preprocess_ops.deconvolve,
+)
+def _raw_deconvolve(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"image": preprocess_ops.deconvolve(inputs["image"], params)}
+
+
 # ---------------------------------------------------------------------------
 # raw-op registrations — segment
 # ---------------------------------------------------------------------------
@@ -2493,15 +2511,19 @@ def _raw_binary_morphology(inputs: dict[str, Any], params: BaseModel, ctx: StepC
 @register(
     "segment.label_morphology",
     params_model=segment_ops.LabelMorphParams,
-    inputs={"labels": "array"},
+    inputs={"labels": "array", "labels_b": "array?"},
     outputs={"labels": "array"},
     shard="frame",
-    description="Instance-label morphology (expand_labels, erode_labels, clear_border, relabel_sequential).",
+    description="Instance-label morphology (expand_labels, erode_labels, clear_border, relabel_sequential, find_boundaries, join_segmentations).",
     func=segment_ops.label_morphology,
 )
 def _raw_label_morphology(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
     del ctx
-    return {"labels": segment_ops.label_morphology(inputs["labels"], params)}
+    return {
+        "labels": segment_ops.label_morphology(
+            inputs["labels"], params, labels_b=inputs.get("labels_b")
+        )
+    }
 
 
 @register(
@@ -2547,6 +2569,23 @@ def _raw_combine_masks(inputs: dict[str, Any], params: BaseModel, ctx: StepConte
 def _raw_mask_to_labels(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
     del ctx
     return {"labels": segment_ops.mask_to_labels(inputs["mask"], params)}
+
+
+@register(
+    "segment.labels_to_mask",
+    params_model=segment_ops.LabelsToMaskParams,
+    inputs={"labels": "array"},
+    outputs={"mask": "array"},
+    shard="frame",
+    description=(
+        "Convert a 2D integer instance-label image into a boolean foreground mask "
+        "(labels 2 mask), with optional label ID filtering or 1-px inner boundaries."
+    ),
+    func=segment_ops.labels_to_mask,
+)
+def _raw_labels_to_mask(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"mask": segment_ops.labels_to_mask(inputs["labels"], params)}
 
 
 class PatchifyParams(BaseModel):
@@ -2795,6 +2834,24 @@ class EmptyParams(BaseModel):
 def _raw_add_features(inputs: dict[str, Any], params: EmptyParams, ctx: StepContext) -> dict[str, Any]:
     del params, ctx
     return {"cells": measure_ops.add_features(inputs["cells"], dict(inputs["features"]))}
+
+
+@register(
+    "measure.image_qc",
+    params_model=measure_ops.ImageQCParams,
+    inputs={"image": "array"},
+    outputs={"qc": "json"},
+    shard="frame",
+    tier="advanced",
+    description=(
+        "Fast frame-level focus/contrast/noise QC metrics: blur_effect (Numba 50x), "
+        "shannon_entropy (quantized), is_low_contrast, dynamic_range, and snr_est."
+    ),
+    func=measure_ops.image_qc,
+)
+def _raw_image_qc(inputs: dict[str, Any], params: BaseModel, ctx: StepContext) -> dict[str, Any]:
+    del ctx
+    return {"qc": measure_ops.image_qc(inputs["image"], params)}
 
 
 # ---------------------------------------------------------------------------

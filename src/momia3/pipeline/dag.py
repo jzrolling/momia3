@@ -130,7 +130,43 @@ _DEFAULT_OVERRIDES: dict[str, dict[str, Any]] = {
     "preprocess.vignetting_correct": {"estimate": "single_smooth"},
 }
 _TORCH_OPS = frozenset({"segment.omnipose_frame"})
-_HEAVY_OPS = frozenset({"segment.omnipose_frame"})
+_HEAVY_OPS = frozenset({"segment.omnipose_frame", "preprocess.deconvolve"})
+
+# Progressive disclosure: operators tagged as "advanced" are hidden from the
+# default DAG palette until "Show Advanced" is toggled or matched by Search.
+_ADVANCED_OPS = frozenset({
+    "preprocess.masked_gaussian",
+    "preprocess.convolve",
+    "preprocess.unsharp_mask",
+    "preprocess.dark_correct",
+    "preprocess.hot_pixel_correct",
+    "preprocess.vignetting_correct",
+    "preprocess.dual_bandpass",
+    "preprocess.wavelet_background",
+    "preprocess.image_math",
+    "preprocess.scalar_math",
+    "segment.invert_mask",
+    "segment.combine_masks",
+    "segment.compute_dist",
+    "measure.image_qc",
+    "measure.intensity_moments",
+    "measure.texture_haralick",
+    "measure.texture_lbp",
+    "characterize.midline_profile",
+    "characterize.outline_profile",
+    "characterize.demographic_maps",
+    "characterize.demographic_projection",
+    "characterize.efd_shape_space",
+    "characterize.orientation_coherence",
+    "characterize.assign_pole_age",
+    "characterize.growth_stats",
+    "localization.radial_intensity_distribution",
+    "localization.rod_coordinates",
+    "localization.rod_profile",
+    "outline.curvature_shape_descriptors",
+    "outline.fill_cells_geometry",
+    "midline.fill_cells_midline",
+})
 
 OP_GROUP_ORDER: tuple[str, ...] = (
     "Sources & Input",
@@ -151,14 +187,15 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "preprocess.gaussian_blur": ("Basic & Primary Filters", "Smoothing & Denoising", "scipy / torch"),
     "preprocess.masked_gaussian": ("Basic & Primary Filters", "Smoothing & Denoising", "scipy / torch"),
     "preprocess.median_filter": ("Basic & Primary Filters", "Smoothing & Denoising", "scipy / torch"),
-    "preprocess.denoise": ("Basic & Primary Filters", "Smoothing & Denoising", "skimage"),
+    "preprocess.denoise": ("Basic & Primary Filters", "Smoothing & Denoising", "numba / cv2 / skimage"),
+    "preprocess.deconvolve": ("Basic & Primary Filters", "Deconvolution", "momia3 / Deconwolf"),
     "preprocess.log_filter": ("Basic & Primary Filters", "Convolution & Derivatives", "scipy / torch"),
     "preprocess.multi_log": ("Basic & Primary Filters", "Convolution & Derivatives", "scipy / torch"),
     "preprocess.dog_filter": ("Basic & Primary Filters", "Convolution & Derivatives", "skimage / torch"),
-    "preprocess.edge_filter": ("Basic & Primary Filters", "Convolution & Derivatives", "skimage / torch"),
+    "preprocess.edge_filter": ("Basic & Primary Filters", "Convolution & Derivatives", "skimage / cv2 / torch"),
     "preprocess.convolve": ("Basic & Primary Filters", "Convolution & Derivatives", "scipy / torch"),
     "preprocess.unsharp_mask": ("Basic & Primary Filters", "Convolution & Derivatives", "skimage / torch"),
-    "preprocess.ridge_filter": ("Basic & Primary Filters", "Ridge & Vesselness", "skimage"),
+    "preprocess.ridge_filter": ("Basic & Primary Filters", "Ridge & Vesselness", "numba / skimage"),
     "preprocess.image_math": ("Basic & Primary Filters", "Arithmetic & Tensor Ops", "numpy / momia3"),
     "preprocess.scalar_math": ("Basic & Primary Filters", "Arithmetic & Tensor Ops", "numpy / momia3"),
     # Calibration & Illumination
@@ -171,16 +208,17 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "preprocess.dual_bandpass": ("Calibration & Illumination", "Background & Bandpass", "momia3"),
     "preprocess.wavelet_background": ("Calibration & Illumination", "Background & Bandpass", "momia2 / Starlet wavelet"),
     "preprocess.normalize": ("Calibration & Illumination", "Intensity & Contrast", "momia3"),
-    "preprocess.contrast_enhance": ("Calibration & Illumination", "Intensity & Contrast", "skimage"),
+    "preprocess.contrast_enhance": ("Calibration & Illumination", "Intensity & Contrast", "cv2 / skimage"),
     "preprocess.invert_intensity": ("Calibration & Illumination", "Intensity & Contrast", "momia3"),
     # Morphology
-    "preprocess.morph_filter": ("Morphology", "Grayscale Morphology", "skimage / torch"),
-    "segment.binary_morphology": ("Morphology", "Binary Mask Operations", "skimage"),
+    "preprocess.morph_filter": ("Morphology", "Grayscale Morphology", "cv2 / skimage / torch"),
+    "segment.binary_morphology": ("Morphology", "Binary Mask Operations", "numba / cv2 / skimage"),
     "segment.invert_mask": ("Morphology", "Binary Mask Operations", "momia3"),
     "segment.combine_masks": ("Morphology", "Binary Mask Operations", "momia3"),
-    "segment.label_morphology": ("Morphology", "Instance Label Operations", "skimage"),
+    "segment.label_morphology": ("Morphology", "Instance Label Operations", "numba / skimage"),
     "segment.cleanup_labels": ("Morphology", "Instance Label Operations", "momia3 / skimage"),
     "segment.mask_to_labels": ("Morphology", "Instance Label Operations", "skimage"),
+    "segment.labels_to_mask": ("Morphology", "Instance Label Operations", "momia3 / numba"),
     # Segmentation & Geometry
     "segment.threshold_segment": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "skimage"),
     "segment.omnipose_frame": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "omnipose / torch"),
@@ -192,6 +230,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     # Measure & Characterize
     "gui.multi_measure": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
     "measure.labels_to_cells": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
+    "measure.image_qc": ("Measure & Characterize", "Cell Tables & Multi-Channel", "numba / skimage"),
     "segment.mask_qc": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
     "measure.intensity_stats": ("Measure & Characterize", "Intensity & Texture", "momia3"),
     "measure.intensity_moments": ("Measure & Characterize", "Intensity & Texture", "momia3"),
@@ -337,6 +376,7 @@ class DagOpDescriptor:
     requires_columns: tuple[str, ...] = ()
     provides_columns: tuple[str, ...] = ()
     channel_role: Literal["any", "phase", "fluorescence"] = "any"
+    tier: Literal["core", "advanced"] = "core"
 
 
 @dataclass
@@ -480,7 +520,7 @@ def _port_kind_for_arg(arg_name: str, kind_str: str) -> PortType | None:
         return "image"
     if arg_name in ("mask", "mask_a", "mask_b", "foreground"):
         return "mask"
-    if arg_name == "labels":
+    if arg_name in ("labels", "labels_b"):
         return "labels"
     if arg_name == "outlines":
         return "outlines"
@@ -629,6 +669,7 @@ def build_dag_catalog(project_dir: str | Path | None = None) -> dict[str, DagOpD
             requires_columns=spec.requires_columns,
             provides_columns=spec.provides_columns,
             channel_role=spec.channel_role,
+            tier="advanced" if (spec.tier == "advanced" or spec.name in _ADVANCED_OPS) else "core",
         )
 
     grp_order = {name: i for i, name in enumerate(OP_GROUP_ORDER)}

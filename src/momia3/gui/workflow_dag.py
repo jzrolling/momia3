@@ -22,6 +22,7 @@ from qtpy.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QP
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -499,11 +500,22 @@ class OperatorSearchDialog(QDialog):
         root.setContentsMargins(self.tokens.space(0.9), self.tokens.space(0.9), self.tokens.space(0.9), self.tokens.space(0.9))
         root.setSpacing(self.tokens.space(0.7))
 
-        # Top instant filter bar
+        # Top instant filter bar + progressive-disclosure Advanced toggle
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(self.tokens.space(0.6))
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search by name, subgroup, or origin (gaussian, log, morphology, skimage, torch)…")
+        self.search.setPlaceholderText("Search all core + advanced operators (deconvolve, tv, otsu, cv2, skimage)…")
         self.search.textChanged.connect(self._on_search_changed)
-        root.addWidget(self.search)
+        top_bar.addWidget(self.search, 1)
+
+        self.show_advanced_cb = QCheckBox("Show Advanced")
+        self.show_advanced_cb.setChecked(False)
+        self.show_advanced_cb.setToolTip(
+            "Default view shows curated core microscopy operators. Check to browse all advanced/extended operators (Search always searches both)."
+        )
+        self.show_advanced_cb.toggled.connect(self._on_advanced_toggled)
+        top_bar.addWidget(self.show_advanced_cb)
+        root.addLayout(top_bar)
 
         # Body: left atomic-function group rail + right subgrouped operator tree
         body = QHBoxLayout()
@@ -564,9 +576,25 @@ class OperatorSearchDialog(QDialog):
         self._populate_tree()
         self.search.setFocus()
 
+    def _on_advanced_toggled(self, _checked: bool) -> None:
+        cur_grp = self._selected_group()
+        self._populate_groups()
+        if cur_grp:
+            self.select_group(cur_grp)
+        self._populate_tree()
+
+    def _visible_in_browse(self, desc: DagOpDescriptor, query: str) -> bool:
+        if not desc.available:
+            return False
+        if query:
+            return True
+        if self.show_advanced_cb.isChecked():
+            return True
+        return desc.tier == "core"
+
     def _populate_groups(self) -> None:
         self.group_list.clear()
-        avail = [d for d in self.catalog.values() if d.available]
+        avail = [d for d in self.catalog.values() if self._visible_in_browse(d, "")]
         all_item = QListWidgetItem(f"All Operators   ({len(avail)})")
         all_item.setData(Qt.UserRole, "__all__")
         self.group_list.addItem(all_item)
@@ -615,11 +643,11 @@ class OperatorSearchDialog(QDialog):
 
         subgroups: dict[tuple[str, str], list[DagOpDescriptor]] = {}
         for desc in self.catalog.values():
-            if not desc.available:
+            if not self._visible_in_browse(desc, q):
                 continue
             if grp_filter != "__all__" and desc.group != grp_filter:
                 continue
-            hay = f"{desc.op} {desc.short_name} {desc.group} {desc.subgroup} {desc.origin} {desc.description}".lower()
+            hay = f"{desc.op} {desc.short_name} {desc.group} {desc.subgroup} {desc.origin} {desc.tier} {desc.description}".lower()
             if q and q not in hay:
                 continue
             subgroups.setdefault((desc.group, desc.subgroup), []).append(desc)
@@ -639,7 +667,10 @@ class OperatorSearchDialog(QDialog):
                 icon_name, color = _CAT_ACCENTS.get(desc.category, ("op-enhance", "#63e0e0"))
                 in_str = ",".join(p.kind for p in desc.inputs) or "src"
                 out_str = ",".join(p.kind for p in desc.outputs)
-                leaf = QTreeWidgetItem([desc.short_name, f"[{desc.origin}]", f"{in_str} → {out_str}"])
+                label_name = (
+                    f"{desc.short_name}  [adv]" if desc.tier == "advanced" else desc.short_name
+                )
+                leaf = QTreeWidgetItem([label_name, f"[{desc.origin}]", f"{in_str} → {out_str}"])
                 leaf.setIcon(0, line_icon(icon_name, color, 14))
                 leaf.setData(0, Qt.UserRole, desc.op)
                 leaf.setForeground(1, QColor("#7dd3fc" if "skimage" in desc.origin or "scipy" in desc.origin or "torch" in desc.origin else "#9ca3af"))

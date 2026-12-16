@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import logging
 from itertools import combinations
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -82,16 +82,29 @@ DEMOGRAPH_SUFFIX = "_demograph"
 class PunctaParams(BaseModel):
     """Parameters of :func:`find_puncta`."""
 
+    method: Literal["log", "blob_log", "blob_dog"] = Field(
+        "log",
+        description="Spot detector: single-scale LoG ('log') or multi-scale 'blob_log' / 'blob_dog'",
+    )
     smooth_sigma: float = Field(
         0.5, ge=0.0, description="Pre-detection Gaussian smoothing sigma (px)"
     )
-    log_sigma: float = Field(1.0, gt=0, description="Laplacian-of-Gaussian sigma (px)")
+    log_sigma: float = Field(1.0, gt=0, description="Laplacian-of-Gaussian sigma (px) for method='log'")
+    min_sigma: float = Field(
+        1.0, gt=0.1, le=20.0, description="Minimum blob scale sigma (px) for blob_log/blob_dog"
+    )
+    max_sigma: float = Field(
+        4.0, gt=0.2, le=40.0, description="Maximum blob scale sigma (px) for blob_log/blob_dog"
+    )
+    num_sigma: int = Field(
+        5, ge=2, le=20, description="Number of scales for blob_log/blob_dog"
+    )
     min_distance: int = Field(1, ge=1, description="Minimum spot separation (px)")
     threshold_rel: float = Field(
-        0.1, ge=0.0, le=1.0, description="Relative LoG-response threshold"
+        0.1, ge=0.0, le=1.0, description="Relative LoG/DoG-response threshold"
     )
     threshold_abs: float | None = Field(
-        None, ge=0.0, description="Absolute LoG-response threshold (overrides rel)"
+        None, ge=0.0, description="Absolute response threshold (overrides rel)"
     )
     max_iterations: int = Field(
         2, ge=1, le=8, description="Max subpixel relaxation iterations"
@@ -1228,8 +1241,34 @@ def find_puncta(
     if span <= _EPS:
         return np.empty((0, 2), dtype=np.float64)
     smoothed = (smoothed - smoothed.min()) / span
-    log_resp = ndimage.gaussian_laplace(smoothed, sigma=params.log_sigma)
-    response = -log_resp  # bright spots -> maxima
+
+    if params.method == "blob_log":
+        from ..backend import Ops
+
+        s_min = float(params.min_sigma)
+        s_max = max(float(params.max_sigma), s_min + 0.1)
+        sigmas = np.linspace(s_min, s_max, int(params.num_sigma))
+        ops = Ops()
+        # Scale-normalized -sigma^2 * LoG response across scales, max-projected
+        stack = np.stack(
+            [
+                -(float(s) ** 2) * ops.gaussian_laplace(smoothed.astype(np.float32), sigma=float(s))
+                for s in sigmas
+            ],
+            axis=0,
+        )
+        response = np.max(stack, axis=0).astype(np.float64)
+    elif params.method == "blob_dog":
+        s_min = float(params.min_sigma)
+        s_max = max(float(params.max_sigma), s_min + 0.1)
+        sigmas = np.geomspace(s_min, s_max, int(params.num_sigma) + 1)
+        blurs = [ndimage.gaussian_filter(smoothed, sigma=float(s)) for s in sigmas]
+        diffs = [blurs[i] - blurs[i + 1] for i in range(len(blurs) - 1)]
+        response = np.max(np.stack(diffs, axis=0), axis=0)
+    else:
+        log_resp = ndimage.gaussian_laplace(smoothed, sigma=params.log_sigma)
+        response = -log_resp  # bright spots -> maxima
+
     if mask_2d is not None:
         mask = np.asarray(mask_2d) > 0
         response = np.where(mask, response, -np.inf)
