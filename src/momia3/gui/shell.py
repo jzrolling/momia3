@@ -190,6 +190,7 @@ class _ViewerPanel(_Panel):
     scene_changed = Signal(int)
     roi_requested = Signal()
     plugins_requested = Signal()
+    download_weights_requested = Signal()
 
     def __init__(self, tokens: Tokens, parent: QWidget | None = None) -> None:
         super().__init__(tokens, parent)
@@ -273,6 +274,8 @@ class _ViewerPanel(_Panel):
         menu = QMenu(self._tools_button)
         menu.addAction("ROI Manager", self.roi_requested.emit)
         menu.addAction("Plugins", self.plugins_requested.emit)
+        menu.addSeparator()
+        menu.addAction("Download Omnipose Weights…", self.download_weights_requested.emit)
         self._tools_button.setMenu(menu)
         tb.addWidget(self._tools_button)
 
@@ -928,6 +931,7 @@ class MainShell(QWidget):
         viewer.scene_changed.connect(self._on_scene_changed)
         viewer.roi_requested.connect(self.open_roi_manager)
         viewer.plugins_requested.connect(self.open_plugins)
+        viewer.download_weights_requested.connect(self.open_omnipose_weights_dialog)
         self._viewer_panel = viewer
 
         inspector = _InspectorPanel(self.tokens)
@@ -1821,6 +1825,132 @@ class MainShell(QWidget):
             except Exception:
                 pass
         super().closeEvent(event)
+
+    def open_omnipose_weights_dialog(self) -> None:
+        """Open a modal dialog to inspect and download pretrained Omnipose-Lite weights."""
+        from qtpy.QtCore import QThread
+        from qtpy.QtWidgets import QProgressBar
+
+        from momia3.models.omnipose_lite.weights import (
+            download_omnipose_weights,
+            list_omnipose_models,
+        )
+
+        class _DownloadWorker(QThread):
+            progress = Signal(int, int)
+            finished_dl = Signal(bool, str)
+
+            def __init__(self, model_name: str, parent: QWidget | None = None) -> None:
+                super().__init__(parent)
+                self._model_name = model_name
+
+            def run(self) -> None:
+                try:
+                    out = download_omnipose_weights(
+                        self._model_name,
+                        progress_cb=lambda d, t: self.progress.emit(int(d), int(t or 0)),
+                    )
+                    self.finished_dl.emit(True, str(out))
+                except Exception as exc:
+                    self.finished_dl.emit(False, str(exc))
+
+        dlg = QDialog(self)
+        dlg.setObjectName("OmniposeWeightsDialog")
+        dlg.setWindowTitle("Omnipose-Lite Pretrained Weights")
+        dlg.setMinimumWidth(self.tokens.px(480))
+        dlg.setStyleSheet(build_stylesheet(self.tokens))
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(
+            self.tokens.space(1.2), self.tokens.space(1.2), self.tokens.space(1.2), self.tokens.space(1.2)
+        )
+        lay.setSpacing(self.tokens.space(0.7))
+
+        combo = QComboBox()
+        status_lbl = QLabel("")
+        status_lbl.setProperty("role", "dim")
+        status_lbl.setWordWrap(True)
+
+        rows_ref: list[list[dict[str, Any]]] = [[]]
+
+        def _refresh() -> None:
+            cur = combo.currentText()
+            rows = list_omnipose_models()
+            rows_ref[0] = rows
+            combo.blockSignals(True)
+            combo.clear()
+            for r in rows:
+                tag = " [installed]" if r["installed"] else ""
+                combo.addItem(f"{r['model']}{tag}", r["model"])
+            for i in range(combo.count()):
+                if cur and str(combo.itemData(i)) == cur.split()[0]:
+                    combo.setCurrentIndex(i)
+                    break
+            combo.blockSignals(False)
+            _update_status()
+
+        def _update_status() -> None:
+            idx = combo.currentIndex()
+            if 0 <= idx < len(rows_ref[0]):
+                r = rows_ref[0][idx]
+                if r["installed"]:
+                    status_lbl.setText(f"✓ Installed at: {r['path']}\n{r['description']}")
+                else:
+                    status_lbl.setText(f"Not downloaded yet · {r['description']}")
+
+        combo.currentIndexChanged.connect(lambda _i: _update_status())
+        lay.addWidget(QLabel("Select pretrained Omnipose model:"))
+        lay.addWidget(combo)
+        lay.addWidget(status_lbl)
+
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setVisible(False)
+        lay.addWidget(bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        dl_btn = QPushButton("Download")
+        dl_btn.setProperty("variant", "primary")
+        btn_row.addWidget(close_btn)
+        btn_row.addWidget(dl_btn)
+        lay.addLayout(btn_row)
+
+        worker_ref: list[_DownloadWorker | None] = [None]
+
+        def _start_download() -> None:
+            model_name = str(combo.currentData() or "bact_phase_omnitorch_0")
+            dl_btn.setEnabled(False)
+            bar.setVisible(True)
+            bar.setValue(0)
+            status_lbl.setText(f"Downloading {model_name}…")
+            w = _DownloadWorker(model_name, dlg)
+
+            def _on_prog(done: int, total: int) -> None:
+                if total > 0:
+                    bar.setValue(min(100, int(done * 100 / total)))
+
+            def _on_done(ok: bool, msg: str) -> None:
+                dl_btn.setEnabled(True)
+                if ok:
+                    bar.setValue(100)
+                    _refresh()
+                    status_lbl.setText(f"✓ Downloaded to {msg}")
+                else:
+                    status_lbl.setText(f"✗ Download failed: {msg}")
+                worker_ref[0] = None
+
+            w.progress.connect(_on_prog)
+            w.finished_dl.connect(_on_done)
+            worker_ref[0] = w
+            w.start()
+
+        dl_btn.clicked.connect(_start_download)
+        _refresh()
+        dlg.exec()
 
     def open_plugins(self) -> None:
         from .plugins import PluginManagerDialog

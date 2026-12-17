@@ -1586,3 +1586,96 @@ def reconstruct(
         return np.asarray(lbl, dtype=np.int32)
 
     raise ValueError("reconstruct_instances requires at least one of dist, prob, or mask")
+
+
+# ---------------------------------------------------------------------------
+# Unified AI Segmentation Family Node (Omnipose + Probability U-Net / DINO-Omni)
+# ---------------------------------------------------------------------------
+
+
+class AISegmentParams(BaseModel):
+    """Unified parameters for :func:`ai_segment` (Omnipose & Probability U-Net/DINO-Omni)."""
+
+    backend: Literal["omnipose", "probability"] = Field(
+        "omnipose",
+        description="AI segmentation engine: 'omnipose' (bact_phase/fluor) or 'probability' (U-Net / AttResUNet / DINO-Omni .pt checkpoint)",
+    )
+    model_name: str = Field(
+        "bact_phase_omnitorch_0",
+        description="Omnipose pretrained model name or alias (used when backend='omnipose')",
+    )
+    weights_path: str | None = Field(
+        None,
+        description="Explicit checkpoint path (required for backend='probability'; optional override for 'omnipose')",
+    )
+    auto_download: bool = Field(
+        True,
+        description="Automatically download missing Omnipose weights into ~/.cellpose/models",
+    )
+    device: str | None = Field(
+        None, description="Torch device ('cuda', 'mps', 'cpu'); None auto-selects best available"
+    )
+    half: bool = Field(True, description="Use CUDA bf16 autocast when available")
+    rescale: float = Field(1.0, gt=0.0, description="Omnipose input rescale factor")
+    mask_threshold: float = Field(
+        0.0, description="Foreground threshold (Omnipose distance cutoff; or prob threshold when > 0)"
+    )
+    prob_threshold: float = Field(
+        0.5, ge=0.0, le=1.0, description="Cell probability cutoff when backend='probability'"
+    )
+    flow_threshold: float = Field(0.0, ge=0.0, description="Omnipose flow error QC threshold (0 disables)")
+    min_size: int = Field(15, ge=0, description="Minimum instance size (px)")
+    max_size: int | None = Field(None, ge=1, description="Maximum instance size (px)")
+    hole_size: int = Field(3, ge=0, description="Fill interior holes up to this size (px)")
+
+
+def ai_segment(
+    image: np.ndarray, params: AISegmentParams | None = None
+) -> np.ndarray:
+    """Run unified AI instance segmentation (Omnipose or Probability U-Net/DINO-Omni).
+
+    Torch and model backbones are imported lazily so ``momia3.ops.segment`` stays
+    strictly torch-free until invoked.
+    """
+    params = params or AISegmentParams()
+    arr = np.asarray(image, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"ai_segment expects a 2D image, got {arr.shape}")
+
+    if params.backend == "probability":
+        if not params.weights_path:
+            raise ValueError(
+                "ai_segment(backend='probability') requires weights_path pointing to a .pt checkpoint"
+            )
+        from ..models.probability.inference import ProbabilitySegmenter
+
+        seg = ProbabilitySegmenter(
+            checkpoint=params.weights_path,
+            params=ProbToLabelsParams(
+                cell_threshold=float(params.prob_threshold),
+                min_size=int(params.min_size),
+                max_size=params.max_size,
+                hole_size=int(params.hole_size),
+            ),
+            device=params.device,
+            bf16=bool(params.half),
+        )
+        return np.asarray(seg.predict_labels(arr), dtype=np.int32)
+
+    from ..models.omnipose_lite.segmenter import OmniposeSegmenter
+
+    omni_params = OmniposeParams(
+        weights_path=params.weights_path,
+        model_name=params.model_name,
+        auto_download=params.auto_download,
+        device=params.device,
+        half=params.half,
+        rescale=params.rescale,
+        mask_threshold=params.mask_threshold,
+        flow_threshold=params.flow_threshold,
+        min_size=params.min_size,
+        max_size=params.max_size,
+        hole_size=params.hole_size,
+    )
+    res = OmniposeSegmenter(omni_params).predict(arr)
+    return np.asarray(res.labels, dtype=np.int32)

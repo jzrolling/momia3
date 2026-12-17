@@ -34,8 +34,10 @@ from momia3 import keys as _keys
 from momia3 import schema as _schema
 from momia3.ops import basic_correction as basic_ops
 from momia3.ops import characterize as characterize_ops
+from momia3.ops import fish as fish_ops
 from momia3.ops import measure as measure_ops
 from momia3.ops import midline as midline_ops
+from momia3.ops import multichannel as multichannel_ops
 from momia3.ops import outline as outline_ops
 from momia3.ops import preprocess as preprocess_ops
 from momia3.ops import segment as segment_ops
@@ -4201,3 +4203,127 @@ def _raw_render_plots(
         dpi=params.dpi,
     )
     return {"saved_plots": saved}
+
+
+# ---------------------------------------------------------------------------
+# Multi-channel calibration (PICASSO & global drift), FISH ops, unified AI segment
+# ---------------------------------------------------------------------------
+
+
+@register(
+    "calibrate.picasso",
+    params_model=multichannel_ops.PicassoParams,
+    inputs={"images": "array", "mask": "array?"},
+    outputs={"images": "array", "matrix": "array"},
+    shard="frame",
+    tier="advanced",
+    channel_role="fluorescence",
+    description=(
+        "Masked PICASSO blind spectral unmixing: fits a (C, C) unmixing matrix via "
+        "mutual-information/correlation minimization and unmixes multi-channel fluorescence."
+    ),
+    func=multichannel_ops.masked_mosaic_picasso,
+)
+def _raw_calibrate_picasso(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    unmixed, mat = multichannel_ops.masked_mosaic_picasso(
+        inputs["images"], mask=inputs.get("mask"), params=params
+    )
+    return {"images": unmixed, "matrix": mat}
+
+
+@register(
+    "calibrate.drift_corr_global",
+    params_model=multichannel_ops.GlobalDriftParams,
+    inputs={"channels": "array"},
+    outputs={"channels": "array", "shifts": "json"},
+    shard="frame",
+    tier="advanced",
+    description=(
+        "Globally consistent multi-channel registration (chromatic/filter-wheel shift) "
+        "via all-pairs phase cross-correlation and confidence-weighted least squares."
+    ),
+    func=multichannel_ops.drift_corr_global,
+)
+def _raw_drift_corr_global(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    aligned, shifts = multichannel_ops.drift_corr_global(inputs["channels"], params=params)
+    return {"channels": aligned, "shifts": _jsonable(shifts)}
+
+
+@register(
+    "characterize.spot_vs_donut",
+    params_model=fish_ops.SpotDonutParams,
+    inputs={"image": "array", "spots": "array", "labels": "array?"},
+    outputs={"spots_table": "table"},
+    shard="frame",
+    tier="core",
+    channel_role="fluorescence",
+    description=(
+        "Spot-vs-Donut local aperture photometry for FISH/puncta: computes inner spot "
+        "signal, concentric donut background, local SNR, ratio, and QC pass flag."
+    ),
+    func=fish_ops.spot_vs_donut,
+)
+def _raw_spot_vs_donut(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    tbl = fish_ops.spot_vs_donut(
+        inputs["image"],
+        inputs["spots"],
+        labels=inputs.get("labels"),
+        params=params,
+    )
+    return {"spots_table": tbl}
+
+
+@register(
+    "characterize.decode_barcodes",
+    params_model=fish_ops.BarcodeDecodeParams,
+    inputs={"spot_intensities": "array", "codebook": "json"},
+    outputs={"barcodes": "table"},
+    shard="frame",
+    tier="advanced",
+    channel_role="fluorescence",
+    description=(
+        "Hungarian/cosine FISH barcode decoding against a multi-round codebook with "
+        "second-best margin QC."
+    ),
+    func=fish_ops.decode_barcodes_hungarian,
+)
+def _raw_decode_barcodes(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    tbl = fish_ops.decode_barcodes_hungarian(
+        inputs["spot_intensities"],
+        inputs["codebook"],
+        params=params,
+    )
+    return {"barcodes": tbl}
+
+
+@register(
+    "segment.ai_segment",
+    params_model=segment_ops.AISegmentParams,
+    inputs={"image": "array"},
+    outputs={"labels": "array"},
+    shard="frame",
+    tier="core",
+    persistence="heavy",
+    description=(
+        "Unified AI instance segmentation family node supporting Omnipose-Lite "
+        "(auto-downloading bact_phase/fluor weights) and Probability U-Net / AttResUNet / DINO-Omni."
+    ),
+    func=segment_ops.ai_segment,
+)
+def _raw_ai_segment(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {"labels": segment_ops.ai_segment(inputs["image"], params)}

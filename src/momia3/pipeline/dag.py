@@ -129,8 +129,8 @@ _GEOMETRY_PROFILE_OPS = frozenset({
 _DEFAULT_OVERRIDES: dict[str, dict[str, Any]] = {
     "preprocess.vignetting_correct": {"estimate": "single_smooth"},
 }
-_TORCH_OPS = frozenset({"segment.omnipose_frame"})
-_HEAVY_OPS = frozenset({"segment.omnipose_frame", "preprocess.deconvolve"})
+_TORCH_OPS = frozenset({"segment.omnipose_frame", "segment.ai_segment"})
+_HEAVY_OPS = frozenset({"segment.omnipose_frame", "segment.ai_segment", "preprocess.deconvolve"})
 
 # Progressive disclosure: operators tagged as "advanced" are hidden from the
 # default DAG palette until "Show Advanced" is toggled or matched by Search.
@@ -221,6 +221,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "segment.labels_to_mask": ("Morphology", "Instance Label Operations", "momia3 / numba"),
     # Segmentation & Geometry
     "segment.threshold_segment": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "skimage"),
+    "segment.ai_segment": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "omnipose / unet / torch"),
     "segment.omnipose_frame": ("Segmentation & Geometry", "Thresholding & AI Segmentation", "omnipose / torch"),
     "segment.declump": ("Segmentation & Geometry", "Distance & Instance Splitting", "momia3 / skimage"),
     "segment.reconstruct": ("Segmentation & Geometry", "Distance & Instance Splitting", "momia3 / CPU"),
@@ -237,6 +238,8 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "measure.texture_haralick": ("Measure & Characterize", "Intensity & Texture", "momia3"),
     "measure.texture_lbp": ("Measure & Characterize", "Intensity & Texture", "skimage"),
     "characterize.find_puncta": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3 / skimage"),
+    "characterize.spot_vs_donut": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3 / FISH"),
+    "characterize.decode_barcodes": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3 / Hungarian"),
     "characterize.midline_profile": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3"),
     "characterize.outline_profile": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3"),
     "characterize.demographic_maps": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3"),
@@ -526,6 +529,8 @@ def _port_kind_for_arg(arg_name: str, kind_str: str) -> PortType | None:
         return "outlines"
     if arg_name == "midlines":
         return "midlines"
+    if arg_name in ("spots", "puncta", "points"):
+        return "points"
     if arg_name == "cells":
         return "table"
     if base == "table" or base.startswith("table:"):
