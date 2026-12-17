@@ -1,7 +1,7 @@
 # `momia3` Development TODO & Roadmap
 
-> Last updated: 2026-12-03
-> Context: Post-`momia3.Project` core + GUI `ProjectSidebar` integration.
+> Last updated: 2026-12-16
+> Context: Post-`momia3.Project`, Track B analytics, accelerated ops + progressive-disclosure UI tiers.
 
 ---
 
@@ -55,13 +55,21 @@
   - [x] Replace legacy `InShaDe` with vectorized multi-scale signed curvature spectrum (`characterize.curvature_shape_space` / `outline.curvature_shape_descriptors`) + contour geometry (`contour_roughness`, `bending_energy`, `mirror_symmetry`).
   - [x] **Inference/Reconstruction Split + Multi-Layer Labels + Two-Gate QC + A/B Cell Editor**: `segment.omnipose` `save_mode='fields'|'both'` (`int16 + scale` under `fov_N/fields/`) + CPU `segment.reconstruct` / `segment.reconstruct_store`; named `label_layers/<name>` with `manual_fix` isolation; CellProfiler-style `OpSpec` contracts (`persistence`, `requires_columns`, `provides_columns`, `channel_role`); `segmentation_gate` & `lineage_gate`; O(1) `label_edit` + `ROIVispyOverlay` selective contour projection.
   - [x] **GEMATRIA / `RodFrame` Standard Cell Coordinate Tensors + Track B Analytics + One-Click Static Plots**: Persisted `(N_cells, L, D)` tensors (`derived.zarr/fov_N/tensors/rod.<ch>`), `analytics.length_binned_localization` (Wilson 95% CI), `analytics.gematria_nmf`, `analytics.lineage_conservation`, `analytics.embed_pca_umap` (PCA + optional UMAP), `PLOT_REGISTRY` + `analytics.render_plots`, and GUI `ResultsPanel` checklist one-click export.
+  - [x] **Accelerated Ops (`_fast_kernels`) + Family Consolidation + `core/advanced` UI Tiers**: Numba/FFT/optional-`cv2` accelerators for `convex_hull_object` (210×), `blur_effect` (51×), `find_boundaries` (43×), `denoise_tv` (10–15×), `threshold_li` (5.6×), `denoise_bilateral` (5.3×), `ridge_filter` (4.7×), `grey_morphology` (`decomposition="sequence"`, 3.5×); consolidated `threshold_segment` (13 methods), `denoise`, `edge_filter` (`canny`), `label_morphology`, `find_puncta` (`blob_log`/`blob_dog`); added `preprocess.deconvolve` (Biggs-Andrews FFT RL + Deconwolf `dw` CLI bridge), `segment.labels_to_mask`, `measure.image_qc`; `OpSpec.tier` (`core`/`advanced`) progressive disclosure in GUI DAG browser & MCP `search_ops`.
   - Add **Spot-vs-Donut** local photometry + Hungarian barcode decoding for FISH / puncta workflows.
 - [ ] **Non-Image Tabular Analytics (built on `Project.scan_cells(with_fov_meta=True)`)**:
   - QC & outlier filtering (`remove_outliers_batch`), well/condition aggregation (`MEAN/MEDIAN/IQR/CV/SKEW`), batch normalization (`pycombat` / DMSO Robust MAD Z-score), manifold embedding & clustering (`PCA/UMAP/PaCMAP/HDBSCAN`), dose-trajectory `DTW`, and effect-size ranking (`Cohen's d`, `Cliff's delta`, Mann-Whitney U).
 
 ---
 
-## P4 — Agent-Native GUI & Microscope Tile-Scan Co-Adaptation
+## P4 — Agent-Native GUI, Harness Engineering & Microscope Tile-Scan Co-Adaptation
+- [ ] **Embedded Agent Harness Engineering (`momia3.agent.harness` / `context` / `tools`)**:
+  - **Transactional Edit-Evaluate-Rollback Loop**: Inject automatic Before/After QC Delta (`n_objects`, `clumps`, `fg_fraction`, `maskqc.segmentation_gate`) into `run_and_evaluate`; maintain a `best_checkpoint` DAG snapshot in `AgentSession` with regression warnings and one-click rollback when an edit degrades QC or hits `max_turns`.
+  - **Context Compression & Loop Guard**: Fold stale historical tool JSON payloads into 1-line summaries plus a rolling `Tried-Params` table; add duplicate `(tool_name, args)` and consecutive validation-error circuit breakers with targeted self-healing prompts.
+  - **On-Demand Vision & Provider Resilience**: Attach high-res ROI snapshots only on initial diagnosis or post-mutation visual change (skip redundant images on pure param tweaks/queries); add malformed tool-call JSON repair and text-only fallback for non-VLM models.
+  - **Multi-ROI Cross-Check Gate**: Add `verify_multi_roi=True` to `run_and_evaluate` (and pre-compile gate) sampling 2–3 representative regions (sparse/dense/edge or multi-FOV) with `measure.image_qc` + `segmentation_gate` to prevent single-ROI overfitting.
+  - **Domain-Split Toolsets**: Keep `image_dag` lean; add on-demand `analytics` toolset (Track B PCA/UMAP/localization/plots) and confirmation-gated `submit_batch_job` / `check_job_status` tools wrapping `controller.submit_job`.
+  - **Offline Deterministic Eval Harness (`benchmarks/agent_eval/`)**: 6–8 reproducible microscopy failure scenarios (inverted polarity, unsplit clumps, upstream over-blur root-cause, broken DAG template, multi-channel puncta wiring, defocused/low-contrast frame) with JSONL trace replay and automated metrics (`Two-Gate PASS rate`, `Avg Turns`, `Tool Error Rate`, `Token/Latency`).
 - [ ] **Constrained In-App Agent + `GuiActionController` + MCP Bridge**:
   - Let students describe their organism/assay -> Agent inspects `Project.summary()`, proposes a recipe/parameter preset, runs live ROI/FOV verification in GUI, optionally synthesizes a project-local `external/plugin`, and compiles a deterministic `pipeline.json` for offline batch execution.
   - Optional MCP server wrapping `registry.to_mcp()` + `Project` inspection tools.

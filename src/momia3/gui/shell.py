@@ -137,6 +137,7 @@ class _DagPopoutWindow(QDialog):
 class _ViewerPanel(_Panel):
     magic_wand_toggled = Signal(bool)
     workflow_mode_toggled = Signal(bool)
+    reset_view_requested = Signal()
     scene_changed = Signal(int)
     roi_requested = Signal()
     plugins_requested = Signal()
@@ -177,6 +178,18 @@ class _ViewerPanel(_Panel):
         self._stage_map_button.toggled.connect(self._toggle_stage_map)
         tb.addWidget(self._stage_map_button)
         tb.addStretch(1)
+
+        self._center_button = QPushButton("Center")
+        self._center_button.setObjectName("CenterViewButton")
+        self._center_button.setProperty("variant", "ghost")
+        self._center_button.setFocusPolicy(Qt.NoFocus)
+        self._center_button.setAutoDefault(False)
+        self._center_button.setDefault(False)
+        self._center_button.setIcon(line_icon("center"))
+        self._center_button.setIconSize(QSize(15, 15))
+        self._center_button.setToolTip("Center & fit main image in viewport (R / Cmd+0)")
+        self._center_button.clicked.connect(self.reset_view_requested.emit)
+        tb.addWidget(self._center_button)
 
         self._magic_button = QPushButton("Magic Wand")
         self._magic_button.setObjectName("MagicWandToggle")
@@ -717,6 +730,7 @@ class MainShell(QWidget):
         viewer = _ViewerPanel(self.tokens)
         viewer.magic_wand_toggled.connect(self._on_magic_wand_toggled)
         viewer.workflow_mode_toggled.connect(self.set_workflow_mode)
+        viewer.reset_view_requested.connect(self.reset_main_view)
         viewer.scene_changed.connect(self._on_scene_changed)
         viewer.roi_requested.connect(self.open_roi_manager)
         viewer.plugins_requested.connect(self.open_plugins)
@@ -1054,29 +1068,50 @@ class MainShell(QWidget):
             additive = bool(mods & Qt.ShiftModifier)
             self.pick_cell_at(y, x, additive=additive)
 
-    def keyPressEvent(self, event: Any) -> None:
-        if self._cell_edit_mode:
-            from qtpy.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
+    def reset_main_view(self) -> bool:
+        """Center and fit the main napari image viewport."""
+        hv = getattr(self._viewer_panel, "_hyperview", None)
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        if viewer is None or not hasattr(viewer, "reset_view"):
+            return False
+        try:
+            viewer.reset_view(margin=0.05)
+        except TypeError:
+            viewer.reset_view()
+        return True
 
-            focus = QApplication.focusWidget()
-            if not isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
-                key = event.key()
-                if key in (Qt.Key_Delete, Qt.Key_Backspace):
-                    if self.delete_selected_cells():
-                        event.accept()
-                        return
-                elif key == Qt.Key_M:
-                    if self.merge_selected_cells() is not None:
-                        event.accept()
-                        return
-                elif key == Qt.Key_S and event.modifiers() == Qt.NoModifier:
-                    self.start_cell_split_mode()
+    def keyPressEvent(self, event: Any) -> None:
+        from qtpy.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
+
+        focus = QApplication.focusWidget()
+        in_text_input = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
+        if not in_text_input:
+            key = event.key()
+            mods = event.modifiers()
+            if (key == Qt.Key_R and mods == Qt.NoModifier) or (
+                key == Qt.Key_0 and bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
+            ):
+                if self.reset_main_view():
                     event.accept()
                     return
-                elif key == Qt.Key_Escape:
-                    self.clear_cell_selection()
+        if self._cell_edit_mode and not in_text_input:
+            key = event.key()
+            if key in (Qt.Key_Delete, Qt.Key_Backspace):
+                if self.delete_selected_cells():
                     event.accept()
                     return
+            elif key == Qt.Key_M:
+                if self.merge_selected_cells() is not None:
+                    event.accept()
+                    return
+            elif key == Qt.Key_S and event.modifiers() == Qt.NoModifier:
+                self.start_cell_split_mode()
+                event.accept()
+                return
+            elif key == Qt.Key_Escape:
+                self.clear_cell_selection()
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _notify(self, _message: str) -> None:

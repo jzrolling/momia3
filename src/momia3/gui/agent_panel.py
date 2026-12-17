@@ -17,6 +17,7 @@ from typing import Any, Callable
 from qtpy.QtCore import QSize, QThread, Qt, Signal
 from qtpy.QtGui import QPixmap, QTextCursor
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -24,6 +25,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTextEdit,
@@ -36,9 +38,14 @@ from momia3.agent.harness import AgentEvent, AgentSession, CancelToken
 from momia3.agent.providers import (
     AgentProfile,
     LLMBackend,
+    api_key_source,
     build_backend,
     load_agent_profiles,
+    looks_like_api_key,
     save_agent_profiles,
+    set_session_api_key,
+    store_keychain_api_key,
+    test_profile_connection,
 )
 
 from .icons import line_icon
@@ -126,8 +133,23 @@ class AgentProfileDialog(QDialog):
         self.base_url_edit = QLineEdit()
         self.model_edit = QLineEdit()
         self.key_env_edit = QLineEdit()
+        self.key_env_edit.setPlaceholderText("e.g. DEEPSEEK_API_KEY (env var name only)")
+        self.key_env_edit.textChanged.connect(self._refresh_key_status)
+
+        self.secret_edit = QLineEdit()
+        self.secret_edit.setEchoMode(QLineEdit.Password)
+        self.secret_edit.setPlaceholderText("Optional: paste key here (masked; never written to JSON)")
+
+        self.keychain_cb = QCheckBox("Save key to macOS Keychain (unchecked = session RAM only)")
+        self.keychain_cb.setChecked(False)
+
+        self.key_status_lbl = QLabel("")
+        self.key_status_lbl.setProperty("role", "dim")
+
         self.pack_combo = QComboBox()
         self.pack_combo.addItems(["grid", "auto", "separate"])
+        self.thinking_combo = QComboBox()
+        self.thinking_combo.addItems(["auto", "enabled", "disabled"])
         self.turns_spin = QSpinBox()
         self.turns_spin.setRange(1, 16)
 
@@ -135,16 +157,31 @@ class AgentProfileDialog(QDialog):
         form.addRow("Base URL", self.base_url_edit)
         form.addRow("Model", self.model_edit)
         form.addRow("API Key Env Var", self.key_env_edit)
+        form.addRow("API Key (Masked)", self.secret_edit)
+        form.addRow("", self.keychain_cb)
+        form.addRow("Key Status", self.key_status_lbl)
         form.addRow("Vision Pack", self.pack_combo)
+        form.addRow("Thinking Mode", self.thinking_combo)
         form.addRow("Max Turns", self.turns_spin)
         root.addLayout(form)
 
-        note = QLabel("Keys are read from environment variables only (never stored in Project files).")
+        note = QLabel(
+            "Security: raw API keys are NEVER written to agent_profiles.json or Project files. "
+            "Use an environment variable, session-only memory, or macOS Keychain."
+        )
         note.setProperty("role", "dim")
         note.setWordWrap(True)
         root.addWidget(note)
 
+        self.test_status_lbl = QLabel("")
+        self.test_status_lbl.setProperty("role", "dim")
+        self.test_status_lbl.setWordWrap(True)
+        root.addWidget(self.test_status_lbl)
+
         btns = QHBoxLayout()
+        self.test_btn = QPushButton("Test Connection")
+        self.test_btn.clicked.connect(self._test_connection)
+        btns.addWidget(self.test_btn)
         btns.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -157,36 +194,94 @@ class AgentProfileDialog(QDialog):
 
         self._load_fields(self._active)
 
+    def _refresh_key_status(self) -> None:
+        env_name = self.key_env_edit.text().strip()
+        if not env_name:
+            self.key_status_lbl.setText("No key required (local endpoint)")
+            return
+        if looks_like_api_key(env_name):
+            self.key_status_lbl.setText("⚠ Looks like a raw API key — move it to 'API Key (Masked)' below!")
+            return
+        src = api_key_source(env_name)
+        labels = {
+            "session": f"Loaded from session RAM ({env_name})",
+            "env": f"Loaded from environment variable ({env_name})",
+            "keychain": f"Loaded from macOS Keychain ({env_name})",
+            "missing": f"Not set ({env_name}) — set env var or enter in masked field above",
+        }
+        self.key_status_lbl.setText(labels[src])
+
     def _load_fields(self, idx: int) -> None:
         p = self._profiles[idx]
         self.provider_combo.setCurrentText(p.provider)
         self.base_url_edit.setText(p.base_url)
         self.model_edit.setText(p.model)
         self.key_env_edit.setText(p.api_key_env)
+        self.secret_edit.clear()
         self.pack_combo.setCurrentText(p.vision_pack_mode)
+        self.thinking_combo.setCurrentText(getattr(p, "thinking_mode", "auto"))
         self.turns_spin.setValue(int(p.max_turns))
+        self.test_status_lbl.setText("")
+        self._refresh_key_status()
 
-    def _commit_current(self) -> None:
+    def _commit_current(self) -> bool:
         p = self._profiles[self._active]
+        env_name = self.key_env_edit.text().strip()
+        if env_name and looks_like_api_key(env_name):
+            QMessageBox.warning(
+                self,
+                "Raw API Key Blocked",
+                "The 'API Key Env Var' field must only contain an environment variable name "
+                "(e.g. DEEPSEEK_API_KEY), never a raw secret key.\n\n"
+                "Please paste your API key into the masked 'API Key (Masked)' box instead.",
+            )
+            return False
         p.provider = self.provider_combo.currentText()  # type: ignore[assignment]
         p.base_url = self.base_url_edit.text().strip()
         p.model = self.model_edit.text().strip()
-        p.api_key_env = self.key_env_edit.text().strip()
+        p.api_key_env = env_name
         p.vision_pack_mode = self.pack_combo.currentText()  # type: ignore[assignment]
+        p.thinking_mode = self.thinking_combo.currentText()  # type: ignore[assignment]
         p.max_turns = int(self.turns_spin.value())
+
+        raw_secret = self.secret_edit.text().strip()
+        if raw_secret and env_name:
+            set_session_api_key(env_name, raw_secret)
+            if self.keychain_cb.isChecked():
+                store_keychain_api_key(env_name, raw_secret)
+            self.secret_edit.clear()
+            self._refresh_key_status()
+        return True
+
+    def _test_connection(self) -> None:
+        if not self._commit_current():
+            return
+        self.test_status_lbl.setText("Testing connection…")
+        self.test_btn.setEnabled(False)
+        try:
+            ok, msg = test_profile_connection(self._profiles[self._active])
+            self.test_status_lbl.setText(("✓ " if ok else "✗ ") + msg)
+        finally:
+            self.test_btn.setEnabled(True)
 
     def _on_select(self, idx: int) -> None:
         if 0 <= idx < len(self._profiles):
-            self._commit_current()
+            if not self._commit_current():
+                self.profile_combo.blockSignals(True)
+                self.profile_combo.setCurrentIndex(self._active)
+                self.profile_combo.blockSignals(False)
+                return
             self._active = idx
             self._load_fields(idx)
 
     def _save(self) -> None:
-        self._commit_current()
+        if not self._commit_current():
+            return
         try:
             save_agent_profiles(self._profiles)
-        except Exception:
-            pass
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Blocked", str(exc))
+            return
         self.profiles_updated.emit(self._profiles, self._active)
         self.accept()
 

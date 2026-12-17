@@ -19,7 +19,7 @@ from typing import Any, Iterator, Literal, Sequence
 
 from momia3.agent.context import prune_conversation_images
 from momia3.agent.controller import AgentController
-from momia3.agent.providers import AgentProfile, LLMBackend, ProviderToolCall
+from momia3.agent.providers import AgentProfile, LLMBackend, ProviderToolCall, redact_secrets
 from momia3.agent.snapshots import VisionAttachment
 from momia3.agent.tools import dispatch_tool, to_openai_tools
 
@@ -203,6 +203,7 @@ class AgentSession:
             )
 
             text_parts: list[str] = []
+            reasoning_parts: list[str] = []
             tool_calls: list[ProviderToolCall] = []
 
             try:
@@ -211,17 +212,22 @@ class AgentSession:
                         yield AgentEvent(kind="status", text="Cancelled by user.")
                         yield AgentEvent(kind="done", text="")
                         return
+                    if chunk.reasoning_delta:
+                        reasoning_parts.append(chunk.reasoning_delta)
                     if chunk.text_delta:
                         text_parts.append(chunk.text_delta)
                         yield AgentEvent(kind="text_delta", text=chunk.text_delta)
                     if chunk.tool_calls:
                         tool_calls.extend(chunk.tool_calls)
             except Exception as exc:
-                yield AgentEvent(kind="error", text=str(exc))
+                yield AgentEvent(kind="error", text=redact_secrets(str(exc)))
                 return
 
             full_text = "".join(text_parts)
+            full_reasoning = "".join(reasoning_parts)
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": full_text}
+            if full_reasoning:
+                assistant_msg["reasoning_content"] = full_reasoning
             if tool_calls:
                 assistant_msg["tool_calls"] = [
                     {

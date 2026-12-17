@@ -223,6 +223,17 @@ def line_icon(kind: str, color: str = ICON_COLOR, size: int = ICON_SIZE) -> QIco
         painter.drawRoundedRect(QRectF(9.0, 2.6, 4.8, 4.8), 1.0, 1.0)
         painter.drawRoundedRect(QRectF(2.2, 8.6, 4.8, 4.8), 1.0, 1.0)
         painter.drawRoundedRect(QRectF(9.0, 8.6, 4.8, 4.8), 1.0, 1.0)
+    elif kind == "center":
+        # Viewfinder brackets + center dot (fit & center viewport)
+        painter.drawLine(QLineF(2.5, 5.5, 2.5, 2.5))
+        painter.drawLine(QLineF(2.5, 2.5, 5.5, 2.5))
+        painter.drawLine(QLineF(10.5, 2.5, 13.5, 2.5))
+        painter.drawLine(QLineF(13.5, 2.5, 13.5, 5.5))
+        painter.drawLine(QLineF(2.5, 10.5, 2.5, 13.5))
+        painter.drawLine(QLineF(2.5, 13.5, 5.5, 13.5))
+        painter.drawLine(QLineF(10.5, 13.5, 13.5, 13.5))
+        painter.drawLine(QLineF(13.5, 13.5, 13.5, 10.5))
+        painter.drawEllipse(QRectF(6.6, 6.6, 2.8, 2.8))
     else:  # image
         painter.drawRoundedRect(2, 3, 12, 10, 2, 2)
         painter.drawEllipse(5, 5, 2, 2)
