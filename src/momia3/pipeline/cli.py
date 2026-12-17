@@ -46,6 +46,66 @@ project_app = typer.Typer(
 )
 app.add_typer(project_app, name="project")
 
+models_app = typer.Typer(
+    name="models",
+    help="List and download pretrained segmentation weights (Omnipose-Lite).",
+    no_args_is_help=True,
+    add_completion=False,
+)
+app.add_typer(models_app, name="models")
+
+
+@models_app.command("list")
+def models_list_cmd() -> None:
+    """List known Omnipose pretrained models and their local cache status."""
+    from momia3.models.omnipose_lite.weights import list_omnipose_models
+
+    for row in list_omnipose_models():
+        status = f"installed ({row['path']})" if row["installed"] else "not downloaded"
+        typer.echo(f"{row['model']:26s}  [{status}]  {row['description']}")
+
+
+@models_app.command("download")
+def models_download_cmd(
+    model: str = typer.Argument(
+        "bact_phase_omnitorch_0",
+        help="Model name or alias (e.g. bact_phase_omnitorch_0, bact_phase_omni, bact_fluor_omni).",
+    ),
+    dest: Path | None = typer.Option(
+        None, "--dest", "-d", help="Destination directory (default: ~/.cellpose/models)."
+    ),
+    url: str | None = typer.Option(
+        None, "--url", help="Optional explicit mirror URL override."
+    ),
+    force: bool = typer.Option(
+        False, "--force", "-f", help="Re-download even if weights already exist."
+    ),
+) -> None:
+    """Download pretrained Omnipose weights atomically with mirror fallback."""
+    from momia3.models.omnipose_lite.weights import download_omnipose_weights
+
+    last_pct = [-1]
+
+    def _progress(done: int, total: int | None) -> None:
+        if total and total > 0:
+            pct = int(done * 100 / total)
+            if pct >= last_pct[0] + 10 or pct == 100:
+                last_pct[0] = pct
+                typer.echo(f"  {pct:3d}% ({done / 1_048_576:.1f} / {total / 1_048_576:.1f} MB)")
+
+    try:
+        out = download_omnipose_weights(
+            model,
+            dest_dir=dest,
+            urls=[url] if url else None,
+            force=force,
+            progress_cb=_progress,
+        )
+        typer.secho(f"Ready: {out}", fg=typer.colors.GREEN)
+    except Exception as exc:
+        typer.secho(f"Download failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
 
 @app.command("gui")
 def gui_cmd(

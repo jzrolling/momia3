@@ -233,7 +233,15 @@ class OmniposeParams(BaseModel):
     weights_path: str | None = Field(
         None,
         description="Omnipose checkpoint; None resolves MOMIA3_OMNIPOSE_WEIGHTS "
-        "or ~/.cellpose/models/bact_phase_omnitorch_0",
+        "or ~/.cellpose/models/<model_name>",
+    )
+    model_name: str = Field(
+        "bact_phase_omnitorch_0",
+        description="Omnipose pretrained model name or alias (e.g. bact_phase_omnitorch_0, bact_fluor_omnitorch_0)",
+    )
+    auto_download: bool = Field(
+        True,
+        description="Automatically download missing Omnipose weights into ~/.cellpose/models",
     )
     device: str | None = Field(
         None, description="torch device (cuda/mps/cpu); None picks the best available"

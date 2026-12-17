@@ -12,10 +12,11 @@ Features:
 from __future__ import annotations
 
 import base64
+import html
 from typing import Any, Callable
 
-from qtpy.QtCore import QSize, QThread, Qt, Signal
-from qtpy.QtGui import QPixmap, QTextCursor
+from qtpy.QtCore import QSize, QThread, QTimer, Qt, Signal
+from qtpy.QtGui import QColor, QPixmap, QTextCursor
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -34,6 +35,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from momia3.agent.formatting import format_tool_call_summary, render_markdown_html
 from momia3.agent.harness import AgentEvent, AgentSession, CancelToken
 from momia3.agent.providers import (
     AgentProfile,
@@ -52,6 +54,29 @@ from .icons import line_icon
 from .theme import Tokens, build_stylesheet
 
 __all__ = ["AgentCopilotPanel", "AgentProfileDialog"]
+
+
+class _MultilingualPromptEdit(QLineEdit):
+    """Single-line prompt input with clean CJK/IME composition handling."""
+
+    submit_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_InputMethodEnabled, True)
+        self._ime_composing = False
+
+    def inputMethodEvent(self, event: Any) -> None:
+        self._ime_composing = bool(event.preeditString())
+        super().inputMethodEvent(event)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not self._ime_composing:
+            if not (event.modifiers() & Qt.ShiftModifier):
+                self.submit_requested.emit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 class _AgentTurnWorker(QThread):
@@ -311,6 +336,12 @@ class AgentCopilotPanel(QFrame):
         self._focus_node_id: str | None = None
         self._collapsed = False
         self._streaming_line_open = False
+        self._chat_blocks: list[str] = []
+        self._stream_buffer: str = ""
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(50)
+        self._render_timer.timeout.connect(self._render_transcript)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(tokens.space(0.6), tokens.space(0.5), tokens.space(0.6), tokens.space(0.5))
@@ -407,20 +438,21 @@ class AgentCopilotPanel(QFrame):
         self.preview_label.setMaximumHeight(tokens.px(110))
         body_lay.addWidget(self.preview_label)
 
-        # Transcript output
+        # Transcript output (rich Markdown HTML cards)
         self.transcript = QTextEdit()
         self.transcript.setObjectName("CopilotTranscript")
         self.transcript.setReadOnly(True)
-        self.transcript.setPlaceholderText("Ask about the ROI, cell clumping, or a DAG node…")
+        self.transcript.setAcceptRichText(True)
+        self.transcript.setPlaceholderText("支持中英文/多语种提问 · Ask about the ROI, cell clumping, or a DAG node…")
         body_lay.addWidget(self.transcript, 1)
 
-        # Prompt input + Send / Stop
+        # Prompt input (IME-friendly multilingual) + Send / Stop
         in_row = QHBoxLayout()
         in_row.setSpacing(tokens.space(0.4))
-        self.prompt_input = QLineEdit()
+        self.prompt_input = _MultilingualPromptEdit()
         self.prompt_input.setObjectName("CopilotPromptInput")
-        self.prompt_input.setPlaceholderText("Describe assay or ask about node…")
-        self.prompt_input.returnPressed.connect(self._on_send_clicked)
+        self.prompt_input.setPlaceholderText("输入问题（支持中文 / English / 多语种）…")
+        self.prompt_input.submit_requested.connect(self._on_send_clicked)
         in_row.addWidget(self.prompt_input, 1)
 
         self.send_btn = QPushButton("Send")
@@ -440,6 +472,8 @@ class AgentCopilotPanel(QFrame):
         self.tokens = tokens
         self.setStyleSheet(build_stylesheet(tokens))
         self.perceive_btn.setIcon(line_icon("wand", tokens.palette.accent, 13))
+        if self._chat_blocks or self._stream_buffer:
+            self._render_transcript()
 
     def toggle_collapsed(self) -> None:
         self.set_collapsed(not self._collapsed)
@@ -455,10 +489,10 @@ class AgentCopilotPanel(QFrame):
         if node_id:
             self.node_pill.setText(f"✦ {node_id} ×")
             self.node_pill.setVisible(True)
-            self.prompt_input.setPlaceholderText(f"Ask about node '{node_id}'…")
+            self.prompt_input.setPlaceholderText(f"关于节点 '{node_id}' 提问 / Ask about '{node_id}'…")
         else:
             self.node_pill.setVisible(False)
-            self.prompt_input.setPlaceholderText("Describe assay or ask about ROI…")
+            self.prompt_input.setPlaceholderText("输入问题（支持中文 / English / 多语种）…")
 
     def focus_on_node(self, node_id: str) -> None:
         """Expand drawer, attach ``[✦ node_id]`` capsule, and focus prompt input."""
@@ -482,6 +516,9 @@ class AgentCopilotPanel(QFrame):
     def reset_session(self) -> None:
         if self._session is not None:
             self._session.reset()
+        self._chat_blocks.clear()
+        self._stream_buffer = ""
+        self._streaming_line_open = False
         self.transcript.clear()
         self.preview_label.clear()
         self.preview_label.setVisible(False)
@@ -544,8 +581,9 @@ class AgentCopilotPanel(QFrame):
             self.set_collapsed(False)
         self.upstream_badge.setVisible(False)
         prefix = f"[✦ {self._focus_node_id}] " if self._focus_node_id else ""
-        self._append_line(f"<b>You:</b> {prefix}{text}")
+        self._append_user_message(prefix + text)
         self._streaming_line_open = False
+        self._stream_buffer = ""
         self._cancel_token.reset()
         self.send_btn.setText("Stop")
         self.perceive_btn.setEnabled(False)
@@ -563,19 +601,85 @@ class AgentCopilotPanel(QFrame):
         self._worker = worker
         worker.start()
 
-    def _append_line(self, html: str) -> None:
-        self._streaming_line_open = False
-        self.transcript.append(html)
+    def _is_dark_theme(self) -> bool:
+        try:
+            bg = QColor(self.tokens.palette.bg)
+            return bg.lightness() < 128
+        except Exception:
+            return True
 
-    def _append_text_delta(self, delta: str) -> None:
+    def _card_style(self, kind: str) -> str:
+        dark = self._is_dark_theme()
+        accent = self.tokens.palette.accent
+        if kind == "user":
+            bg = "rgba(56,189,248,0.12)" if dark else "rgba(2,132,199,0.08)"
+            bd = accent
+            return (
+                f"background:{bg};border-left:3px solid {bd};"
+                "padding:6px 8px;margin:6px 0;border-radius:4px;"
+            )
+        if kind == "assistant":
+            bg = "rgba(148,163,184,0.08)" if dark else "rgba(15,23,42,0.04)"
+            bd = "#475569" if dark else "#cbd5e1"
+            return (
+                f"background:{bg};border-left:3px solid {bd};"
+                "padding:6px 8px;margin:6px 0;border-radius:4px;"
+            )
+        return "margin:3px 0;padding:2px 4px;"
+
+    def _render_transcript(self) -> None:
+        blocks = list(self._chat_blocks)
+        if self._stream_buffer:
+            dark = self._is_dark_theme()
+            accent = self.tokens.palette.accent
+            body = render_markdown_html(self._stream_buffer, dark=dark, accent=accent)
+            blocks.append(
+                f"<div style='{self._card_style('assistant')}'>"
+                f"<div style='font-size:86%;font-weight:600;color:{accent};margin-bottom:3px;'>✦ Copilot</div>"
+                f"{body}</div>"
+            )
+        self.transcript.setHtml("".join(blocks))
         cursor = self.transcript.textCursor()
         cursor.movePosition(QTextCursor.End)
-        if not self._streaming_line_open:
-            cursor.insertHtml("<br><b>Copilot:</b> ")
-            self._streaming_line_open = True
-        cursor.insertText(delta)
         self.transcript.setTextCursor(cursor)
         self.transcript.ensureCursorVisible()
+
+    def _flush_stream_block(self) -> None:
+        if self._render_timer.isActive():
+            self._render_timer.stop()
+        if self._stream_buffer:
+            dark = self._is_dark_theme()
+            accent = self.tokens.palette.accent
+            body = render_markdown_html(self._stream_buffer, dark=dark, accent=accent)
+            self._chat_blocks.append(
+                f"<div style='{self._card_style('assistant')}'>"
+                f"<div style='font-size:86%;font-weight:600;color:{accent};margin-bottom:3px;'>✦ Copilot</div>"
+                f"{body}</div>"
+            )
+            self._stream_buffer = ""
+        self._streaming_line_open = False
+
+    def _append_user_message(self, text: str) -> None:
+        self._flush_stream_block()
+        escaped = html.escape(text).replace("\n", "<br>")
+        accent = self.tokens.palette.accent
+        self._chat_blocks.append(
+            f"<div style='{self._card_style('user')}'>"
+            f"<div style='font-size:86%;font-weight:600;color:{accent};margin-bottom:2px;'>You</div>"
+            f"<div style='line-height:1.45;'>{escaped}</div></div>"
+        )
+        self._render_transcript()
+
+    def _append_line(self, html_frag: str) -> None:
+        self._flush_stream_block()
+        self._chat_blocks.append(f"<div style='{self._card_style('meta')}'>{html_frag}</div>")
+        self._render_transcript()
+
+    def _append_text_delta(self, delta: str) -> None:
+        self._streaming_line_open = True
+        self._stream_buffer += delta
+        if not self._render_timer.isActive():
+            self._render_timer.start()
 
     def _on_agent_event(self, ev: AgentEvent) -> None:
         if ev.kind == "status":
@@ -583,7 +687,10 @@ class AgentCopilotPanel(QFrame):
         elif ev.kind == "text_delta":
             self._append_text_delta(ev.text)
         elif ev.kind == "tool_call":
-            self._append_line(f"<span style='color:#94a3b8;'>⚙ {ev.tool_name}({ev.tool_args})</span>")
+            summary = html.escape(format_tool_call_summary(ev.tool_name, ev.tool_args))
+            self._append_line(
+                f"<span style='color:#94a3b8;font-family:monospace;font-size:88%;'>⚙ {summary}</span>"
+            )
         elif ev.kind == "vision_attached" and ev.attachments:
             att = ev.attachments[-1]
             pix = QPixmap()
@@ -599,19 +706,23 @@ class AgentCopilotPanel(QFrame):
                 self.preview_label.setVisible(True)
         elif ev.kind == "workflow_mutated":
             if ev.upstream_fix_nodes:
+                nodes_txt = html.escape(", ".join(ev.upstream_fix_nodes))
                 self.upstream_badge.setText(f"[Upstream Fix: {', '.join(ev.upstream_fix_nodes)}]")
                 self.upstream_badge.setVisible(True)
                 self._append_line(
-                    f"<span style='color:#4caf50;'>✔ [Upstream Fix] Edited {', '.join(ev.upstream_fix_nodes)}</span>"
+                    f"<span style='color:#4caf50;'>✔ [Upstream Fix] Edited {nodes_txt}</span>"
                 )
             else:
-                self._append_line(f"<span style='color:#38bdf8;'>✔ Updated {', '.join(ev.edited_nodes)}</span>")
+                nodes_txt = html.escape(", ".join(ev.edited_nodes))
+                self._append_line(f"<span style='color:#38bdf8;'>✔ Updated {nodes_txt}</span>")
         elif ev.kind == "confirm_required":
-            self._append_line(f"<span style='color:#f59e0b;'>⚠ {ev.text}</span>")
+            self._append_line(f"<span style='color:#f59e0b;'>⚠ {html.escape(ev.text)}</span>")
         elif ev.kind == "error":
             self.status_label.setText("Error")
-            self._append_line(f"<span style='color:#ef4444;'>✖ {ev.text}</span>")
+            self._append_line(f"<span style='color:#ef4444;'>✖ {html.escape(ev.text)}</span>")
         elif ev.kind == "done":
+            self._flush_stream_block()
+            self._render_transcript()
             self.status_label.setText("Ready")
 
     def _on_worker_finished(self) -> None:

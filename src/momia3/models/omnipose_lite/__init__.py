@@ -24,6 +24,8 @@ from momia3.models.omnipose_lite.segmenter import (
 from momia3.models.omnipose_lite.weights import (
     DEFAULT_MODEL,
     ENV_VAR,
+    download_omnipose_weights,
+    list_omnipose_models,
     resolve_omnipose_weights,
 )
 

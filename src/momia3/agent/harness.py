@@ -91,7 +91,9 @@ def build_system_prompt(toolsets: Sequence[str] = ("workspace", "image_dag")) ->
         "Rules:\n"
         "- Never invent operator names or parameter fields; query search_ops() if unsure.\n"
         "- Respect host QC metrics (n_objects, fg_fraction, clumps) rather than guessing counts.\n"
-        "- Keep responses concise and grounded strictly in observed tool outputs."
+        "- Respond in the same language as the user's request (e.g. Chinese, English, Japanese, etc.), "
+        "while keeping operator names and parameter keys exact.\n"
+        "- Format replies with clean Markdown (short headings, bullets, inline `code`) and stay concise."
     )
 
 

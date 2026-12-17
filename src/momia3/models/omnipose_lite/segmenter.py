@@ -67,7 +67,9 @@ class OmniposeSegmenter:
 
     def __init__(self, params: Any) -> None:
         self.weights_path = resolve_omnipose_weights(
-            getattr(params, "weights_path", None)
+            getattr(params, "weights_path", None),
+            model=getattr(params, "model_name", "bact_phase_omnitorch_0"),
+            auto_download=bool(getattr(params, "auto_download", False)),
         )
         self.device = resolve_device(getattr(params, "device", None))
         self.half = bool(getattr(params, "half", False))
