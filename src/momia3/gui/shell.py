@@ -95,6 +95,55 @@ class _DatasetPanel(_Panel):
         self._hyperview_layout.addWidget(widget)
 
 
+class _PanelPopoutWindow(QDialog):
+    """Generic floating window host for popping out Inspector Tools or Copilot."""
+
+    dock_back_requested = Signal()
+
+    def __init__(
+        self,
+        title: str,
+        object_name: str,
+        tokens: Tokens,
+        size: tuple[int, int] = (500, 700),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName(object_name)
+        self.setWindowTitle(title)
+        self.setWindowFlags(
+            Qt.Window
+            | Qt.WindowMinMaxButtonsHint
+            | Qt.WindowCloseButtonHint
+        )
+        self.resize(tokens.px(size[0]), tokens.px(size[1]))
+        self.setStyleSheet(build_stylesheet(tokens))
+        self._suppress_dock_signal = False
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(
+            tokens.space(0.6), tokens.space(0.6), tokens.space(0.6), tokens.space(0.6)
+        )
+        self._layout.setSpacing(0)
+
+    def set_content_widget(self, widget: QWidget) -> None:
+        self._layout.addWidget(widget, 1)
+
+    def release_content_widget(self, widget: QWidget) -> None:
+        self._layout.removeWidget(widget)
+
+    def close_silently(self) -> None:
+        self._suppress_dock_signal = True
+        try:
+            self.close()
+        finally:
+            self._suppress_dock_signal = False
+
+    def closeEvent(self, event) -> None:
+        if not self._suppress_dock_signal:
+            self.dock_back_requested.emit()
+        super().closeEvent(event)
+
+
 class _DagPopoutWindow(QDialog):
     """Floating maximized/full-screen host when Workflow DAG pops out from the dock."""
 
@@ -402,27 +451,172 @@ class _InspectorPanel(_Panel):
         self.tabs.addTab(self._analyze_stack, "Analyze")
         self.tabs.addTab(self.results_panel, "Results")
 
+        # Corner pop-out button on InspectorTabs header
+        self.tools_popout_btn = QToolButton()
+        self.tools_popout_btn.setObjectName("InspectorToolsPopoutButton")
+        self.tools_popout_btn.setIcon(line_icon("popout", tokens.palette.text, 13))
+        self.tools_popout_btn.setIconSize(QSize(13, 13))
+        self.tools_popout_btn.setToolTip("Pop out Inspector Tools into a separate floating window")
+        self.tools_popout_btn.setFocusPolicy(Qt.NoFocus)
+        self.tools_popout_btn.clicked.connect(self.toggle_tools_popout)
+        self.tabs.setCornerWidget(self.tools_popout_btn, Qt.TopRightCorner)
+
+        # Dock hosts so either Inspector Tools or Copilot can pop out cleanly
+        self._tools_popout_win: _PanelPopoutWindow | None = None
+        self._copilot_popout_win: _PanelPopoutWindow | None = None
+        self._tools_popped_out = False
+        self._copilot_popped_out = False
+
+        self._tools_dock_host = QWidget()
+        self._tools_dock_layout = QVBoxLayout(self._tools_dock_host)
+        self._tools_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self._tools_dock_layout.setSpacing(0)
+        self._tools_placeholder = QFrame()
+        self._tools_placeholder.setProperty("role", "strip")
+        tp_lay = QHBoxLayout(self._tools_placeholder)
+        tp_lay.setContentsMargins(tokens.space(0.8), tokens.space(0.35), tokens.space(0.6), tokens.space(0.35))
+        tp_lay.addWidget(_dim("Inspector Tools popped out"))
+        tp_lay.addStretch(1)
+        tp_dock_btn = QPushButton("Dock Back")
+        tp_dock_btn.setProperty("variant", "ghost")
+        tp_dock_btn.clicked.connect(lambda: self.set_tools_popped_out(False))
+        tp_lay.addWidget(tp_dock_btn)
+        self._tools_placeholder.setVisible(False)
+        self._tools_dock_layout.addWidget(self._tools_placeholder)
+        self._tools_dock_layout.addWidget(self.tabs, 1)
+
+        self.copilot_panel = AgentCopilotPanel(tokens, self)
+        self.copilot_panel.collapse_toggled.connect(self._on_copilot_collapsed)
+        self.copilot_panel.popout_requested.connect(self.toggle_copilot_popout)
+
+        self._copilot_dock_host = QWidget()
+        self._copilot_dock_layout = QVBoxLayout(self._copilot_dock_host)
+        self._copilot_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self._copilot_dock_layout.setSpacing(0)
+        self._copilot_placeholder = QFrame()
+        self._copilot_placeholder.setProperty("role", "strip")
+        cp_lay = QHBoxLayout(self._copilot_placeholder)
+        cp_lay.setContentsMargins(tokens.space(0.8), tokens.space(0.35), tokens.space(0.6), tokens.space(0.35))
+        cp_lay.addWidget(_dim("✦ Copilot popped out"))
+        cp_lay.addStretch(1)
+        cp_dock_btn = QPushButton("Dock Back")
+        cp_dock_btn.setProperty("variant", "ghost")
+        cp_dock_btn.clicked.connect(lambda: self.set_copilot_popped_out(False))
+        cp_lay.addWidget(cp_dock_btn)
+        self._copilot_placeholder.setVisible(False)
+        self._copilot_dock_layout.addWidget(self._copilot_placeholder)
+        self._copilot_dock_layout.addWidget(self.copilot_panel, 1)
+
         self.vertical_splitter = QSplitter(Qt.Vertical)
         self.vertical_splitter.setObjectName("InspectorVerticalSplitter")
         self.vertical_splitter.setChildrenCollapsible(False)
-        self.copilot_panel = AgentCopilotPanel(tokens, self)
-        self.copilot_panel.collapse_toggled.connect(self._on_copilot_collapsed)
-
-        self.vertical_splitter.addWidget(self.tabs)
-        self.vertical_splitter.addWidget(self.copilot_panel)
+        self.vertical_splitter.addWidget(self._tools_dock_host)
+        self.vertical_splitter.addWidget(self._copilot_dock_host)
         self.vertical_splitter.setStretchFactor(0, 2)
         self.vertical_splitter.setStretchFactor(1, 1)
         self.vertical_splitter.setSizes([tokens.px(440), tokens.px(230)])
         self._layout.addWidget(self.vertical_splitter, 1)
 
-    def _on_copilot_collapsed(self, collapsed: bool) -> None:
+    def _rebalance_vertical_splitter(self) -> None:
         total = max(320, self.vertical_splitter.height() or 670)
-        if collapsed:
-            bar_h = self.tokens.px(36)
-            self.vertical_splitter.setSizes([max(180, total - bar_h), bar_h])
+        strip_h = self.tokens.px(36)
+        if self._tools_popped_out and not self._copilot_popped_out:
+            self.vertical_splitter.setSizes([strip_h, max(180, total - strip_h)])
+        elif self._copilot_popped_out and not self._tools_popped_out:
+            self.vertical_splitter.setSizes([max(180, total - strip_h), strip_h])
+        elif self._copilot_panel_collapsed():
+            self.vertical_splitter.setSizes([max(180, total - strip_h), strip_h])
         else:
             top_h = int(total * 0.65)
             self.vertical_splitter.setSizes([top_h, max(160, total - top_h)])
+
+    def _copilot_panel_collapsed(self) -> bool:
+        return bool(getattr(self.copilot_panel, "_collapsed", False))
+
+    def toggle_tools_popout(self) -> None:
+        self.set_tools_popped_out(not self._tools_popped_out)
+
+    def set_tools_popped_out(self, popped: bool) -> None:
+        popped = bool(popped)
+        if popped == self._tools_popped_out:
+            return
+        self._tools_popped_out = popped
+        if popped:
+            if self._tools_popout_win is None:
+                win = _PanelPopoutWindow(
+                    "momia3 · Inspector Tools",
+                    "InspectorToolsPopout",
+                    self.tokens,
+                    size=(520, 740),
+                    parent=self.window(),
+                )
+                win.dock_back_requested.connect(lambda: self.set_tools_popped_out(False))
+                self._tools_popout_win = win
+            self._tools_dock_layout.removeWidget(self.tabs)
+            self._tools_placeholder.setVisible(True)
+            self._tools_popout_win.set_content_widget(self.tabs)
+            self.tabs.show()
+            self.tools_popout_btn.setToolTip("Dock Inspector Tools back into right sidebar")
+            self._tools_popout_win.show()
+            self._tools_popout_win.raise_()
+            self._tools_popout_win.activateWindow()
+        else:
+            if self._tools_popout_win is not None:
+                self._tools_popout_win.release_content_widget(self.tabs)
+                self._tools_popout_win.close_silently()
+            self._tools_placeholder.setVisible(False)
+            self._tools_dock_layout.addWidget(self.tabs, 1)
+            self.tabs.show()
+            self.tools_popout_btn.setToolTip("Pop out Inspector Tools into a separate floating window")
+        self._rebalance_vertical_splitter()
+
+    def toggle_copilot_popout(self) -> None:
+        self.set_copilot_popped_out(not self._copilot_popped_out)
+
+    def set_copilot_popped_out(self, popped: bool) -> None:
+        popped = bool(popped)
+        if popped == self._copilot_popped_out:
+            return
+        self._copilot_popped_out = popped
+        if popped:
+            if self._copilot_popout_win is None:
+                win = _PanelPopoutWindow(
+                    "momia3 · Copilot",
+                    "CopilotPopout",
+                    self.tokens,
+                    size=(480, 700),
+                    parent=self.window(),
+                )
+                win.dock_back_requested.connect(lambda: self.set_copilot_popped_out(False))
+                self._copilot_popout_win = win
+            self._copilot_dock_layout.removeWidget(self.copilot_panel)
+            self._copilot_placeholder.setVisible(True)
+            self._copilot_popout_win.set_content_widget(self.copilot_panel)
+            self.copilot_panel.set_popped_out(True)
+            self.copilot_panel.show()
+            self._copilot_popout_win.show()
+            self._copilot_popout_win.raise_()
+            self._copilot_popout_win.activateWindow()
+        else:
+            if self._copilot_popout_win is not None:
+                self._copilot_popout_win.release_content_widget(self.copilot_panel)
+                self._copilot_popout_win.close_silently()
+            self._copilot_placeholder.setVisible(False)
+            self._copilot_dock_layout.addWidget(self.copilot_panel, 1)
+            self.copilot_panel.set_popped_out(False)
+            self.copilot_panel.show()
+        self._rebalance_vertical_splitter()
+
+    def close_popouts(self) -> None:
+        if self._tools_popout_win is not None:
+            self._tools_popout_win.close_silently()
+            self._tools_popout_win = None
+        if self._copilot_popout_win is not None:
+            self._copilot_popout_win.close_silently()
+            self._copilot_popout_win = None
+
+    def _on_copilot_collapsed(self, _collapsed: bool) -> None:
+        self._rebalance_vertical_splitter()
 
     def set_pipeline_widget(self, widget: QWidget) -> None:
         while self._pipeline_layout.count():
@@ -815,6 +1009,8 @@ class MainShell(QWidget):
             self._hyperview_controls,
             self._hyperview_dimensions,
             self._dag_popout,
+            self._inspector._tools_popout_win,
+            self._inspector._copilot_popout_win,
             self._hyperview_popout,
             self._plugin_dialog,
             self._roi_window,
@@ -1607,6 +1803,8 @@ class MainShell(QWidget):
         if self._dag_popout is not None:
             self._dag_popout.close_silently()
             self._dag_popout = None
+        if hasattr(self, "_inspector") and self._inspector is not None:
+            self._inspector.close_popouts()
         if self._composer is not None:
             self._composer._mark_disposed()
         if self._hyperview_popout is not None:

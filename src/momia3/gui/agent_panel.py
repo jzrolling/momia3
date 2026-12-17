@@ -315,6 +315,7 @@ class AgentCopilotPanel(QFrame):
     """Collapsible Copilot drawer docked beneath ``InspectorTabs``."""
 
     collapse_toggled = Signal(bool)
+    popout_requested = Signal()
 
     def __init__(
         self,
@@ -391,6 +392,15 @@ class AgentCopilotPanel(QFrame):
         self.clear_btn.setFocusPolicy(Qt.NoFocus)
         self.clear_btn.clicked.connect(self.reset_session)
         hdr.addWidget(self.clear_btn)
+
+        self.popout_btn = QToolButton()
+        self.popout_btn.setObjectName("CopilotPopoutButton")
+        self.popout_btn.setIcon(line_icon("popout", tokens.palette.text, 13))
+        self.popout_btn.setIconSize(QSize(13, 13))
+        self.popout_btn.setToolTip("Pop out Copilot into a separate floating window")
+        self.popout_btn.setFocusPolicy(Qt.NoFocus)
+        self.popout_btn.clicked.connect(self.popout_requested.emit)
+        hdr.addWidget(self.popout_btn)
         root.addLayout(hdr)
 
         # Collapsible body container
@@ -472,8 +482,18 @@ class AgentCopilotPanel(QFrame):
         self.tokens = tokens
         self.setStyleSheet(build_stylesheet(tokens))
         self.perceive_btn.setIcon(line_icon("wand", tokens.palette.accent, 13))
+        self.popout_btn.setIcon(line_icon("popout", tokens.palette.text, 13))
         if self._chat_blocks or self._stream_buffer:
             self._render_transcript()
+
+    def set_popped_out(self, popped: bool) -> None:
+        """Update header controls when Copilot is floating vs docked."""
+        self.collapse_btn.setEnabled(not popped)
+        if popped and self._collapsed:
+            self.set_collapsed(False)
+        self.popout_btn.setToolTip(
+            "Dock Copilot back into right sidebar" if popped else "Pop out Copilot into a separate floating window"
+        )
 
     def toggle_collapsed(self) -> None:
         self.set_collapsed(not self._collapsed)
