@@ -4327,3 +4327,109 @@ def _raw_ai_segment(
 ) -> dict[str, Any]:
     del ctx
     return {"labels": segment_ops.ai_segment(inputs["image"], params)}
+
+
+# ---------------------------------------------------------------------------
+# P3 #3 Screening & Population Statistics steps (analytics.*)
+# ---------------------------------------------------------------------------
+
+from momia3.analytics import screening as _screening_ops  # noqa: E402
+
+
+def _as_polars_df(table: Any) -> Any:
+    import polars as pl
+
+    if isinstance(table, pl.DataFrame):
+        return table
+    if isinstance(table, pa.Table):
+        return pl.from_arrow(table)
+    return pl.DataFrame(table)
+
+
+@register(
+    "analytics.remove_outliers_batch",
+    params_model=_screening_ops.OutlierBatchParams,
+    inputs={"cells": "table"},
+    outputs={"cells": "table"},
+    shard=None,
+    tier="advanced",
+    description="Filter or flag per-group single-cell outliers via Robust MAD, Tukey IQR, or Z-score.",
+    func=_screening_ops.remove_outliers_batch,
+)
+def _raw_remove_outliers_batch(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {"cells": _screening_ops.remove_outliers_batch(_as_polars_df(inputs["cells"]), params)}
+
+
+@register(
+    "analytics.aggregate_by_group",
+    params_model=_screening_ops.AggregateGroupParams,
+    inputs={"cells": "table"},
+    outputs={"summary": "table"},
+    shard=None,
+    tier="core",
+    persistence="product",
+    description="Aggregate single-cell features to well/condition profiles (MEAN, MEDIAN, STD, IQR, CV, SKEW).",
+    func=_screening_ops.aggregate_by_group,
+)
+def _raw_aggregate_by_group(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {"summary": _screening_ops.aggregate_by_group(_as_polars_df(inputs["cells"]), params)}
+
+
+@register(
+    "analytics.normalize_batch",
+    params_model=_screening_ops.BatchNormParams,
+    inputs={"cells": "table"},
+    outputs={"cells": "table"},
+    shard=None,
+    tier="core",
+    persistence="product",
+    description="Batch/plate normalization: DMSO Robust MAD Z-score, per-batch Z-score, log2 fold-change, or Empirical Bayes ComBat.",
+    func=_screening_ops.normalize_batch,
+)
+def _raw_normalize_batch(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {"cells": _screening_ops.normalize_batch(_as_polars_df(inputs["cells"]), params)}
+
+
+@register(
+    "analytics.dose_trajectory_dtw",
+    params_model=_screening_ops.DoseDTWParams,
+    inputs={"table": "table"},
+    outputs={"dtw": "json"},
+    shard=None,
+    tier="advanced",
+    description="Pairwise Numba-accelerated Dynamic Time Warping (DTW) distance matrix across compound dose trajectories.",
+    func=_screening_ops.dose_trajectory_dtw,
+)
+def _raw_dose_trajectory_dtw(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    entities, dist_mat = _screening_ops.dose_trajectory_dtw(_as_polars_df(inputs["table"]), params)
+    return {"dtw": {"entities": entities, "distance_matrix": dist_mat.tolist()}}
+
+
+@register(
+    "analytics.rank_effect_sizes",
+    params_model=_screening_ops.EffectSizeParams,
+    inputs={"cells": "table"},
+    outputs={"effects": "table"},
+    shard=None,
+    tier="core",
+    persistence="product",
+    description="Rank discriminative features vs control via Cohen's d, Cliff's delta, Mann-Whitney U p-value, and BH-FDR q-value.",
+    func=_screening_ops.rank_effect_sizes,
+)
+def _raw_rank_effect_sizes(
+    inputs: dict[str, Any], params: BaseModel, ctx: StepContext
+) -> dict[str, Any]:
+    del ctx
+    return {"effects": _screening_ops.rank_effect_sizes(_as_polars_df(inputs["cells"]), params)}

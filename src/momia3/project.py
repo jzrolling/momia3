@@ -748,6 +748,57 @@ class Project:
         _tables.write_fovs(joined, self.fovs_path)
         return self.fovs
 
+    def attach_plate_map(
+        self,
+        plate_source: Any,
+        *,
+        filename_rule: Any | None = None,
+        layout: str = "auto",
+        well_col: str | None = None,
+        row_col: str | None = None,
+        col_col: str | None = None,
+        matrix_value_name: str = "condition",
+        sheet_name: str | int | None = None,
+        join_on: Sequence[str] | None = None,
+    ) -> tuple[pl.DataFrame, dict[str, Any]]:
+        """Parse FOV filenames with a custom/preset rule and join a 96/384-well plate map onto ``fovs``.
+
+        Supports tidy CSV/XLSX/Parquet tables, 2D plate matrices, dicts, and
+        declarative row/column range rules via :mod:`momia3.analytics.plate_map`.
+        Returns ``(updated_fovs, match_report)``.
+        """
+        from momia3.analytics.plate_map import (
+            FilenameRule,
+            load_plate_map,
+            map_fovs_to_plate,
+        )
+
+        self._ensure_writable()
+        rule = (
+            filename_rule
+            if isinstance(filename_rule, FilenameRule)
+            else (FilenameRule.model_validate(filename_rule) if isinstance(filename_rule, Mapping) else None)
+        )
+        pm = load_plate_map(
+            plate_source,
+            layout=layout,  # type: ignore[arg-type]
+            well_col=well_col,
+            row_col=row_col,
+            col_col=col_col,
+            matrix_value_name=matrix_value_name,
+            sheet_name=sheet_name,
+        )
+        path_col = "source_uri" if "source_uri" in self.fovs.columns else "rel_path"
+        joined, report = map_fovs_to_plate(
+            self.fovs,
+            pm,
+            filename_rule=rule,
+            path_col=path_col,
+            join_on=join_on,
+        )
+        _tables.write_fovs(joined, self.fovs_path)
+        return self.fovs, report
+
     def verify_raw_sources(self) -> dict[str, Any]:
         """Verify that every registered FOV's raw source exists and matches file size."""
         df = self.fovs

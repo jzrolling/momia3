@@ -1,8 +1,32 @@
-"""Downstream data analytics and standard static reporting for momia3 (Track B: GEMATRIA & Lineage)."""
+"""Downstream data analytics, plate mapping, screening statistics, and static reporting."""
 
 from __future__ import annotations
 
+from .plate_map import (
+    FILENAME_PRESETS,
+    FilenameRule,
+    PlateRangeRule,
+    build_plate_map_from_ranges,
+    compile_token_template,
+    load_plate_map,
+    map_fovs_to_plate,
+    melt_plate_matrix,
+    normalize_well_id,
+    parse_filename_metadata,
+)
 from .plots import PLOT_REGISTRY, PlotSpec, list_plots, render_selected_plots
+from .screening import (
+    AggregateGroupParams,
+    BatchNormParams,
+    DoseDTWParams,
+    EffectSizeParams,
+    OutlierBatchParams,
+    aggregate_by_group,
+    dose_trajectory_dtw,
+    normalize_batch,
+    rank_effect_sizes,
+    remove_outliers_batch,
+)
 from .track_b import (
     EmbedParams,
     GematriaNmfParams,
@@ -16,17 +40,37 @@ from .track_b import (
 )
 
 __all__ = [
+    "AggregateGroupParams",
+    "BatchNormParams",
+    "DoseDTWParams",
+    "EffectSizeParams",
     "EmbedParams",
+    "FILENAME_PRESETS",
+    "FilenameRule",
     "GematriaNmfParams",
     "LengthLocalizationParams",
     "LineageConservationParams",
+    "OutlierBatchParams",
     "PLOT_REGISTRY",
+    "PlateRangeRule",
     "PlotSpec",
+    "aggregate_by_group",
+    "build_plate_map_from_ranges",
+    "compile_token_template",
+    "dose_trajectory_dtw",
     "embed_pca_umap",
     "gematria_nmf",
     "length_binned_localization",
     "lineage_conservation",
     "list_plots",
+    "load_plate_map",
+    "map_fovs_to_plate",
+    "melt_plate_matrix",
+    "normalize_batch",
+    "normalize_well_id",
+    "parse_filename_metadata",
+    "rank_effect_sizes",
+    "remove_outliers_batch",
     "render_selected_plots",
     "wilson_ci",
 ]
