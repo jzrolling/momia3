@@ -508,7 +508,8 @@ class OperatorSearchDialog(QDialog):
         self.search.textChanged.connect(self._on_search_changed)
         top_bar.addWidget(self.search, 1)
 
-        self.show_advanced_cb = QCheckBox("Show Advanced")
+        adv_count = sum(1 for d in self.catalog.values() if d.tier == "advanced")
+        self.show_advanced_cb = QCheckBox(f"Show Advanced (+{adv_count})")
         self.show_advanced_cb.setChecked(False)
         self.show_advanced_cb.setToolTip(
             "Default view shows curated core microscopy operators. Check to browse all advanced/extended operators (Search always searches both)."
@@ -584,8 +585,6 @@ class OperatorSearchDialog(QDialog):
         self._populate_tree()
 
     def _visible_in_browse(self, desc: DagOpDescriptor, query: str) -> bool:
-        if not desc.available:
-            return False
         if query:
             return True
         if self.show_advanced_cb.isChecked():
@@ -594,13 +593,13 @@ class OperatorSearchDialog(QDialog):
 
     def _populate_groups(self) -> None:
         self.group_list.clear()
-        avail = [d for d in self.catalog.values() if self._visible_in_browse(d, "")]
-        all_item = QListWidgetItem(f"All Operators   ({len(avail)})")
+        visible = [d for d in self.catalog.values() if self._visible_in_browse(d, "")]
+        all_item = QListWidgetItem(f"All Operators   ({len(visible)})")
         all_item.setData(Qt.UserRole, "__all__")
         self.group_list.addItem(all_item)
 
         counts: dict[str, int] = {}
-        for d in avail:
+        for d in visible:
             counts[d.group] = counts.get(d.group, 0) + 1
         ordered_groups = list(OP_GROUP_ORDER) + [g for g in counts if g not in OP_GROUP_ORDER]
         for grp in ordered_groups:
@@ -667,15 +666,29 @@ class OperatorSearchDialog(QDialog):
                 icon_name, color = _CAT_ACCENTS.get(desc.category, ("op-enhance", "#63e0e0"))
                 in_str = ",".join(p.kind for p in desc.inputs) or "src"
                 out_str = ",".join(p.kind for p in desc.outputs)
+                badges: list[str] = []
+                if desc.tier == "advanced":
+                    badges.append("adv")
+                if not desc.available:
+                    badges.append("requires torch")
                 label_name = (
-                    f"{desc.short_name}  [adv]" if desc.tier == "advanced" else desc.short_name
+                    f"{desc.short_name}  [{' · '.join(badges)}]" if badges else desc.short_name
                 )
                 leaf = QTreeWidgetItem([label_name, f"[{desc.origin}]", f"{in_str} → {out_str}"])
-                leaf.setIcon(0, line_icon(icon_name, color, 14))
+                leaf.setIcon(0, line_icon(icon_name, "#64748b" if not desc.available else color, 14))
                 leaf.setData(0, Qt.UserRole, desc.op)
-                leaf.setForeground(1, QColor("#7dd3fc" if "skimage" in desc.origin or "scipy" in desc.origin or "torch" in desc.origin else "#9ca3af"))
-                leaf.setForeground(2, QColor("#9ca3af"))
-                leaf.setToolTip(0, f"{desc.op} [{desc.origin}]\n{desc.description}")
+                if not desc.available:
+                    leaf.setForeground(0, QColor("#64748b"))
+                    leaf.setForeground(1, QColor("#64748b"))
+                    leaf.setForeground(2, QColor("#64748b"))
+                    leaf.setToolTip(
+                        0,
+                        f"{desc.op} [{desc.origin}]\nUnavailable: {desc.unavailable_reason}\n{desc.description}",
+                    )
+                else:
+                    leaf.setForeground(1, QColor("#7dd3fc" if "skimage" in desc.origin or "scipy" in desc.origin or "torch" in desc.origin else "#9ca3af"))
+                    leaf.setForeground(2, QColor("#9ca3af"))
+                    leaf.setToolTip(0, f"{desc.op} [{desc.origin}]\n{desc.description}")
                 parent_item.addChild(leaf)
                 if first_leaf is None:
                     first_leaf = leaf
@@ -697,14 +710,21 @@ class OperatorSearchDialog(QDialog):
         in_str = ", ".join(f"{p.name}:{p.kind}" for p in desc.inputs) or "source"
         out_str = ", ".join(f"{p.name}:{p.kind}" for p in desc.outputs)
         self.detail_title.setText(f"{desc.op}   [{desc.origin}]   ({in_str} → {out_str})")
-        self.detail_desc.setText(f"{desc.group} › {desc.subgroup} — {desc.description}")
-        self.add_btn.setEnabled(True)
+        if not desc.available:
+            self.detail_desc.setText(
+                f"⚠ Unavailable: {desc.unavailable_reason} — {desc.group} › {desc.subgroup} — {desc.description}"
+            )
+            self.add_btn.setEnabled(False)
+        else:
+            self.detail_desc.setText(f"{desc.group} › {desc.subgroup} — {desc.description}")
+            self.add_btn.setEnabled(True)
 
     def _accept_tree_item(self, item: QTreeWidgetItem | None) -> None:
         if item is None:
             return
         op = item.data(0, Qt.UserRole)
-        if op:
+        desc = self.catalog.get(str(op)) if op else None
+        if desc is not None and desc.available:
             self.op_chosen.emit(str(op))
             self.accept()
 

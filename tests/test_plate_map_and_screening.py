@@ -227,6 +227,8 @@ def test_screening_outliers_aggregation_batch_norm_dtw_and_effect_sizes():
 
 
 def test_screening_ops_registered():
+    from momia3.pipeline.dag import build_dag_catalog
+
     for name in (
         "analytics.remove_outliers_batch",
         "analytics.aggregate_by_group",
@@ -235,3 +237,8 @@ def test_screening_ops_registered():
         "analytics.rank_effect_sizes",
     ):
         assert get_op(name).name == name
+
+    # Ensure build_dag_catalog() succeeds cleanly with default empty params
+    catalog = build_dag_catalog()
+    assert "analytics.aggregate_by_group" in catalog
+    assert "analytics.rank_effect_sizes" in catalog

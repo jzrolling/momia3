@@ -53,7 +53,10 @@ _EPS = 1e-8
 class OutlierBatchParams(BaseModel):
     """Parameters of :func:`remove_outliers_batch`."""
 
-    feature_cols: list[str] = Field(..., min_length=1, description="Numeric feature columns to screen")
+    feature_cols: list[str] = Field(
+        default_factory=list,
+        description="Numeric feature columns to screen (empty = auto-select numeric columns)",
+    )
     group_col: str | None = Field(
         None, description="Optional grouping column (e.g. 'well', 'fov_id', 'batch_id'); None screens globally"
     )
@@ -99,17 +102,29 @@ def _outlier_mask_1d(vals: np.ndarray, method: str, threshold: float) -> np.ndar
     return bad
 
 
+def _resolve_feature_cols(df: pl.DataFrame, feature_cols: Sequence[str], exclude: Sequence[str] = ()) -> list[str]:
+    if feature_cols:
+        missing = [c for c in feature_cols if c not in df.columns]
+        if missing:
+            raise ValueError(f"Feature columns not found in DataFrame: {missing}")
+        return list(feature_cols)
+    skip = set(exclude) | {"fov_id", "frame", "label", "cell_key", "track_id", "parent_track", "parent_key", "well_col", "pos"}
+    num_types = (pl.Float32, pl.Float64, pl.Int32, pl.Int64, pl.UInt32, pl.UInt64)
+    return [c for c, dt in df.schema.items() if c not in skip and dt in num_types]
+
+
 def remove_outliers_batch(
     df: pl.DataFrame,
-    params: OutlierBatchParams,
+    params: OutlierBatchParams | None = None,
 ) -> pl.DataFrame:
     """Filter or flag single-cell outliers per group/batch across ``params.feature_cols``."""
+    params = params or OutlierBatchParams()
     if df.height == 0:
         return df if params.drop else df.with_columns(pl.Series("is_outlier", [], dtype=pl.Boolean))
 
-    missing = [c for c in params.feature_cols if c not in df.columns]
-    if missing:
-        raise ValueError(f"Feature columns not found in DataFrame: {missing}")
+    feat_cols = _resolve_feature_cols(df, params.feature_cols, exclude=[params.group_col] if params.group_col else ())
+    if not feat_cols:
+        return df if params.drop else df.with_columns(pl.Series("is_outlier", [False] * df.height, dtype=pl.Boolean))
 
     n = df.height
     is_out = np.zeros(n, dtype=bool)
@@ -122,7 +137,7 @@ def remove_outliers_batch(
     else:
         group_slices = [np.arange(n, dtype=np.int64)]
 
-    for col in params.feature_cols:
+    for col in feat_cols:
         arr = df[col].cast(pl.Float64, strict=False).to_numpy()
         for idxs in group_slices:
             is_out[idxs] |= _outlier_mask_1d(arr[idxs], params.method, float(params.threshold))
@@ -140,7 +155,10 @@ def remove_outliers_batch(
 class AggregateGroupParams(BaseModel):
     """Parameters of :func:`aggregate_by_group`."""
 
-    feature_cols: list[str] = Field(..., min_length=1, description="Numeric feature columns to aggregate")
+    feature_cols: list[str] = Field(
+        default_factory=list,
+        description="Numeric feature columns to aggregate (empty = auto-select numeric columns)",
+    )
     group_cols: list[str] = Field(
         default_factory=lambda: ["well"],
         min_length=1,
@@ -157,15 +175,17 @@ class AggregateGroupParams(BaseModel):
 
 def aggregate_by_group(
     df: pl.DataFrame,
-    params: AggregateGroupParams,
+    params: AggregateGroupParams | None = None,
 ) -> pl.DataFrame:
     """Aggregate single-cell features to well/condition profiles with summary statistics."""
-    missing = [c for c in (*params.group_cols, *params.feature_cols) if c not in df.columns]
-    if missing:
-        raise ValueError(f"Columns not found in DataFrame: {missing}")
+    params = params or AggregateGroupParams()
+    missing_grp = [c for c in params.group_cols if c not in df.columns]
+    if missing_grp:
+        raise ValueError(f"Group columns not found in DataFrame: {missing_grp}")
+    feat_cols = _resolve_feature_cols(df, params.feature_cols, exclude=params.group_cols)
 
     exprs: list[pl.Expr] = [pl.len().alias("n_cells")]
-    for col in params.feature_cols:
+    for col in feat_cols:
         c = pl.col(col).cast(pl.Float64, strict=False)
         if "mean" in params.stats:
             exprs.append(c.mean().alias(f"{col}__mean"))
@@ -199,7 +219,10 @@ def aggregate_by_group(
 class BatchNormParams(BaseModel):
     """Parameters of :func:`normalize_batch`."""
 
-    feature_cols: list[str] = Field(..., min_length=1, description="Numeric feature columns to normalize")
+    feature_cols: list[str] = Field(
+        default_factory=list,
+        description="Numeric feature columns to normalize (empty = auto-select numeric columns)",
+    )
     batch_col: str = Field("batch_id", description="Column identifying imaging batch / plate")
     method: Literal["control_mad_z", "zscore", "fold_change", "combat"] = Field(
         "control_mad_z",
@@ -283,12 +306,15 @@ def _combat_parametric_eb(X: np.ndarray, batch_labels: np.ndarray) -> np.ndarray
 
 def normalize_batch(
     df: pl.DataFrame,
-    params: BatchNormParams,
+    params: BatchNormParams | None = None,
 ) -> pl.DataFrame:
     """Apply batch/plate normalization to ``params.feature_cols``."""
-    missing = [c for c in params.feature_cols if c not in df.columns]
-    if missing:
-        raise ValueError(f"Feature columns not found: {missing}")
+    params = params or BatchNormParams()
+    feat_cols = _resolve_feature_cols(
+        df, params.feature_cols, exclude=[c for c in (params.batch_col, params.control_col) if c]
+    )
+    if not feat_cols:
+        return df
 
     n = df.height
     if n == 0:
@@ -300,7 +326,7 @@ def normalize_batch(
         else np.full(n, "__all__", dtype=object)
     )
     X = np.column_stack(
-        [df[c].cast(pl.Float64, strict=False).to_numpy() for c in params.feature_cols]
+        [df[c].cast(pl.Float64, strict=False).to_numpy() for c in feat_cols]
     )
 
     if params.method == "combat":
@@ -350,7 +376,7 @@ def normalize_batch(
 
     new_cols = [
         pl.Series(f"{c}{params.suffix}", X_norm[:, j].astype(np.float32))
-        for j, c in enumerate(params.feature_cols)
+        for j, c in enumerate(feat_cols)
     ]
     return df.with_columns(new_cols)
 
@@ -385,7 +411,10 @@ def _dtw_distance_nb(seq_a: np.ndarray, seq_b: np.ndarray) -> float:
 class DoseDTWParams(BaseModel):
     """Parameters of :func:`dose_trajectory_dtw`."""
 
-    feature_cols: list[str] = Field(..., min_length=1, description="Phenotypic coordinates (e.g. PC1..PC5 or features)")
+    feature_cols: list[str] = Field(
+        default_factory=list,
+        description="Phenotypic coordinates (empty = auto-select numeric columns)",
+    )
     entity_col: str = Field("compound", description="Compound / condition identifier column")
     dose_col: str = Field("dose", description="Numeric dose / concentration / time column")
     standardize: bool = Field(True, description="Z-score standardize features before computing DTW")
@@ -393,23 +422,27 @@ class DoseDTWParams(BaseModel):
 
 def dose_trajectory_dtw(
     df: pl.DataFrame,
-    params: DoseDTWParams,
+    params: DoseDTWParams | None = None,
 ) -> tuple[list[str], np.ndarray]:
     """Compute pairwise normalized DTW distance matrix across entity dose trajectories."""
-    missing = [c for c in (params.entity_col, params.dose_col, *params.feature_cols) if c not in df.columns]
+    params = params or DoseDTWParams()
+    missing = [c for c in (params.entity_col, params.dose_col) if c not in df.columns]
     if missing:
         raise ValueError(f"Columns not found in DataFrame: {missing}")
+    feat_cols = _resolve_feature_cols(df, params.feature_cols, exclude=[params.entity_col, params.dose_col])
+    if not feat_cols:
+        return [], np.zeros((0, 0), dtype=np.float32)
 
     # Aggregate replicates per (entity, dose) by median
     agg = (
         df.group_by([params.entity_col, params.dose_col], maintain_order=True)
-        .agg([pl.col(c).cast(pl.Float64, strict=False).median().alias(c) for c in params.feature_cols])
+        .agg([pl.col(c).cast(pl.Float64, strict=False).median().alias(c) for c in feat_cols])
         .sort([params.entity_col, params.dose_col])
     )
     if agg.height == 0:
         return [], np.zeros((0, 0), dtype=np.float32)
 
-    X = np.column_stack([agg[c].to_numpy() for c in params.feature_cols]).astype(np.float64)
+    X = np.column_stack([agg[c].to_numpy() for c in feat_cols]).astype(np.float64)
     col_means = np.nanmean(X, axis=0)
     col_means = np.where(np.isfinite(col_means), col_means, 0.0)
     X = np.where(np.isfinite(X), X, col_means[None, :])
@@ -443,7 +476,10 @@ def dose_trajectory_dtw(
 class EffectSizeParams(BaseModel):
     """Parameters of :func:`rank_effect_sizes`."""
 
-    feature_cols: list[str] = Field(..., min_length=1, description="Numeric feature columns to test")
+    feature_cols: list[str] = Field(
+        default_factory=list,
+        description="Numeric feature columns to test (empty = auto-select numeric columns)",
+    )
     group_col: str = Field("compound", description="Condition / perturbation column")
     control_value: str = Field("DMSO", description="Reference control label in group_col")
     target_values: list[str] | None = Field(
@@ -489,12 +525,13 @@ def _bh_fdr(pvals: np.ndarray) -> np.ndarray:
 
 def rank_effect_sizes(
     df: pl.DataFrame,
-    params: EffectSizeParams,
+    params: EffectSizeParams | None = None,
 ) -> pl.DataFrame:
     """Rank features across target conditions vs control using Cohen's d, Cliff's delta, and MWU FDR."""
-    missing = [c for c in (params.group_col, *params.feature_cols) if c not in df.columns]
-    if missing:
-        raise ValueError(f"Columns not found in DataFrame: {missing}")
+    params = params or EffectSizeParams()
+    if params.group_col not in df.columns:
+        raise ValueError(f"Group column {params.group_col!r} not found in DataFrame")
+    feat_cols = _resolve_feature_cols(df, params.feature_cols, exclude=[params.group_col])
 
     grp_series = df[params.group_col].cast(pl.Utf8)
     ctrl_df = df.filter(grp_series == str(params.control_value))
@@ -518,7 +555,7 @@ def rank_effect_sizes(
         tgt_df = df.filter(grp_series == tgt)
         if tgt_df.height == 0:
             continue
-        for feat in params.feature_cols:
+        for feat in feat_cols:
             x = tgt_df[feat].cast(pl.Float64, strict=False).to_numpy()
             y = ctrl_df[feat].cast(pl.Float64, strict=False).to_numpy()
             x = x[np.isfinite(x)]

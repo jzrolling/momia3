@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Literal, Sequence
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 from momia3.agent.context import prune_conversation_images
 from momia3.agent.controller import AgentController
@@ -74,9 +74,44 @@ class AgentEvent:
     upstream_fix_nodes: list[str] = field(default_factory=list)
 
 
-def build_system_prompt(toolsets: Sequence[str] = ("workspace", "image_dag")) -> str:
-    """Build compact domain-guided system instructions without hardcoded op lists."""
+def build_core_capability_map(catalog: Mapping[str, Any] | None) -> str:
+    """Build a compact (~350-token) grouped directory of available ``core`` operators.
+
+    Dynamically generated from the live catalog so specialized ``momia3`` ops
+    (e.g. ``midline.extract_midlines``, ``outline.extract_outlines``,
+    ``characterize.spot_vs_donut``) and external plugins are visible on turn 1
+    without hardcoding.
+    """
+    if not catalog:
+        return ""
+    by_sub: dict[str, list[str]] = {}
+    for desc in catalog.values():
+        if not getattr(desc, "available", True):
+            continue
+        if getattr(desc, "tier", "core") != "core":
+            continue
+        op_name = str(getattr(desc, "op", ""))
+        if not op_name or op_name == "gui.channel_source":
+            continue
+        sub = str(getattr(desc, "subgroup", "General"))
+        by_sub.setdefault(sub, []).append(op_name)
+    if not by_sub:
+        return ""
+    lines = ["Core momia3 Operator Map (call search_ops() for full params or advanced ops):"]
+    for sub, ops in by_sub.items():
+        lines.append(f"- {sub}: {', '.join(ops)}")
+    return "\n".join(lines)
+
+
+def build_system_prompt(
+    toolsets: Sequence[str] = ("workspace", "image_dag"),
+    *,
+    catalog: Mapping[str, Any] | None = None,
+) -> str:
+    """Build compact domain-guided system instructions with dynamic core operator map."""
     scope_desc = ", ".join(toolsets)
+    cap_map = build_core_capability_map(catalog)
+    cap_section = f"\n\n{cap_map}" if cap_map else ""
     return (
         "You are the momia3 Microbial Microscopy Workflow Copilot.\n"
         f"Active toolsets: [{scope_desc}].\n\n"
@@ -89,11 +124,17 @@ def build_system_prompt(toolsets: Sequence[str] = ("workspace", "image_dag")) ->
         "3. Minimal Action: Make the smallest targeted parameter/graph edit, re-evaluate on the ROI, "
         "and clearly report any upstream fixes.\n\n"
         "Rules:\n"
-        "- Never invent operator names or parameter fields; query search_ops() if unsure.\n"
+        "- Prefer momia3's specialized microscopy operators over generic approximations "
+        "(e.g. use `midline.extract_midlines` / `outline.extract_outlines` for cell centerlines, "
+        "contours, length/width/poles instead of raw `skeletonize`; use `segment.declump` for "
+        "touching rods; use `characterize.spot_vs_donut` for puncta photometry).\n"
+        "- Never invent operator names or parameter fields; check the Core Operator Map below and "
+        "query search_ops() (supports English & Chinese keywords) for exact parameter schemas.\n"
         "- Respect host QC metrics (n_objects, fg_fraction, clumps) rather than guessing counts.\n"
         "- Respond in the same language as the user's request (e.g. Chinese, English, Japanese, etc.), "
         "while keeping operator names and parameter keys exact.\n"
         "- Format replies with clean Markdown (short headings, bullets, inline `code`) and stay concise."
+        f"{cap_section}"
     )
 
 
@@ -115,12 +156,19 @@ class AgentSession:
         self.toolsets = tuple(toolsets)
         self.keep_recent_vision_turns = max(1, int(keep_recent_vision_turns))
         self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(self.toolsets)}
+            {"role": "system", "content": self._build_prompt()}
         ]
+
+    def _build_prompt(self) -> str:
+        try:
+            catalog = self.controller.get_catalog()
+        except Exception:
+            catalog = None
+        return build_system_prompt(self.toolsets, catalog=catalog)
 
     def reset(self) -> None:
         self.messages = [
-            {"role": "system", "content": build_system_prompt(self.toolsets)}
+            {"role": "system", "content": self._build_prompt()}
         ]
 
     def undo_last_step(self) -> bool:

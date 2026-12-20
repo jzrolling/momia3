@@ -259,9 +259,9 @@ def test_dag_catalog_tiers_and_qt_free_core():
 
     core_ops = [d for d in catalog.values() if d.tier == "core"]
     adv_ops = [d for d in catalog.values() if d.tier == "advanced"]
-    # Progressive disclosure keeps default core palette lean (~35-45 ops)
-    assert 25 <= len(core_ops) <= 45
-    assert len(adv_ops) >= 20
+    # Progressive disclosure keeps default core palette lean compared to full catalog
+    assert 25 <= len(core_ops) <= 55
+    assert len(adv_ops) >= 25
 
     # Strict Qt-free core invariant
     code = (

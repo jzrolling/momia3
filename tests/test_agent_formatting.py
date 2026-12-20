@@ -45,3 +45,44 @@ def test_system_prompt_instructs_multilingual_matching():
     prompt = build_system_prompt()
     assert "same language as the user" in prompt
     assert "Chinese" in prompt
+
+
+def test_system_prompt_core_capability_map_and_bilingual_search_ops():
+    from momia3.agent.harness import build_core_capability_map
+    from momia3.agent.tools import dispatch_tool
+    from momia3.pipeline.dag import build_dag_catalog
+
+    catalog = build_dag_catalog()
+    cap_map = build_core_capability_map(catalog)
+    assert "midline.extract_midlines" in cap_map
+    assert "outline.extract_outlines" in cap_map
+    assert "characterize.spot_vs_donut" in cap_map
+    assert "segment.declump" in cap_map
+    assert "preprocess.deconvolve" in cap_map
+    # Must stay compact (~350-450 tokens)
+    assert len(cap_map) < 2500
+
+    prompt = build_system_prompt(catalog=catalog)
+    assert "Core momia3 Operator Map" in prompt
+    assert "midline.extract_midlines" in prompt
+
+    class _StubCtrl:
+        def get_catalog(self):
+            return catalog
+
+    ctrl = _StubCtrl()
+
+    # English generic terms & Chinese queries must surface specialized momia3 ops first
+    for q, expected in (
+        ("skeleton", "midline.extract_midlines"),
+        ("centerline", "midline.extract_midlines"),
+        ("提取细胞中轴", "midline.extract_midlines"),
+        ("粘连拆分", "segment.declump"),
+        ("foci photometry", "characterize.spot_vs_donut"),
+        ("反卷积", "preprocess.deconvolve"),
+        ("轮廓", "outline.extract_outlines"),
+    ):
+        out = dispatch_tool(ctrl, "search_ops", {"query": q})
+        assert out.ok, out.error
+        op_names = [item["op"] for item in out.data["ops"]]
+        assert expected in op_names[:3], f"query={q!r} returned {op_names[:5]}"

@@ -108,7 +108,6 @@ _EXCLUDED_OPS = frozenset({
     "segment.unpatchify",
     "segment.declump_result",
     "segment.watershed_instances",
-    "measure.colocalization",
     "localization.compartment_stats",
 })
 _CALIBRATION_OPS = frozenset({
@@ -200,6 +199,8 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "preprocess.scalar_math": ("Basic & Primary Filters", "Arithmetic & Tensor Ops", "numpy / momia3"),
     # Calibration & Illumination
     "calibrate.apply_basic": ("Calibration & Illumination", "Sensor Calibration", "momia3 / BaSiC"),
+    "calibrate.picasso": ("Calibration & Illumination", "Multi-Channel Calibration", "momia3 / PICASSO"),
+    "calibrate.drift_corr_global": ("Calibration & Illumination", "Multi-Channel Calibration", "momia3 / FFT"),
     "preprocess.dark_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
     "preprocess.hot_pixel_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
     "preprocess.vignetting_correct": ("Calibration & Illumination", "Sensor Calibration", "momia3"),
@@ -234,6 +235,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "measure.image_qc": ("Measure & Characterize", "Cell Tables & Multi-Channel", "numba / skimage"),
     "segment.mask_qc": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
     "measure.intensity_stats": ("Measure & Characterize", "Intensity & Texture", "momia3"),
+    "measure.colocalization": ("Measure & Characterize", "Intensity & Texture", "momia3 / skimage"),
     "measure.intensity_moments": ("Measure & Characterize", "Intensity & Texture", "momia3"),
     "measure.texture_haralick": ("Measure & Characterize", "Intensity & Texture", "momia3"),
     "measure.texture_lbp": ("Measure & Characterize", "Intensity & Texture", "skimage"),
@@ -258,7 +260,14 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "characterize.growth_stats": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "analytics.embed_pca_umap": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / PCA+UMAP"),
     "analytics.length_binned_localization": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / GEMATRIA"),
+    "analytics.gematria_nmf": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / GEMATRIA"),
+    "analytics.lineage_conservation": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / Lineage"),
     "analytics.render_plots": ("Measure & Characterize", "Downstream Analytics (Track B)", "momia3 / matplotlib"),
+    "analytics.remove_outliers_batch": ("Measure & Characterize", "Screening & Population Stats", "momia3 / Polars"),
+    "analytics.aggregate_by_group": ("Measure & Characterize", "Screening & Population Stats", "momia3 / Polars"),
+    "analytics.normalize_batch": ("Measure & Characterize", "Screening & Population Stats", "momia3 / ComBat+MAD"),
+    "analytics.dose_trajectory_dtw": ("Measure & Characterize", "Screening & Population Stats", "momia3 / Numba DTW"),
+    "analytics.rank_effect_sizes": ("Measure & Characterize", "Screening & Population Stats", "momia3 / Stats"),
 }
 
 _LABEL_PALETTE = np.array(
@@ -489,22 +498,24 @@ def _classify_output_port(spec: OpSpec) -> tuple[str, PortType] | None:
         "analytics.embed_pca_umap",
     ):
         return "cells", "table"
-    if len(spec.outputs) != 1:
+    if any(v.rstrip("?") == "store" for v in spec.outputs.values()):
         return None
-    out_key, out_kind = next(iter(spec.outputs.items()))
-    base_kind = out_kind.rstrip("?")
-    if base_kind == "array":
-        if out_key == "labels":
-            return out_key, "labels"
-        if out_key == "mask":
-            return out_key, "mask"
-        if out_key in ("image", "dist"):
-            return out_key, "image"
+    if not spec.outputs:
         return None
-    if base_kind in ("table", "table:cells"):
-        return out_key, "table"
-    if base_kind == "json":
-        return out_key, "metrics"
+    # Single output or primary output of a multi-output frame/analytics op
+    for out_key, out_kind in spec.outputs.items():
+        base_kind = out_kind.rstrip("?")
+        if base_kind == "array":
+            if out_key == "labels":
+                return out_key, "labels"
+            if out_key == "mask":
+                return out_key, "mask"
+            if out_key in ("image", "images", "channels", "dist"):
+                return out_key, "image"
+        if base_kind in ("table", "table:cells"):
+            return out_key, "table"
+        if base_kind == "json" and len(spec.outputs) == 1:
+            return out_key, "metrics"
     return None
 
 
@@ -531,6 +542,8 @@ def _port_kind_for_arg(arg_name: str, kind_str: str) -> PortType | None:
         return "midlines"
     if arg_name in ("spots", "puncta", "points"):
         return "points"
+    if arg_name == "codebook" and base == "json":
+        return "metrics"
     if arg_name == "cells":
         return "table"
     if base == "table" or base.startswith("table:"):
@@ -541,7 +554,18 @@ def _port_kind_for_arg(arg_name: str, kind_str: str) -> PortType | None:
 
 
 def _default_params_for_model(model: type[BaseModel], op_name: str) -> dict[str, Any]:
-    params = model.model_validate({}).model_dump(mode="json")
+    try:
+        params = model.model_validate({}).model_dump(mode="json")
+    except Exception:
+        # Defensive fallback for models with required fields (e.g. external plugins)
+        params = {
+            name: (
+                field.default_factory()
+                if field.default_factory is not None
+                else (None if field.is_required() else field.default)
+            )
+            for name, field in model.model_fields.items()
+        }
     params.update(_DEFAULT_OVERRIDES.get(op_name, {}))
     return params
 
@@ -613,7 +637,10 @@ def build_dag_catalog(project_dir: str | Path | None = None) -> dict[str, DagOpD
         in_ports: list[DagPort] = []
         valid = True
         for arg_name, arg_type in spec.inputs.items():
-            if arg_type.rstrip("?") in ("store", "json") and arg_name not in ("outlines", "midlines"):
+            if arg_type.rstrip("?") == "store":
+                valid = False
+                break
+            if arg_type.rstrip("?") == "json" and arg_name not in ("outlines", "midlines", "codebook"):
                 valid = False
                 break
             pk = _port_kind_for_arg(arg_name, arg_type)
