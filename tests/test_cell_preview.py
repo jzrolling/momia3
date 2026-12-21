@@ -759,3 +759,185 @@ def test_shell_multi_project_labels_layer_selector_clears_ghosts():
         assert shell.pick_cell_at(10.0, 10.0) == 1
     finally:
         shell.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Real-Napari regressions (Bugs #1, #2, #3 reproduced on desktop Windows)
+# ---------------------------------------------------------------------------
+
+
+def test_real_napari_labels_contours_left_click_and_roi_manager_non_empty():
+    """Regression for Bugs #1 & #3: real napari.layers.Labels.data_to_world only accepts
+    a single 1D point; vectorized _data_to_world must preserve all N contour vertices so
+    left-click highlight, hover highlight, ROI Manager table, and B-assist writeback work.
+    """
+    from napari.layers import Labels as NapariLabels
+
+    _app()
+    shell = MainShell()
+    try:
+        arr = np.zeros((160, 200), dtype=np.int32)
+        arr[30:55, 40:90] = 3
+        arr[90:120, 100:150] = 7
+
+        # Real napari Labels layer with non-zero Magic Wand translate
+        real_layer = NapariLabels(arr, name="wand result: 3 declump", translate=(10.0, 20.0))
+        viewer = _FakeViewer(layers=[real_layer], step=(0, 0, 0, 0))
+        fake_ov = _attach_fake_hyperview(shell, viewer)
+        shell.set_cell_edit_mode(True)
+
+        # 1. Left-click at world (y=40+10=50, x=60+20=80) -> hits real cell #3
+        press_ev = _FakeMouseEvent(position=(0.0, 0.0, 50.0, 80.0), button=1, ev_type="mouse_press")
+        gen = shell._on_canvas_mouse_drag(viewer, press_ev)
+        next(gen)
+        assert press_ev.handled is True
+        assert shell._selected_cell_ids == [3]
+        assert fake_ov.selection.visible is True
+        # Full contour MUST have many segments (> 20), NOT truncated to 2 vertices!
+        assert len(fake_ov.selection_segments) > 20
+        # World X coordinates must reflect translate_x=+20 (40+20=60 .. 90+20=110)
+        assert float(fake_ov.selection_segments[..., 0].min()) == pytest.approx(59.5, abs=1.5)
+        assert float(fake_ov.selection_segments[..., 0].max()) == pytest.approx(110.5, abs=1.5)
+        press_ev.type = "mouse_release"
+        with pytest.raises(StopIteration):
+            next(gen)
+
+        # 2. ROISession must contain cell:3 with full polygon (>= 20 vertices), NOT 0 ROIs!
+        session = shell._ensure_roi_session()
+        assert "cell:3" in session.current.rois
+        pts_3 = np.asarray(session.current.rois["cell:3"].geometry["points"])
+        assert len(pts_3) > 20
+
+        # 3. Right-click on cell #7 -> context menu selects cell #7 & ROI Manager shows 1 non-empty ROI
+        menu = shell.show_cell_context_menu(y=115.0, x=145.0)  # world -> data (105, 125) -> cell #7
+        assert shell._selected_cell_ids == [7]
+        assert "cell:7" in session.current.rois
+        assert any("Refine Contour in ROI Manager" in a.text() and a.isEnabled() for a in menu.actions())
+
+        # Open ROI Manager window (with fake controller) -> table has Cell #7 & Write to Labels enabled!
+        win = ROIManagerWindow(session, shell.tokens, parent=shell)
+        try:
+            ctrl, _ = _attach_fake_roi_controller(win, viewer)
+            shell._roi_window = win
+            shell._sync_selected_cells_to_roi(arr, layer=real_layer, slice_idx=())
+            assert win.table.rowCount() == 1
+            assert "Cell #7" in win.table.item(0, 1).text()
+            assert win.apply_labels_button.isEnabled() is True
+            assert "cell:7" in ctrl.selected
+
+            # 4. B-assist writeback on real napari Labels preserves all polygon vertices & updates mask!
+            shifted_world_xy = np.array(
+                [[125.0, 105.0], [160.0, 105.0], [160.0, 125.0], [125.0, 125.0]],
+                dtype=np.float32,
+            )
+            n_upd = shell.apply_cell_rois_to_labels({7: shifted_world_xy})
+            assert n_upd == 1
+            # Data pixel (110, 120) corresponds to world (120, 140), inside shifted_world_xy
+            assert int(arr[110, 120]) == 7
+            # Old corner data (90, 100) -> world (100, 120), outside shifted_world_xy -> cleared to 0
+            assert int(arr[90, 100]) == 0
+        finally:
+            win.close()
+            shell._roi_window = None
+    finally:
+        shell.close()
+
+
+def test_canvas_event_filter_shortcuts_and_hover_to_split_S_key():
+    """Regression for Bug #2: canvas eventFilter intercepts S / M / Del / Ctrl+Z / Ctrl+Y / Esc
+    before QtViewer.keyPressEvent swallows them, AND pressing S while hovering (without prior
+    left-click) auto-selects the hovered cell and arms split mode.
+    """
+    from qtpy.QtCore import QEvent
+    from qtpy.QtWidgets import QLineEdit, QWidget
+
+    _app()
+    shell = MainShell()
+    try:
+        arr = np.zeros((100, 120), dtype=np.int32)
+        arr[20:45, 20:70] = 4
+        lyr = Labels(arr, name="Labels")
+        viewer = _FakeViewer(layers=[lyr], step=(0, 0))
+        canvas_widget = QWidget(shell)
+        viewer.window = SimpleNamespace(
+            _qt_viewer=SimpleNamespace(canvas=SimpleNamespace(view=None, native=canvas_widget)),
+            _qt_window=None,
+        )
+        _attach_fake_hyperview(shell, viewer)
+        shell._hook_viewer_shortcuts(viewer)
+        shell.set_cell_edit_mode(True)
+
+        # Hover cell #4 WITHOUT left-clicking it first
+        assert shell._selected_cell_ids == []
+        assert shell.hover_cell_at(30.0, 45.0) == 4
+
+        # Send S KeyPress to canvas_widget (as happens on real Windows PyQt after clicking canvas)
+        ev_s = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_S, Qt.NoModifier)
+        consumed = shell.eventFilter(canvas_widget, ev_s)
+        assert consumed is True
+        assert ev_s.isAccepted()
+        assert shell._selected_cell_ids == [4]
+        assert shell._split_draw_mode is True
+
+        # Esc cancels split mode first without losing selection; second Esc clears selection
+        ev_esc1 = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
+        assert shell.eventFilter(canvas_widget, ev_esc1) is True
+        assert shell._split_draw_mode is False
+        assert shell._selected_cell_ids == [4]
+
+        # ShortcutOverride claims Ctrl+Z so Labels paintbrush undo doesn't shadow LabelEditHistory
+        ev_ovr = QKeyEvent(QEvent.ShortcutOverride, Qt.Key_Z, Qt.ControlModifier)
+        assert shell.eventFilter(canvas_widget, ev_ovr) is True
+        assert ev_ovr.isAccepted()
+
+        # Delete via canvas eventFilter, then Ctrl+Z undo & Ctrl+Y redo via canvas eventFilter
+        ev_del = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier)
+        assert shell.eventFilter(canvas_widget, ev_del) is True
+        assert int((arr == 4).sum()) == 0
+
+        ev_undo = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Z, Qt.ControlModifier)
+        assert shell.eventFilter(canvas_widget, ev_undo) is True
+        assert int((arr == 4).sum()) > 0
+
+        ev_redo = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Y, Qt.ControlModifier)
+        assert shell.eventFilter(canvas_widget, ev_redo) is True
+        assert int((arr == 4).sum()) == 0
+
+        # Must NOT steal key presses when a text input (e.g. Copilot / search box) has focus
+        edit = QLineEdit(shell)
+        edit.show()
+        edit.setFocus()
+        QApplication.processEvents()
+        if QApplication.focusWidget() is edit:
+            ev_s_txt = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_S, Qt.NoModifier)
+            assert shell.eventFilter(canvas_widget, ev_s_txt) is False
+    finally:
+        shell.close()
+
+
+def test_roi_vispy_overlay_disables_depth_test_on_all_visuals():
+    """All VisPy visuals in ROIVispyOverlay must disable depth_test so napari layers never hide them."""
+    # Test with real VisPy visuals on a headless ViewBox scene node (no GL draw required)
+    class _StubView:
+        def __init__(self):
+            from vispy.scene import Node
+
+            self.scene = Node()
+            self.update_count = 0
+            self.canvas = SimpleNamespace(update=self._on_update)
+
+        def _on_update(self):
+            self.update_count += 1
+
+    view = _StubView()
+    ov = ROIVispyOverlay(view, tokens=get_theme_tokens("obsidian"))
+    for vis in (ov.fill, ov.line, ov.dots, ov.selection, ov.hover, ov.handles, ov.draft, ov.draft_points):
+        subvisuals = getattr(vis, "_subvisuals", [vis])
+        for sv in subvisuals:
+            state = getattr(sv, "_gl_state", None) or getattr(getattr(sv, "_vshare", None), "gl_state", {})
+            assert state.get("depth_test") is False, f"{vis} did not disable depth_test"
+
+    segs = np.array([[[10.0, 10.0], [20.0, 10.0]], [[20.0, 10.0], [20.0, 20.0]]], dtype=np.float32)
+    ov.set_selection(segs)
+    assert ov.selection.visible is True
+    assert view.update_count >= 1

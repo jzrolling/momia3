@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from qtpy.QtCore import QSettings, QSize, QTimer, Qt, Signal
+from qtpy.QtCore import QEvent, QSettings, QSize, QTimer, Qt, Signal
 from qtpy.QtGui import QCursor
 from qtpy.QtWidgets import (
     QApplication,
@@ -934,6 +934,8 @@ class MainShell(QWidget):
         self._active_labels_layer_ref: Any | None = None
         self._cell_mouse_hooked = False
         self._viewer_events_hooked = False
+        self._viewer_keys_hooked = False
+        self._filtered_key_targets: list[Any] = []
         self._workflow_popped_out = False
         self._workflow_dag = None
         self._dag_popout = None
@@ -1189,14 +1191,21 @@ class MainShell(QWidget):
         pts_yx: Any,
         slice_idx: tuple[int, ...] = (),
     ) -> Any:
-        """Transform ``(N, 2)`` label pixel ``(y, x)`` coords to canvas world ``(x, y)``."""
+        """Transform ``(N, 2)`` label pixel ``(y, x)`` coords to canvas world ``(x, y)``.
+
+        Note: ``napari.layers.Layer.data_to_world`` only accepts a single 1D point
+        and slices ``pos[-ndim:]`` if passed a 2D array. Use the vectorized
+        ``layer._data_to_world`` transform chain when present, falling back to
+        vectorized ``scale`` / ``translate`` arithmetic.
+        """
         import numpy as np
 
         arr = np.asarray(pts_yx, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) == 0:
             return np.empty((0, 2), dtype=np.float32)
         ndim = int(getattr(getattr(layer, "data", None), "ndim", 2))
-        if hasattr(layer, "data_to_world"):
+        xf = getattr(layer, "_data_to_world", None)
+        if xf is not None and callable(xf):
             try:
                 if ndim > 2:
                     lead = slice_idx if len(slice_idx) == ndim - 2 else (0,) * (ndim - 2)
@@ -1206,8 +1215,9 @@ class MainShell(QWidget):
                     full_d = np.column_stack([lead_cols, arr.astype(np.float64)])
                 else:
                     full_d = arr.astype(np.float64)
-                world = np.asarray(layer.data_to_world(full_d), dtype=np.float32)
-                return np.column_stack([world[:, -1], world[:, -2]]).astype(np.float32, copy=False)
+                world = np.asarray(xf(full_d), dtype=np.float32)
+                if world.ndim == 2 and len(world) == len(arr) and world.shape[1] >= 2:
+                    return np.column_stack([world[:, -1], world[:, -2]]).astype(np.float32, copy=False)
             except Exception:
                 pass
         translate = getattr(layer, "translate", None)
@@ -1231,7 +1241,9 @@ class MainShell(QWidget):
         if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) == 0:
             return np.empty((0, 2), dtype=np.float64)
         ndim = int(getattr(getattr(layer, "data", None), "ndim", 2))
-        if hasattr(layer, "world_to_data"):
+        xf = getattr(layer, "_data_to_world", None)
+        inv = getattr(xf, "inverse", None) if xf is not None else None
+        if inv is not None and callable(inv):
             try:
                 yx_w = np.column_stack([arr[:, 1], arr[:, 0]])
                 if ndim > 2:
@@ -1242,8 +1254,9 @@ class MainShell(QWidget):
                     full_w = np.column_stack([lead_cols, yx_w])
                 else:
                     full_w = yx_w
-                data_pts = np.asarray(layer.world_to_data(full_w), dtype=np.float64)
-                return np.column_stack([data_pts[:, -2], data_pts[:, -1]])
+                data_pts = np.asarray(inv(full_w), dtype=np.float64)
+                if data_pts.ndim == 2 and len(data_pts) == len(arr) and data_pts.shape[1] >= 2:
+                    return np.column_stack([data_pts[:, -2], data_pts[:, -1]])
             except Exception:
                 pass
         translate = getattr(layer, "translate", None)
@@ -1771,28 +1784,86 @@ class MainShell(QWidget):
         self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
         return True
 
+    def _update_canvas_cursor(self) -> None:
+        """Show crosshair cursor when split-line cut mode is armed on the canvas."""
+        hv = getattr(self._viewer_panel, "_hyperview", None)
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        if viewer is None:
+            return
+        try:
+            native = viewer.window._qt_viewer.canvas.native
+            if native is not None and hasattr(native, "setCursor"):
+                if self._split_draw_mode:
+                    native.setCursor(Qt.CrossCursor)
+                else:
+                    native.unsetCursor()
+        except Exception:
+            pass
+
     def set_cell_edit_mode(self, enabled: bool) -> None:
         """Enable or disable interactive A/B cell click/right-click editing on the canvas."""
         self._cell_edit_mode = bool(enabled)
-        if not self._cell_edit_mode:
+        if self._cell_edit_mode:
+            self._ensure_cell_overlay()
+            # Ensure active napari layer is the target Labels layer in pan_zoom mode so
+            # Magic Wand Shapes or Labels brush modes never steal left-clicks.
+            layer = self._active_labels_layer()
+            hv = getattr(self._viewer_panel, "_hyperview", None)
+            viewer = getattr(hv, "viewer", None) if hv is not None else None
+            if layer is not None and viewer is not None:
+                self._active_labels_layer_ref = layer
+                try:
+                    if getattr(viewer.layers.selection, "active", None) is not layer:
+                        viewer.layers.selection.active = layer
+                    if hasattr(layer, "mode") and str(layer.mode) != "pan_zoom":
+                        layer.mode = "pan_zoom"
+                except Exception:
+                    pass
+        else:
             self._split_draw_mode = False
             self._hover_cell_id = 0
             self._set_hover_contour(None, None, (), 0)
             self._set_split_draft_line(None, None)
+        self._update_canvas_cursor()
         btn = getattr(self._app_toolbar, "cell_edit_btn", None)
         if btn is not None and btn.isChecked() != self._cell_edit_mode:
             btn.blockSignals(True)
             btn.setChecked(self._cell_edit_mode)
             btn.blockSignals(False)
 
-    def start_cell_split_mode(self) -> None:
-        """Arm one-shot drag-to-split line cut for the currently selected cell."""
-        if getattr(self, "_selected_cell_ids", ()):
-            self._split_draw_mode = True
+    def start_cell_split_mode(self) -> bool:
+        """Arm one-shot drag-to-split line cut for the selected or currently hovered cell."""
+        if not getattr(self, "_selected_cell_ids", ()):
+            # Auto-promote hovered cell (or cell directly under live viewer cursor)
+            promoted = False
+            hover_cid = int(getattr(self, "_hover_cell_id", 0) or 0)
+            if hover_cid > 0:
+                layer = self._active_labels_layer()
+                sl = self._labels_slice_2d(layer) if layer is not None else None
+                if layer is not None and sl is not None:
+                    arr, slice_idx = sl
+                    cache = self._get_label_cache(layer, arr, slice_idx)
+                    if hover_cid in cache:
+                        self._selected_cell_ids = [hover_cid]
+                        self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
+                        promoted = True
+            if not promoted:
+                hv = getattr(self._viewer_panel, "_hyperview", None)
+                viewer = getattr(hv, "viewer", None) if hv is not None else None
+                cpos = getattr(getattr(viewer, "cursor", None), "position", None)
+                if cpos is not None and len(cpos) >= 2:
+                    cid = self.pick_cell_at(float(cpos[-2]), float(cpos[-1]), additive=False, full_pos=cpos)
+                    promoted = cid > 0
+            if not promoted:
+                return False
+        self._split_draw_mode = True
+        self._update_canvas_cursor()
+        return True
 
     def clear_cell_selection(self) -> None:
         """Clear selected cell IDs, split draft, hover, and B-assist contour highlights."""
         self._clear_cell_interaction_state(clear_history=False)
+        self._update_canvas_cursor()
 
     def show_cell_context_menu(self, global_pos: Any = None, *, y: float | None = None, x: float | None = None) -> QMenu:
         """Build and show the A/B cell-editing right-click context menu."""
@@ -1919,6 +1990,7 @@ class MainShell(QWidget):
                 p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
             self._set_split_draft_line(None, None)
             self._split_draw_mode = False
+            self._update_canvas_cursor()
             self.split_selected_cell(p0, p1, world_coords=True)
             event.handled = True
             return
@@ -1988,49 +2060,130 @@ class MainShell(QWidget):
             viewer.reset_view()
         return True
 
-    def keyPressEvent(self, event: Any) -> None:
+    def _is_text_input_focused(self) -> bool:
         from qtpy.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
 
         focus = QApplication.focusWidget()
-        in_text_input = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
-        if not in_text_input:
-            key = event.key()
-            mods = event.modifiers()
-            if (key == Qt.Key_R and mods == Qt.NoModifier) or (
-                key == Qt.Key_0 and bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
-            ):
-                if self.reset_main_view():
-                    event.accept()
-                    return
-        if self._cell_edit_mode and not in_text_input:
-            key = event.key()
-            mods = event.modifiers()
-            ctrl_or_meta = bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
-            if ctrl_or_meta and key == Qt.Key_Z:
-                ok = self.redo_cell_edit() if bool(mods & Qt.ShiftModifier) else self.undo_cell_edit()
-                if ok:
-                    event.accept()
-                    return
-            elif ctrl_or_meta and key == Qt.Key_Y:
-                if self.redo_cell_edit():
-                    event.accept()
-                    return
-            elif key in (Qt.Key_Delete, Qt.Key_Backspace):
-                if self.delete_selected_cells():
-                    event.accept()
-                    return
-            elif key == Qt.Key_M:
-                if self.merge_selected_cells() is not None:
-                    event.accept()
-                    return
-            elif key == Qt.Key_S and mods == Qt.NoModifier:
-                self.start_cell_split_mode()
-                event.accept()
-                return
-            elif key == Qt.Key_Escape:
+        return isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
+
+    def _handle_shell_key_event(self, event: Any) -> bool:
+        """Unified shortcut dispatcher shared by canvas eventFilter, Qt keyPressEvent, and tests."""
+        if self._is_text_input_focused():
+            return False
+        key = event.key()
+        mods = event.modifiers()
+        ctrl_or_meta = bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
+        if (key == Qt.Key_R and mods == Qt.NoModifier) or (key == Qt.Key_0 and ctrl_or_meta):
+            if self.reset_main_view():
+                return True
+        if not self._cell_edit_mode:
+            return False
+        if ctrl_or_meta and key == Qt.Key_Z:
+            return bool(self.redo_cell_edit() if bool(mods & Qt.ShiftModifier) else self.undo_cell_edit())
+        if ctrl_or_meta and key == Qt.Key_Y:
+            return bool(self.redo_cell_edit())
+        if key in (Qt.Key_Delete, Qt.Key_Backspace) and mods == Qt.NoModifier:
+            return bool(self.delete_selected_cells())
+        if key == Qt.Key_M and mods == Qt.NoModifier:
+            return self.merge_selected_cells() is not None
+        if key == Qt.Key_S and mods == Qt.NoModifier:
+            return bool(self.start_cell_split_mode())
+        if key == Qt.Key_Escape:
+            if self._split_draw_mode:
+                self._split_draw_mode = False
+                self._set_split_draft_line(None, None)
+                self._update_canvas_cursor()
+            else:
                 self.clear_cell_selection()
+            return True
+        return False
+
+    def _should_claim_shortcut_override(self, event: Any) -> bool:
+        """Prevent QtViewer / Labels default keymaps from swallowing active Cell Edit shortcuts."""
+        if self._is_text_input_focused():
+            return False
+        key = event.key()
+        mods = event.modifiers()
+        ctrl_or_meta = bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
+        if (key == Qt.Key_R and mods == Qt.NoModifier) or (key == Qt.Key_0 and ctrl_or_meta):
+            return True
+        if not self._cell_edit_mode:
+            return False
+        if ctrl_or_meta and key in (Qt.Key_Z, Qt.Key_Y):
+            return True
+        if mods == Qt.NoModifier and key in (
+            Qt.Key_S,
+            Qt.Key_M,
+            Qt.Key_Delete,
+            Qt.Key_Backspace,
+            Qt.Key_Escape,
+        ):
+            return True
+        return False
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:
+        ev_type = event.type()
+        if ev_type == QEvent.ShortcutOverride:
+            if self._should_claim_shortcut_override(event):
                 event.accept()
-                return
+                return True
+        elif ev_type == QEvent.KeyPress:
+            if self._handle_shell_key_event(event):
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
+
+    def _hook_viewer_shortcuts(self, viewer: Any) -> None:
+        """Attach canvas eventFilter + napari viewer key bindings so shortcuts work reliably."""
+        if self._viewer_keys_hooked:
+            return
+        targets: list[Any] = []
+        win = getattr(viewer, "window", None)
+        qt_viewer = getattr(win, "_qt_viewer", None) if win is not None else None
+        qt_window = getattr(win, "_qt_window", None) if win is not None else None
+        canvas = getattr(qt_viewer, "canvas", None) if qt_viewer is not None else None
+        native = getattr(canvas, "native", None) if canvas is not None else None
+        for obj in (native, qt_viewer, qt_window):
+            if obj is not None and hasattr(obj, "installEventFilter") and obj not in self._filtered_key_targets:
+                try:
+                    obj.installEventFilter(self)
+                    targets.append(obj)
+                except Exception:
+                    pass
+        self._filtered_key_targets.extend(targets)
+
+        # Also bind on viewer.bind_key as fallback for programmatic napari key dispatch
+        if hasattr(viewer, "bind_key"):
+            def _bind(key_str: str, fn) -> None:
+                try:
+                    viewer.bind_key(key_str, fn, overwrite=True)
+                except Exception:
+                    pass
+
+            _bind("s", lambda _v: self.start_cell_split_mode() if self._cell_edit_mode else None)
+            _bind("m", lambda _v: self.merge_selected_cells() if self._cell_edit_mode else None)
+            _bind("Delete", lambda _v: self.delete_selected_cells() if self._cell_edit_mode else None)
+            _bind("Backspace", lambda _v: self.delete_selected_cells() if self._cell_edit_mode else None)
+            _bind(
+                "Escape",
+                lambda _v: (
+                    (setattr(self, "_split_draw_mode", False), self._set_split_draft_line(None, None), self._update_canvas_cursor())
+                    if self._split_draw_mode
+                    else self.clear_cell_selection()
+                )
+                if self._cell_edit_mode
+                else None,
+            )
+            _bind("Control-z", lambda _v: self.undo_cell_edit() if self._cell_edit_mode else None)
+            _bind("Control-y", lambda _v: self.redo_cell_edit() if self._cell_edit_mode else None)
+            _bind("Control-Shift-z", lambda _v: self.redo_cell_edit() if self._cell_edit_mode else None)
+            _bind("r", lambda _v: self.reset_main_view())
+        self._viewer_keys_hooked = True
+
+    def keyPressEvent(self, event: Any) -> None:
+        if self._handle_shell_key_event(event):
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def _notify(self, _message: str) -> None:
@@ -2238,6 +2391,7 @@ class MainShell(QWidget):
                 self._viewer_events_hooked = True
             except Exception:
                 pass
+        self._hook_viewer_shortcuts(widget.viewer)
         self._ensure_composer()
 
     def _sync_magic_button(self, enabled: bool) -> None:
@@ -2744,6 +2898,14 @@ class MainShell(QWidget):
             self._roi_window = win
         else:
             self._roi_window.attach_viewer(viewer)
+        # Ensure currently selected cell contours are freshly populated in ROI Manager
+        if self._selected_cell_ids:
+            layer = self._active_labels_layer()
+            sl = self._labels_slice_2d(layer) if layer is not None else None
+            if layer is not None and sl is not None:
+                arr, slice_idx = sl
+                cache = self._get_label_cache(layer, arr, slice_idx)
+                self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
         self._roi_window.show()
         self._roi_window.raise_()
         self._roi_window.activateWindow()

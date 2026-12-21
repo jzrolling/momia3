@@ -392,7 +392,7 @@ class ROIOverlayController:
 
     def _on_mouse_drag(self, _viewer: Any, event: Any):
         """Napari drag callbacks are generators: press → move* → release."""
-        if getattr(event, "type", "") != "mouse_press":
+        if getattr(event, "type", "") != "mouse_press" or getattr(event, "handled", False):
             return
         xy = self._xy(event)
         if xy is None:
