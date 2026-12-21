@@ -384,6 +384,7 @@ def _register_builtins() -> None:
     """Import the built-in op modules so their ``@register`` hooks run."""
     from momia3.pipeline import (  # noqa: F401
         features,
+        geometry_steps,
         io_nd2,
         io_ops,
         localization_steps,

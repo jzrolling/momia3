@@ -17,6 +17,7 @@ from momia3.ops import (
     basic_correction,
     characterize,
     features,
+    geometry,
     localization,
     measure,
     midline,
@@ -29,6 +30,7 @@ from momia3.ops import (
 from momia3.ops.basic_correction import *
 from momia3.ops.characterize import *
 from momia3.ops.features import *
+from momia3.ops.geometry import *
 from momia3.ops.localization import *
 from momia3.ops.measure import *
 from momia3.ops.midline import *
@@ -41,7 +43,7 @@ from momia3.ops.track import *
 __all__ = sorted(
     {
         name
-        for module in (preprocess, segment, measure, outline, midline, characterize, features, localization, track, polygon)
+        for module in (preprocess, segment, measure, outline, midline, characterize, features, geometry, localization, track, polygon)
         for name in module.__all__
     }
 )
