@@ -188,6 +188,7 @@ class _ViewerPanel(_Panel):
     workflow_mode_toggled = Signal(bool)
     reset_view_requested = Signal()
     scene_changed = Signal(int)
+    labels_layer_changed = Signal(str)
     roi_requested = Signal()
     plugins_requested = Signal()
     download_weights_requested = Signal()
@@ -227,6 +228,13 @@ class _ViewerPanel(_Panel):
         self._stage_map_button.setToolTip("Show / hide Spatial Stage & Multi-FOV Thumbnail Navigator")
         self._stage_map_button.toggled.connect(self._toggle_stage_map)
         tb.addWidget(self._stage_map_button)
+
+        self._labels_layer_combo = QComboBox()
+        self._labels_layer_combo.setObjectName("ViewerLabelsLayerCombo")
+        self._labels_layer_combo.setToolTip("Switch active project labels/<name> layer")
+        self._labels_layer_combo.setVisible(False)
+        self._labels_layer_combo.currentIndexChanged.connect(self._on_labels_layer_index)
+        tb.addWidget(self._labels_layer_combo)
         tb.addStretch(1)
 
         self._center_button = QPushButton("Center")
@@ -418,6 +426,30 @@ class _ViewerPanel(_Panel):
             if self._stage_map is not None:
                 self._stage_map.set_active_scene(index)
             self.scene_changed.emit(index)
+
+    def set_labels_layers(
+        self,
+        layer_names: list[str] | tuple[str, ...],
+        active: str | None = None,
+    ) -> None:
+        names = [str(n) for n in layer_names if str(n)]
+        self._labels_layer_combo.blockSignals(True)
+        self._labels_layer_combo.clear()
+        if names:
+            for name in names:
+                self._labels_layer_combo.addItem(f"labels/{name}", name)
+            idx = names.index(active) if (active and active in names) else 0
+            self._labels_layer_combo.setCurrentIndex(idx)
+            self._labels_layer_combo.setVisible(len(names) >= 1)
+        else:
+            self._labels_layer_combo.setVisible(False)
+        self._labels_layer_combo.blockSignals(False)
+
+    def _on_labels_layer_index(self, index: int) -> None:
+        if index >= 0:
+            name = self._labels_layer_combo.itemData(index)
+            if name:
+                self.labels_layer_changed.emit(str(name))
 
 
 class _InspectorPanel(_Panel):
@@ -894,7 +926,14 @@ class MainShell(QWidget):
         self._cell_edit_mode = False
         self._split_draw_mode = False
         self._selected_cell_ids: list[int] = []
+        self._hover_cell_id: int = 0
+        self._cell_overlay: Any | None = None
+        self._label_caches: dict[tuple[int, tuple[int, ...]], Any] = {}
+        self._label_histories: dict[tuple[int, tuple[int, ...]], Any] = {}
+        self._active_project_labels_name: str | None = None
+        self._active_labels_layer_ref: Any | None = None
         self._cell_mouse_hooked = False
+        self._viewer_events_hooked = False
         self._workflow_popped_out = False
         self._workflow_dag = None
         self._dag_popout = None
@@ -929,6 +968,7 @@ class MainShell(QWidget):
         viewer.workflow_mode_toggled.connect(self.set_workflow_mode)
         viewer.reset_view_requested.connect(self.reset_main_view)
         viewer.scene_changed.connect(self._on_scene_changed)
+        viewer.labels_layer_changed.connect(self._on_project_labels_layer_selected)
         viewer.roi_requested.connect(self.open_roi_manager)
         viewer.plugins_requested.connect(self.open_plugins)
         viewer.download_weights_requested.connect(self.open_omnipose_weights_dialog)
@@ -1026,6 +1066,11 @@ class MainShell(QWidget):
                     pass
                 widget.setStyleSheet(qss)
 
+        if self._roi_window is not None and hasattr(self._roi_window, "apply_tokens"):
+            self._roi_window.apply_tokens(self.tokens)
+        if self._cell_overlay is not None:
+            self._cell_overlay.apply_tokens(self.tokens)
+            self._refresh_cell_overlay()
         if self._workflow_dag is not None:
             self._workflow_dag.set_tokens(self.tokens)
         if getattr(self._inspector, "copilot_panel", None) is not None:
@@ -1066,102 +1111,674 @@ class MainShell(QWidget):
         if hv is None:
             return None
         viewer = hv.viewer
+        active = getattr(getattr(viewer.layers, "selection", None), "active", None)
+        if active is not None and active.__class__.__name__ == "Labels" and active in viewer.layers:
+            return active
         for candidate in ("Labels (Project)", "Labels"):
             if candidate in viewer.layers:
-                return viewer.layers[candidate]
+                lyr = viewer.layers[candidate]
+                if lyr.__class__.__name__ == "Labels" and getattr(lyr, "visible", True):
+                    return lyr
+        for layer in reversed(list(viewer.layers)):
+            if layer.__class__.__name__ == "Labels" and getattr(layer, "visible", True):
+                return layer
         for layer in reversed(list(viewer.layers)):
             if layer.__class__.__name__ == "Labels":
                 return layer
         return None
 
-    def _sync_selected_cells_to_roi(self, labels_arr: Any) -> None:
+    def _labels_slice_2d(self, layer: Any) -> tuple[Any, tuple[int, ...]] | None:
+        """Return writable 2D ``(slice_view, leading_index_tuple)`` for the current viewer dims step."""
+        data = getattr(layer, "data", None)
+        if data is None or getattr(data, "ndim", 0) < 2 or getattr(data, "size", 0) == 0:
+            return None
+        ndim = int(data.ndim)
+        if ndim == 2:
+            return data, ()
+        hv = self._viewer_panel._hyperview
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        raw_step = getattr(getattr(viewer, "dims", None), "current_step", None)
+        leading = ndim - 2
+        if raw_step is not None and len(raw_step) >= ndim:
+            step_lead = raw_step[len(raw_step) - ndim : len(raw_step) - 2]
+        elif raw_step is not None and len(raw_step) >= leading:
+            step_lead = raw_step[:leading]
+        else:
+            step_lead = (0,) * leading
+        idx = tuple(
+            int(max(0, min(int(step_lead[i]), int(data.shape[i]) - 1)))
+            for i in range(leading)
+        )
+        return data[idx], idx
+
+    def _world_to_label_yx(
+        self,
+        layer: Any,
+        y_world: float,
+        x_world: float,
+        *,
+        full_pos: Any = None,
+        slice_idx: tuple[int, ...] = (),
+    ) -> tuple[float, float]:
+        """Map canvas world coordinates to 2D pixel ``(y, x)`` inside ``layer`` (respects translate/scale)."""
+        ndim = int(getattr(getattr(layer, "data", None), "ndim", 2))
+        if hasattr(layer, "world_to_data"):
+            try:
+                if full_pos is not None and len(full_pos) >= ndim:
+                    world_vec = tuple(float(v) for v in full_pos[-ndim:])
+                elif ndim > 2:
+                    lead = slice_idx if len(slice_idx) == ndim - 2 else (0,) * (ndim - 2)
+                    world_vec = (*[float(v) for v in lead], float(y_world), float(x_world))
+                else:
+                    world_vec = (float(y_world), float(x_world))
+                dpos = layer.world_to_data(world_vec)
+                return float(dpos[-2]), float(dpos[-1])
+            except Exception:
+                pass
+        translate = getattr(layer, "translate", None)
+        scale = getattr(layer, "scale", None)
+        ty = float(translate[-2]) if (translate is not None and len(translate) >= 2) else 0.0
+        tx = float(translate[-1]) if (translate is not None and len(translate) >= 2) else 0.0
+        sy = float(scale[-2]) if (scale is not None and len(scale) >= 2 and abs(float(scale[-2])) > 1e-12) else 1.0
+        sx = float(scale[-1]) if (scale is not None and len(scale) >= 2 and abs(float(scale[-1])) > 1e-12) else 1.0
+        return (float(y_world) - ty) / sy, (float(x_world) - tx) / sx
+
+    def _label_yx_to_world_xy(
+        self,
+        layer: Any,
+        pts_yx: Any,
+        slice_idx: tuple[int, ...] = (),
+    ) -> Any:
+        """Transform ``(N, 2)`` label pixel ``(y, x)`` coords to canvas world ``(x, y)``."""
+        import numpy as np
+
+        arr = np.asarray(pts_yx, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) == 0:
+            return np.empty((0, 2), dtype=np.float32)
+        ndim = int(getattr(getattr(layer, "data", None), "ndim", 2))
+        if hasattr(layer, "data_to_world"):
+            try:
+                if ndim > 2:
+                    lead = slice_idx if len(slice_idx) == ndim - 2 else (0,) * (ndim - 2)
+                    lead_cols = np.broadcast_to(
+                        np.asarray(lead, dtype=np.float64)[None, :], (len(arr), ndim - 2)
+                    )
+                    full_d = np.column_stack([lead_cols, arr.astype(np.float64)])
+                else:
+                    full_d = arr.astype(np.float64)
+                world = np.asarray(layer.data_to_world(full_d), dtype=np.float32)
+                return np.column_stack([world[:, -1], world[:, -2]]).astype(np.float32, copy=False)
+            except Exception:
+                pass
+        translate = getattr(layer, "translate", None)
+        scale = getattr(layer, "scale", None)
+        ty = float(translate[-2]) if (translate is not None and len(translate) >= 2) else 0.0
+        tx = float(translate[-1]) if (translate is not None and len(translate) >= 2) else 0.0
+        sy = float(scale[-2]) if (scale is not None and len(scale) >= 2) else 1.0
+        sx = float(scale[-1]) if (scale is not None and len(scale) >= 2) else 1.0
+        return np.column_stack([arr[:, 1] * sx + tx, arr[:, 0] * sy + ty]).astype(np.float32, copy=False)
+
+    def _world_xy_to_label_yx(
+        self,
+        layer: Any,
+        pts_xy: Any,
+        slice_idx: tuple[int, ...] = (),
+    ) -> Any:
+        """Transform ``(N, 2)`` canvas world ``(x, y)`` coords back to label pixel ``(y, x)``."""
+        import numpy as np
+
+        arr = np.asarray(pts_xy, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) == 0:
+            return np.empty((0, 2), dtype=np.float64)
+        ndim = int(getattr(getattr(layer, "data", None), "ndim", 2))
+        if hasattr(layer, "world_to_data"):
+            try:
+                yx_w = np.column_stack([arr[:, 1], arr[:, 0]])
+                if ndim > 2:
+                    lead = slice_idx if len(slice_idx) == ndim - 2 else (0,) * (ndim - 2)
+                    lead_cols = np.broadcast_to(
+                        np.asarray(lead, dtype=np.float64)[None, :], (len(arr), ndim - 2)
+                    )
+                    full_w = np.column_stack([lead_cols, yx_w])
+                else:
+                    full_w = yx_w
+                data_pts = np.asarray(layer.world_to_data(full_w), dtype=np.float64)
+                return np.column_stack([data_pts[:, -2], data_pts[:, -1]])
+            except Exception:
+                pass
+        translate = getattr(layer, "translate", None)
+        scale = getattr(layer, "scale", None)
+        ty = float(translate[-2]) if (translate is not None and len(translate) >= 2) else 0.0
+        tx = float(translate[-1]) if (translate is not None and len(translate) >= 2) else 0.0
+        sy = float(scale[-2]) if (scale is not None and len(scale) >= 2 and abs(float(scale[-2])) > 1e-12) else 1.0
+        sx = float(scale[-1]) if (scale is not None and len(scale) >= 2 and abs(float(scale[-1])) > 1e-12) else 1.0
+        return np.column_stack([(arr[:, 1] - ty) / sy, (arr[:, 0] - tx) / sx])
+
+    def _get_label_cache(self, layer: Any, arr: Any, slice_idx: tuple[int, ...]) -> Any:
+        from ..ops.label_edit import LabelBBoxCache
+
+        key = (id(layer.data), slice_idx)
+        cache = self._label_caches.get(key)
+        if cache is None or cache.shape != tuple(int(s) for s in arr.shape):
+            cache = LabelBBoxCache(arr)
+            if len(self._label_caches) >= 8:
+                self._label_caches.pop(next(iter(self._label_caches)))
+            self._label_caches[key] = cache
+        return cache
+
+    def _get_label_history(self, layer: Any, slice_idx: tuple[int, ...]) -> Any:
+        from ..ops.label_edit import LabelEditHistory
+
+        key = (id(layer.data), slice_idx)
+        history = self._label_histories.get(key)
+        if history is None:
+            history = LabelEditHistory(max_entries=50)
+            if len(self._label_histories) >= 8:
+                self._label_histories.pop(next(iter(self._label_histories)))
+            self._label_histories[key] = history
+        return history
+
+    @staticmethod
+    def _refresh_labels_layer(layer: Any) -> None:
+        """Trigger minimal napari slice refresh without full data-setter re-validation."""
+        if hasattr(layer, "refresh"):
+            try:
+                layer.refresh()
+                return
+            except Exception:
+                pass
+        layer.data = layer.data
+
+    def _ensure_cell_overlay(self) -> Any | None:
+        """Lazily attach lightweight persistent Vispy overlay for hover/selection/split draft."""
+        if self._cell_overlay is not None:
+            return self._cell_overlay
+        hv = self._viewer_panel._hyperview
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        if viewer is None:
+            return None
+        try:
+            view = viewer.window._qt_viewer.canvas.view
+        except Exception:
+            return None
+        if view is None or not hasattr(view, "scene"):
+            return None
+        try:
+            from .roi_overlay import ROIVispyOverlay
+
+            self._cell_overlay = ROIVispyOverlay(view, tokens=self.tokens)
+        except Exception:
+            self._cell_overlay = None
+        return self._cell_overlay
+
+    @staticmethod
+    def _closed_contour_segments(contours_xy: list[Any]) -> Any:
+        import numpy as np
+
+        parts = []
+        for pts in contours_xy:
+            arr = np.asarray(pts, dtype=np.float32)
+            if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 2:
+                continue
+            loop = np.vstack([arr, arr[:1]])
+            parts.append(np.stack([loop[:-1], loop[1:]], axis=1))
+        if not parts:
+            return np.empty((0, 2, 2), dtype=np.float32)
+        return np.concatenate(parts, axis=0).astype(np.float32, copy=False)
+
+    def _refresh_cell_overlay(self, contours_xy: dict[int, Any] | None = None) -> None:
+        """Update persistent lightweight selection highlight when ROI Manager is closed."""
+        import numpy as np
+
+        overlay = self._ensure_cell_overlay()
+        if overlay is None:
+            return
+        roi_ctrl = getattr(self._roi_window, "controller", None) if self._roi_window is not None else None
+        if roi_ctrl is not None and self._roi_window.isVisible():
+            # ROI Manager renders selection + editable vertex handles; avoid duplicate stroke
+            overlay.set_selection(np.empty((0, 2, 2), dtype=np.float32))
+            return
+        if contours_xy is None:
+            layer = self._active_labels_layer()
+            sl = self._labels_slice_2d(layer) if layer is not None else None
+            contours_xy = {}
+            if layer is not None and sl is not None:
+                from ..ops.label_edit import label_contour_points
+
+                arr, slice_idx = sl
+                cache = self._get_label_cache(layer, arr, slice_idx)
+                for cid in list(getattr(self, "_selected_cell_ids", ())):
+                    pts_yx = label_contour_points(arr, cid, cache=cache)
+                    if pts_yx is not None:
+                        contours_xy[int(cid)] = self._label_yx_to_world_xy(layer, pts_yx, slice_idx)
+        segs = self._closed_contour_segments(list(contours_xy.values()))
+        overlay.set_selection(segs)
+
+    def _set_hover_contour(self, layer: Any | None, arr: Any | None, slice_idx: tuple[int, ...], cid: int) -> None:
+        import numpy as np
+
+        overlay = self._ensure_cell_overlay()
+        if overlay is None:
+            return
+        if cid <= 0 or layer is None or arr is None:
+            overlay.set_hover(np.empty((0, 2, 2), dtype=np.float32))
+            return
+        from ..ops.label_edit import label_contour_points
+
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        pts_yx = label_contour_points(arr, cid, cache=cache)
+        if pts_yx is None:
+            overlay.set_hover(np.empty((0, 2, 2), dtype=np.float32))
+            return
+        pts_xy = self._label_yx_to_world_xy(layer, pts_yx, slice_idx)
+        overlay.set_hover(self._closed_contour_segments([pts_xy]))
+
+    def _set_split_draft_line(
+        self, p0_yx: tuple[float, float] | None, p1_yx: tuple[float, float] | None
+    ) -> None:
+        import numpy as np
+
+        overlay = self._ensure_cell_overlay()
+        if overlay is None:
+            return
+        if p0_yx is None or p1_yx is None:
+            overlay.clear_draft()
+            return
+        pts_xy = np.array([[p0_yx[1], p0_yx[0]], [p1_yx[1], p1_yx[0]]], dtype=np.float32)
+        segs = np.array([[pts_xy[0], pts_xy[1]]], dtype=np.float32)
+        overlay.set_draft(segs, pts_xy)
+
+    def _clear_cell_interaction_state(self, *, clear_history: bool = False) -> None:
+        """Reset selected/hovered cells, split draft, and stale B-assist contours (no ghosts)."""
+        import numpy as np
+
+        self._selected_cell_ids = []
+        self._hover_cell_id = 0
+        self._split_draw_mode = False
+        if clear_history:
+            self._label_caches.clear()
+            self._label_histories.clear()
+        if self._cell_overlay is not None:
+            self._cell_overlay.set_selection(np.empty((0, 2, 2), dtype=np.float32))
+            self._cell_overlay.set_hover(np.empty((0, 2, 2), dtype=np.float32))
+            self._cell_overlay.clear_draft()
+        if self._roi_window is not None:
+            self._roi_window.sync_cell_contours({}, label="selected_cell", coords_order="xy")
+        elif self._roi_session is not None:
+            self._roi_session.sync_cell_contours({}, label="selected_cell", coords_order="xy")
+
+    def _on_dims_step_changed(self, _event: Any = None) -> None:
+        if self._selected_cell_ids or self._hover_cell_id or self._split_draw_mode:
+            self._clear_cell_interaction_state(clear_history=False)
+
+    def _on_active_layer_changed(self, _event: Any = None) -> None:
+        layer = self._active_labels_layer()
+        if layer is not self._active_labels_layer_ref:
+            self._active_labels_layer_ref = layer
+            self._clear_cell_interaction_state(clear_history=False)
+
+    def _on_layer_removed(self, event: Any = None) -> None:
+        removed = getattr(event, "value", None)
+        if removed is not None and removed is self._active_labels_layer_ref:
+            self._active_labels_layer_ref = None
+            self._clear_cell_interaction_state(clear_history=True)
+
+    def _on_roi_window_closed(self) -> None:
+        self._refresh_cell_overlay()
+
+    def _sync_selected_cells_to_roi(
+        self,
+        labels_arr: Any,
+        *,
+        layer: Any | None = None,
+        slice_idx: tuple[int, ...] = (),
+        cache: Any | None = None,
+    ) -> None:
         import numpy as np
         from ..ops.label_edit import label_contour_points
 
+        lyr = layer if layer is not None else self._active_labels_layer()
+        if cache is None and lyr is not None:
+            cache = self._get_label_cache(lyr, labels_arr, slice_idx)
         selected = list(getattr(self, "_selected_cell_ids", ()))
-        contours: dict[int, np.ndarray] = {}
+        contours_xy: dict[int, np.ndarray] = {}
         for cid in selected:
-            pts = label_contour_points(labels_arr, cid)
-            if pts is not None:
-                contours[int(cid)] = pts
+            pts_yx = label_contour_points(labels_arr, cid, cache=cache)
+            if pts_yx is not None:
+                if lyr is not None:
+                    contours_xy[int(cid)] = self._label_yx_to_world_xy(lyr, pts_yx, slice_idx)
+                else:
+                    contours_xy[int(cid)] = np.column_stack([pts_yx[:, 1], pts_yx[:, 0]]).astype(np.float32)
         session = self._ensure_roi_session()
+        sel_color = getattr(self.tokens.palette, "overlay_selection", "#ff9f1c")
         if self._roi_window is not None:
-            self._roi_window.sync_cell_contours(contours, label="selected_cell")
+            self._roi_window.sync_cell_contours(
+                contours_xy, label="selected_cell", color=sel_color, coords_order="xy"
+            )
         else:
-            session.sync_cell_contours(contours, label="selected_cell")
+            session.sync_cell_contours(
+                contours_xy, label="selected_cell", color=sel_color, coords_order="xy"
+            )
+        self._refresh_cell_overlay(contours_xy)
 
-    def pick_cell_at(self, y: float, x: float, *, additive: bool = False) -> int:
+    def hover_cell_at(self, y: float, x: float, *, full_pos: Any = None) -> int:
+        """O(1) hover hit-test; extracts contour only when hovered cell ID changes."""
+        from ..ops.label_edit import pick_label_at
+
+        layer = self._active_labels_layer()
+        if layer is None:
+            if self._hover_cell_id != 0:
+                self._hover_cell_id = 0
+                self._set_hover_contour(None, None, (), 0)
+            return 0
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return 0
+        arr, slice_idx = sl
+        yd, xd = self._world_to_label_yx(layer, y, x, full_pos=full_pos, slice_idx=slice_idx)
+        cid = pick_label_at(arr, yd, xd)
+        if cid == self._hover_cell_id:
+            return cid
+        self._hover_cell_id = cid
+        self._set_hover_contour(layer, arr, slice_idx, cid)
+        return cid
+
+    def pick_cell_at(
+        self,
+        y: float,
+        x: float,
+        *,
+        additive: bool = False,
+        full_pos: Any = None,
+    ) -> int:
         """A-primary O(1) cell hit-test on active Labels + B-assist contour highlight."""
         from ..ops.label_edit import pick_label_at
 
         layer = self._active_labels_layer()
         if layer is None:
             return 0
-        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
-        cid = pick_label_at(arr, y, x)
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return 0
+        arr, slice_idx = sl
+        self._active_labels_layer_ref = layer
+        yd, xd = self._world_to_label_yx(layer, y, x, full_pos=full_pos, slice_idx=slice_idx)
+        cid = pick_label_at(arr, yd, xd)
         selected: list[int] = list(getattr(self, "_selected_cell_ids", ())) if additive else []
         if cid > 0 and cid not in selected:
             selected.append(cid)
         self._selected_cell_ids = selected
-        self._sync_selected_cells_to_roi(arr)
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
         return cid
 
     def delete_selected_cells(self) -> int:
-        """Delete currently selected cell instance(s) in place inside local bbox."""
-        from ..ops.label_edit import delete_label
+        """Delete currently selected cell instance(s) in place inside local bbox (undoable)."""
+        from ..ops.label_edit import LabelPatch, delete_label, union_bboxes
 
         layer = self._active_labels_layer()
         if layer is None:
             return 0
-        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return 0
+        arr, slice_idx = sl
+        sel_before = list(getattr(self, "_selected_cell_ids", ()))
+        if not sel_before:
+            return 0
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        region = union_bboxes([cache.bbox(cid, pad=0) for cid in sel_before], shape=arr.shape)
+        if region is None:
+            return 0
+        y0, y1, x0, x1 = region
+        before = arr[y0:y1, x0:x1].copy()
         removed = 0
-        for cid in list(getattr(self, "_selected_cell_ids", ())):
-            if delete_label(arr, cid):
+        for cid in sel_before:
+            if delete_label(arr, cid, cache=cache):
                 removed += 1
         if removed:
+            after = arr[y0:y1, x0:x1].copy()
+            history = self._get_label_history(layer, slice_idx)
+            history.record(
+                LabelPatch(
+                    bbox=region,
+                    before=before,
+                    after=after,
+                    description=f"Delete {removed} cell(s)",
+                    selected_before=tuple(sel_before),
+                    selected_after=(),
+                    affected_ids=tuple(sorted(set(int(c) for c in sel_before if int(c) > 0))),
+                )
+            )
             self._selected_cell_ids = []
-            layer.data = layer.data
-            self._sync_selected_cells_to_roi(arr)
+            self._hover_cell_id = 0
+            self._set_hover_contour(None, None, (), 0)
+            self._refresh_labels_layer(layer)
+            self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
         return removed
 
     def merge_selected_cells(self) -> int | None:
-        """Merge multiple selected cells into the first selected cell ID."""
-        from ..ops.label_edit import merge_labels
+        """Merge multiple selected cells into the first selected cell ID (undoable)."""
+        from ..ops.label_edit import LabelPatch, merge_labels, union_bboxes
 
         layer = self._active_labels_layer()
         if layer is None:
             return None
-        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
-        target = merge_labels(arr, list(getattr(self, "_selected_cell_ids", ())))
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return None
+        arr, slice_idx = sl
+        sel_before = list(getattr(self, "_selected_cell_ids", ()))
+        if len(sel_before) < 2:
+            return None
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        region = union_bboxes([cache.bbox(cid, pad=0) for cid in sel_before], shape=arr.shape)
+        if region is None:
+            return None
+        y0, y1, x0, x1 = region
+        before = arr[y0:y1, x0:x1].copy()
+        target = merge_labels(arr, sel_before, cache=cache)
         if target is not None:
+            after = arr[y0:y1, x0:x1].copy()
+            history = self._get_label_history(layer, slice_idx)
+            history.record(
+                LabelPatch(
+                    bbox=region,
+                    before=before,
+                    after=after,
+                    description=f"Merge {len(sel_before)} cells -> #{target}",
+                    selected_before=tuple(sel_before),
+                    selected_after=(int(target),),
+                    affected_ids=tuple(sorted(set(int(c) for c in sel_before if int(c) > 0))),
+                )
+            )
             self._selected_cell_ids = [target]
-            layer.data = layer.data
-            self._sync_selected_cells_to_roi(arr)
+            self._refresh_labels_layer(layer)
+            self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
         return target
 
     def split_selected_cell(
-        self, p0_yx: tuple[float, float], p1_yx: tuple[float, float]
+        self,
+        p0_yx: tuple[float, float],
+        p1_yx: tuple[float, float],
+        *,
+        world_coords: bool = True,
     ) -> int | None:
-        """Split the selected cell along segment ``p0_yx -> p1_yx``."""
-        from ..ops.label_edit import split_label_by_line
+        """Split the selected cell along segment ``p0_yx -> p1_yx`` (undoable)."""
+        from ..ops.label_edit import LabelPatch, split_label_by_line
 
         selected = list(getattr(self, "_selected_cell_ids", ()))
         layer = self._active_labels_layer()
         if layer is None or not selected:
             return None
-        arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
-        new_id = split_label_by_line(arr, selected[0], p0_yx, p1_yx)
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return None
+        arr, slice_idx = sl
+        cid = int(selected[0])
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        region = cache.bbox(cid, pad=2)
+        if region is None:
+            return None
+        if world_coords:
+            p0 = self._world_to_label_yx(layer, p0_yx[0], p0_yx[1], slice_idx=slice_idx)
+            p1 = self._world_to_label_yx(layer, p1_yx[0], p1_yx[1], slice_idx=slice_idx)
+        else:
+            p0, p1 = p0_yx, p1_yx
+        y0, y1, x0, x1 = region
+        before = arr[y0:y1, x0:x1].copy()
+        new_id = split_label_by_line(arr, cid, p0, p1, cache=cache)
         if new_id is not None:
-            self._selected_cell_ids = [selected[0], new_id]
-            layer.data = layer.data
-            self._sync_selected_cells_to_roi(arr)
+            after = arr[y0:y1, x0:x1].copy()
+            history = self._get_label_history(layer, slice_idx)
+            history.record(
+                LabelPatch(
+                    bbox=region,
+                    before=before,
+                    after=after,
+                    description=f"Split #{cid} -> #{cid}, #{new_id}",
+                    selected_before=tuple(selected),
+                    selected_after=(cid, int(new_id)),
+                    affected_ids=(cid, int(new_id)),
+                )
+            )
+            self._selected_cell_ids = [cid, new_id]
+            self._refresh_labels_layer(layer)
+            self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
         return new_id
+
+    def apply_cell_rois_to_labels(
+        self,
+        contours_xy: dict[int, Any],
+        *,
+        allow_overwrite: bool = False,
+    ) -> int:
+        """Rasterize B-assist edited ROI polygon contours back into the active Labels layer."""
+        import numpy as np
+        from ..ops.label_edit import LabelPatch, rasterize_polygon_to_label, union_bboxes
+
+        if not contours_xy:
+            return 0
+        layer = self._active_labels_layer()
+        if layer is None:
+            return 0
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return 0
+        arr, slice_idx = sl
+        cache = self._get_label_cache(layer, arr, slice_idx)
+
+        local_polys: list[tuple[int, np.ndarray, tuple[int, int, int, int] | None]] = []
+        boxes: list[tuple[int, int, int, int] | None] = []
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        for cid_raw, poly_xy in contours_xy.items():
+            cid = int(cid_raw)
+            if cid <= 0:
+                continue
+            pts_yx = self._world_xy_to_label_yx(layer, poly_xy, slice_idx)
+            if len(pts_yx) < 3 or not np.isfinite(pts_yx).all():
+                continue
+            py0 = max(0, int(np.floor(float(pts_yx[:, 0].min()))) - 1)
+            py1 = min(h, int(np.ceil(float(pts_yx[:, 0].max()))) + 2)
+            px0 = max(0, int(np.floor(float(pts_yx[:, 1].min()))) - 1)
+            px1 = min(w, int(np.ceil(float(pts_yx[:, 1].max()))) + 2)
+            poly_bb = (py0, py1, px0, px1) if (py1 > py0 and px1 > px0) else None
+            boxes.append(cache.bbox(cid, pad=0))
+            boxes.append(poly_bb)
+            local_polys.append((cid, pts_yx, poly_bb))
+
+        region = union_bboxes(boxes, shape=(h, w), pad=1)
+        if region is None or not local_polys:
+            return 0
+        y0, y1, x0, x1 = region
+        before = arr[y0:y1, x0:x1].copy()
+        sel_before = tuple(getattr(self, "_selected_cell_ids", ()))
+        updated = 0
+        affected: set[int] = set()
+        for cid, pts_yx, _ in local_polys:
+            changed_bb = rasterize_polygon_to_label(
+                arr,
+                cid,
+                pts_yx,
+                coords_order="yx",
+                cache=cache,
+                allow_overwrite=allow_overwrite,
+            )
+            if changed_bb is not None:
+                updated += 1
+                affected.add(cid)
+
+        if updated:
+            after = arr[y0:y1, x0:x1].copy()
+            diff = before != after
+            affected.update(int(v) for v in np.unique(before[diff]) if int(v) > 0)
+            affected.update(int(v) for v in np.unique(after[diff]) if int(v) > 0)
+            history = self._get_label_history(layer, slice_idx)
+            history.record(
+                LabelPatch(
+                    bbox=region,
+                    before=before,
+                    after=after,
+                    description=f"Rasterize {updated} B-assist ROI contour(s)",
+                    selected_before=sel_before,
+                    selected_after=sel_before,
+                    affected_ids=tuple(sorted(affected)),
+                )
+            )
+            self._refresh_labels_layer(layer)
+            self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
+        return updated
+
+    def undo_cell_edit(self) -> bool:
+        """Undo the most recent local-bbox single-cell label edit (Ctrl+Z)."""
+        layer = self._active_labels_layer()
+        if layer is None:
+            return False
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return False
+        arr, slice_idx = sl
+        history = self._get_label_history(layer, slice_idx)
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        patch = history.undo(arr, cache=cache)
+        if patch is None:
+            return False
+        self._selected_cell_ids = list(patch.selected_before)
+        self._hover_cell_id = 0
+        self._set_hover_contour(None, None, (), 0)
+        self._refresh_labels_layer(layer)
+        self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
+        return True
+
+    def redo_cell_edit(self) -> bool:
+        """Redo the most recently undone local-bbox single-cell label edit (Ctrl+Y)."""
+        layer = self._active_labels_layer()
+        if layer is None:
+            return False
+        sl = self._labels_slice_2d(layer)
+        if sl is None:
+            return False
+        arr, slice_idx = sl
+        history = self._get_label_history(layer, slice_idx)
+        cache = self._get_label_cache(layer, arr, slice_idx)
+        patch = history.redo(arr, cache=cache)
+        if patch is None:
+            return False
+        self._selected_cell_ids = list(patch.selected_after)
+        self._hover_cell_id = 0
+        self._set_hover_contour(None, None, (), 0)
+        self._refresh_labels_layer(layer)
+        self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
+        return True
 
     def set_cell_edit_mode(self, enabled: bool) -> None:
         """Enable or disable interactive A/B cell click/right-click editing on the canvas."""
         self._cell_edit_mode = bool(enabled)
         if not self._cell_edit_mode:
             self._split_draw_mode = False
+            self._hover_cell_id = 0
+            self._set_hover_contour(None, None, (), 0)
+            self._set_split_draft_line(None, None)
         btn = getattr(self._app_toolbar, "cell_edit_btn", None)
         if btn is not None and btn.isChecked() != self._cell_edit_mode:
             btn.blockSignals(True)
@@ -1174,27 +1791,28 @@ class MainShell(QWidget):
             self._split_draw_mode = True
 
     def clear_cell_selection(self) -> None:
-        """Clear selected cell IDs and B-assist contour highlights."""
-        self._selected_cell_ids = []
-        self._split_draw_mode = False
-        layer = self._active_labels_layer()
-        if layer is not None:
-            arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
-            self._sync_selected_cells_to_roi(arr)
+        """Clear selected cell IDs, split draft, hover, and B-assist contour highlights."""
+        self._clear_cell_interaction_state(clear_history=False)
 
     def show_cell_context_menu(self, global_pos: Any = None, *, y: float | None = None, x: float | None = None) -> QMenu:
         """Build and show the A/B cell-editing right-click context menu."""
-        if y is not None and x is not None:
-            layer = self._active_labels_layer()
-            if layer is not None:
-                from ..ops.label_edit import pick_label_at
+        layer = self._active_labels_layer()
+        sl = self._labels_slice_2d(layer) if layer is not None else None
+        if y is not None and x is not None and layer is not None and sl is not None:
+            from ..ops.label_edit import pick_label_at
 
-                arr = layer.data[0] if getattr(layer.data, "ndim", 2) == 3 else layer.data
-                cid = pick_label_at(arr, y, x)
-                if cid > 0 and cid not in self._selected_cell_ids:
-                    self.pick_cell_at(y, x, additive=False)
+            arr, slice_idx = sl
+            yd, xd = self._world_to_label_yx(layer, y, x, slice_idx=slice_idx)
+            cid = pick_label_at(arr, yd, xd)
+            if cid > 0 and cid not in self._selected_cell_ids:
+                self.pick_cell_at(y, x, additive=False)
 
         sel = list(getattr(self, "_selected_cell_ids", ()))
+        history = (
+            self._get_label_history(layer, sl[1])
+            if (layer is not None and sl is not None)
+            else None
+        )
         menu = QMenu(self)
         hdr = menu.addAction(
             f"Selected: {', '.join(f'#{c}' for c in sel)}" if sel else "No cell selected"
@@ -1215,18 +1833,55 @@ class MainShell(QWidget):
         act_del.triggered.connect(self.delete_selected_cells)
 
         menu.addSeparator()
+        act_roi = menu.addAction("Refine Contour in ROI Manager (B-assist)")
+        act_roi.setEnabled(len(sel) >= 1)
+        act_roi.triggered.connect(self.open_roi_manager)
+
+        act_undo = menu.addAction("Undo Label Edit  [Ctrl+Z]")
+        act_undo.setEnabled(bool(history and history.can_undo))
+        act_undo.triggered.connect(self.undo_cell_edit)
+
+        act_redo = menu.addAction("Redo Label Edit  [Ctrl+Y]")
+        act_redo.setEnabled(bool(history and history.can_redo))
+        act_redo.triggered.connect(self.redo_cell_edit)
+
+        menu.addSeparator()
         act_clear = menu.addAction("Clear Selection  [Esc]")
         act_clear.setEnabled(bool(sel))
         act_clear.triggered.connect(self.clear_cell_selection)
 
         act_save = menu.addAction("Save Edits to manual_fix")
         has_proj = getattr(self, "_active_project", None) is not None
-        act_save.setEnabled(has_proj and self._active_labels_layer() is not None)
+        act_save.setEnabled(has_proj and layer is not None)
         act_save.triggered.connect(self.save_active_labels_to_project)
 
         if global_pos is not None:
             menu.exec(global_pos)
         return menu
+
+    def _roi_controller_wants_event(self, y: float, x: float) -> bool:
+        """Yield canvas pointer events to ROI Manager when drawing or dragging ROI handles."""
+        if self._roi_window is None or not self._roi_window.isVisible():
+            return False
+        ctrl = getattr(self._roi_window, "controller", None)
+        if ctrl is None:
+            return False
+        if ctrl._add_mode is not None or ctrl._drag is not None:
+            return True
+        if ctrl._hit_handle(x, y) is not None:
+            return True
+        return False
+
+    def _on_canvas_mouse_move(self, _viewer: Any, event: Any) -> None:
+        if not self._cell_edit_mode or self._split_draw_mode:
+            return
+        pos = getattr(event, "position", None)
+        if pos is None or len(pos) < 2:
+            return
+        y, x = float(pos[-2]), float(pos[-1])
+        if self._roi_controller_wants_event(y, x):
+            return
+        self.hover_cell_at(y, x, full_pos=pos)
 
     def _on_canvas_mouse_drag(self, _viewer: Any, event: Any):
         pos = getattr(event, "position", None)
@@ -1235,38 +1890,91 @@ class MainShell(QWidget):
         y, x = float(pos[-2]), float(pos[-1])
         btn = getattr(event, "button", 1)
 
-        if btn == 2 and (self._cell_edit_mode or self._active_labels_layer() is not None):
-            if self._cell_edit_mode:
-                self.show_cell_context_menu(QCursor.pos(), y=y, x=x)
+        if btn == 2 and self._cell_edit_mode:
+            event.handled = True
+            self.show_cell_context_menu(QCursor.pos(), y=y, x=x)
             return
 
         if btn != 1:
             return
 
+        if self._roi_controller_wants_event(y, x):
+            return
+
         if self._split_draw_mode and self._selected_cell_ids:
             p0 = (y, x)
+            p1 = p0
+            event.handled = True
+            self._set_split_draft_line(p0, p1)
             yield
             while getattr(event, "type", "") == "mouse_move":
+                cur_pos = getattr(event, "position", pos)
+                if cur_pos is not None and len(cur_pos) >= 2:
+                    p1 = (float(cur_pos[-2]), float(cur_pos[-1]))
+                    self._set_split_draft_line(p0, p1)
+                event.handled = True
                 yield
-            p1_pos = getattr(event, "position", pos)
-            p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
+            p1_pos = getattr(event, "position", None)
+            if p1_pos is not None and len(p1_pos) >= 2:
+                p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
+            self._set_split_draft_line(None, None)
             self._split_draw_mode = False
-            self.split_selected_cell(p0, p1)
+            self.split_selected_cell(p0, p1, world_coords=True)
+            event.handled = True
             return
 
         if self._cell_edit_mode:
             mods = QApplication.keyboardModifiers()
             if mods & Qt.AltModifier and self._selected_cell_ids:
                 p0 = (y, x)
+                p1 = p0
+                event.handled = True
+                self._set_split_draft_line(p0, p1)
                 yield
                 while getattr(event, "type", "") == "mouse_move":
+                    cur_pos = getattr(event, "position", pos)
+                    if cur_pos is not None and len(cur_pos) >= 2:
+                        p1 = (float(cur_pos[-2]), float(cur_pos[-1]))
+                        self._set_split_draft_line(p0, p1)
+                    event.handled = True
                     yield
-                p1_pos = getattr(event, "position", pos)
-                p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
-                self.split_selected_cell(p0, p1)
+                p1_pos = getattr(event, "position", None)
+                if p1_pos is not None and len(p1_pos) >= 2:
+                    p1 = (float(p1_pos[-2]), float(p1_pos[-1]))
+                self._set_split_draft_line(None, None)
+                self.split_selected_cell(p0, p1, world_coords=True)
+                event.handled = True
                 return
             additive = bool(mods & Qt.ShiftModifier)
-            self.pick_cell_at(y, x, additive=additive)
+            # Check hit before consuming so background drag still pans the canvas naturally
+            layer = self._active_labels_layer()
+            sl = self._labels_slice_2d(layer) if layer is not None else None
+            hit_cid = 0
+            if layer is not None and sl is not None:
+                from ..ops.label_edit import pick_label_at
+
+                arr, slice_idx = sl
+                yd, xd = self._world_to_label_yx(layer, y, x, full_pos=pos, slice_idx=slice_idx)
+                hit_cid = pick_label_at(arr, yd, xd)
+            if hit_cid > 0:
+                self.pick_cell_at(y, x, additive=additive, full_pos=pos)
+                event.handled = True
+                yield
+                while getattr(event, "type", "") == "mouse_move":
+                    event.handled = True
+                    yield
+                return
+            # Background press: allow canvas pan on drag; clear selection only on stationary click
+            moved = False
+            yield
+            while getattr(event, "type", "") == "mouse_move":
+                cur_pos = getattr(event, "position", pos)
+                if cur_pos is not None and len(cur_pos) >= 2:
+                    if abs(float(cur_pos[-2]) - y) > 2.5 or abs(float(cur_pos[-1]) - x) > 2.5:
+                        moved = True
+                yield
+            if not moved and not additive:
+                self.clear_cell_selection()
 
     def reset_main_view(self) -> bool:
         """Center and fit the main napari image viewport."""
@@ -1296,7 +2004,18 @@ class MainShell(QWidget):
                     return
         if self._cell_edit_mode and not in_text_input:
             key = event.key()
-            if key in (Qt.Key_Delete, Qt.Key_Backspace):
+            mods = event.modifiers()
+            ctrl_or_meta = bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
+            if ctrl_or_meta and key == Qt.Key_Z:
+                ok = self.redo_cell_edit() if bool(mods & Qt.ShiftModifier) else self.undo_cell_edit()
+                if ok:
+                    event.accept()
+                    return
+            elif ctrl_or_meta and key == Qt.Key_Y:
+                if self.redo_cell_edit():
+                    event.accept()
+                    return
+            elif key in (Qt.Key_Delete, Qt.Key_Backspace):
                 if self.delete_selected_cells():
                     event.accept()
                     return
@@ -1304,7 +2023,7 @@ class MainShell(QWidget):
                 if self.merge_selected_cells() is not None:
                     event.accept()
                     return
-            elif key == Qt.Key_S and event.modifiers() == Qt.NoModifier:
+            elif key == Qt.Key_S and mods == Qt.NoModifier:
                 self.start_cell_split_mode()
                 event.accept()
                 return
@@ -1505,7 +2224,20 @@ class MainShell(QWidget):
             self._hyperview_dimensions = dimensions
         if not self._cell_mouse_hooked and hasattr(widget.viewer, "mouse_drag_callbacks"):
             widget.viewer.mouse_drag_callbacks.append(self._on_canvas_mouse_drag)
+            if hasattr(widget.viewer, "mouse_move_callbacks"):
+                widget.viewer.mouse_move_callbacks.append(self._on_canvas_mouse_move)
             self._cell_mouse_hooked = True
+        if not self._viewer_events_hooked:
+            try:
+                if hasattr(widget.viewer, "dims") and hasattr(widget.viewer.dims, "events"):
+                    widget.viewer.dims.events.current_step.connect(self._on_dims_step_changed)
+                if hasattr(widget.viewer, "layers") and hasattr(widget.viewer.layers, "selection"):
+                    widget.viewer.layers.selection.events.active.connect(self._on_active_layer_changed)
+                if hasattr(widget.viewer, "layers") and hasattr(widget.viewer.layers, "events"):
+                    widget.viewer.layers.events.removed.connect(self._on_layer_removed)
+                self._viewer_events_hooked = True
+            except Exception:
+                pass
         self._ensure_composer()
 
     def _sync_magic_button(self, enabled: bool) -> None:
@@ -1547,6 +2279,7 @@ class MainShell(QWidget):
 
         path = Path(path_text)
         same_dataset = self._current_image_path == str(path)
+        self._clear_cell_interaction_state(clear_history=True)
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             self._ensure_hyperview()
@@ -1619,6 +2352,10 @@ class MainShell(QWidget):
 
     def _on_project_changed(self, project: Any) -> None:
         self._active_project = project
+        self._clear_cell_interaction_state(clear_history=True)
+        if project is None:
+            self._active_project_labels_name = None
+            self._viewer_panel.set_labels_layers(())
         self._sync_project_toolbar_state(project)
         if hasattr(self, "_inspector") and hasattr(self._inspector, "results_panel"):
             self._inspector.results_panel.set_project(project)
@@ -1632,50 +2369,81 @@ class MainShell(QWidget):
             fov_id = self._dataset_panel.project.active_fov_id if hasattr(self, "_dataset_panel") else None
             self._workflow_dag.set_project_context(project, fov_id=fov_id, clear_cache=True)
 
-    def _overlay_project_labels(self, project: Any, fov_id: int) -> None:
+    def _overlay_project_labels(
+        self,
+        project: Any,
+        fov_id: int,
+        *,
+        preferred_layer: str | None = None,
+    ) -> None:
         if self._viewer_panel._hyperview is None:
             return
+        self._clear_cell_interaction_state(clear_history=True)
         viewer = self._viewer_panel._hyperview.viewer
         layer_name = "Labels (Project)"
+        avail_layers = (
+            list(project.list_labels_layers(int(fov_id)))
+            if hasattr(project, "list_labels_layers")
+            else []
+        )
         if not project.has_labels(fov_id):
             if layer_name in viewer.layers:
                 viewer.layers.remove(layer_name)
+            self._active_project_labels_name = None
+            self._viewer_panel.set_labels_layers(())
             return
-        labels = project.get_labels(fov_id)
+        resolved = (
+            project.resolve_labels_layer(int(fov_id), preferred=preferred_layer)
+            if hasattr(project, "resolve_labels_layer")
+            else preferred_layer
+        )
+        self._active_project_labels_name = resolved
+        self._viewer_panel.set_labels_layers(avail_layers, active=resolved)
+        labels = (
+            project.get_labels(fov_id, layer=resolved)
+            if resolved is not None
+            else project.get_labels(fov_id)
+        )
         if labels.ndim == 3 and labels.shape[0] == 1:
             labels = labels[0]
         if layer_name in viewer.layers:
             viewer.layers[layer_name].data = labels
             viewer.layers[layer_name].visible = True
+            self._active_labels_layer_ref = viewer.layers[layer_name]
         else:
-            viewer.add_labels(labels, name=layer_name, opacity=0.45)
+            self._active_labels_layer_ref = viewer.add_labels(labels, name=layer_name, opacity=0.45)
+
+    def _on_project_labels_layer_selected(self, layer_name: str) -> None:
+        """Switch displayed project ``labels/<name>`` layer cleanly without ghost contours."""
+        sidebar = getattr(self._dataset_panel, "project", None)
+        project = getattr(sidebar, "active_project", None)
+        fov_id = getattr(sidebar, "active_fov_id", None)
+        if project is None or fov_id is None or not layer_name:
+            return
+        if layer_name == self._active_project_labels_name:
+            return
+        self._overlay_project_labels(project, int(fov_id), preferred_layer=layer_name)
 
     def save_active_labels_to_project(self) -> bool:
         """Save the active Napari Labels layer back into the open momia3.Project."""
         sidebar = self._dataset_panel.project
         if sidebar.active_project is None or sidebar.active_fov_id is None:
             return False
-        hv = self._viewer_panel._hyperview
-        viewer = hv.viewer if hv is not None else None
-        if viewer is None:
-            return False
-        label_layer = None
-        if "Labels (Project)" in viewer.layers:
-            label_layer = viewer.layers["Labels (Project)"]
-        else:
-            for layer in reversed(list(viewer.layers)):
-                if type(layer).__name__ == "Labels":
-                    label_layer = layer
-                    break
+        label_layer = self._active_labels_layer()
         if label_layer is None:
             return False
         sidebar.save_labels_to_project(label_layer.data)
+        if hasattr(sidebar.active_project, "list_labels_layers"):
+            avail = list(sidebar.active_project.list_labels_layers(int(sidebar.active_fov_id)))
+            self._active_project_labels_name = "manual_fix"
+            self._viewer_panel.set_labels_layers(avail, active="manual_fix")
         return True
 
     def _load_project_fov(self, project: Any, fov_id: int, calibrated: bool = False) -> None:
         from ..io import ChannelData, DEFAULT_LUTS, LoadedImage
 
         try:
+            self._clear_cell_interaction_state(clear_history=True)
             row = project._fov_row(int(fov_id))
             resolved_path = project.resolve_source_uri(row["source_uri"])
             scene_index = int(row.get("scene_index") or 0)
@@ -1754,6 +2522,7 @@ class MainShell(QWidget):
             QMessageBox.warning(self, "Load FOV failed", f"FOV #{fov_id}\n\n{exc}")
 
     def _on_scene_changed(self, scene_index: int) -> None:
+        self._clear_cell_interaction_state(clear_history=True)
         if self._current_image_path:
             self._load_project_image(self._current_image_path, scene=scene_index)
 
@@ -1969,12 +2738,16 @@ class MainShell(QWidget):
         self._ensure_hyperview()
         viewer = self._viewer_panel._hyperview.viewer
         if self._roi_window is None:
-            self._roi_window = ROIManagerWindow(self._ensure_roi_session(), self.tokens, parent=self, viewer=viewer)
+            win = ROIManagerWindow(self._ensure_roi_session(), self.tokens, parent=self, viewer=viewer)
+            win.cell_rois_committed.connect(self.apply_cell_rois_to_labels)
+            win.closed.connect(self._on_roi_window_closed)
+            self._roi_window = win
         else:
             self._roi_window.attach_viewer(viewer)
         self._roi_window.show()
         self._roi_window.raise_()
         self._roi_window.activateWindow()
+        self._refresh_cell_overlay()
 
 
 def launch_shell(

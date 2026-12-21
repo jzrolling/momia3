@@ -149,7 +149,8 @@ class ROISession:
         contours: dict[int, np.ndarray],
         *,
         label: str = "cell",
-        color: str = "#f2b45e",
+        color: str = "#ff9f1c",
+        coords_order: Literal["yx", "xy"] = "yx",
     ) -> list[str]:
         """Project selected/flagged cell contours (B-assist) without touching manual ROIs."""
         stale = [
@@ -163,10 +164,13 @@ class ROISession:
         added: list[str] = []
         for cid, pts in contours.items():
             arr = np.asarray(pts, dtype=float)
-            if arr.ndim != 2 or len(arr) < 3:
+            if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 3:
                 continue
             # ROI polygon geometry expects (x, y) vertices
-            xy = [[float(p[1]), float(p[0])] for p in arr]
+            if coords_order == "xy":
+                xy = [[float(p[0]), float(p[1])] for p in arr]
+            else:
+                xy = [[float(p[1]), float(p[0])] for p in arr]
             rid = f"cell:{int(cid)}"
             self.current.rois[rid] = ROI(
                 roi_id=rid,
@@ -180,6 +184,16 @@ class ROISession:
             )
             added.append(rid)
         return added
+
+    def cell_contour_polygons(self) -> dict[int, np.ndarray]:
+        """Return ``{cell_id: (N, 2) float32 (x, y)}`` for all B-assist cell polygon ROIs."""
+        out: dict[int, np.ndarray] = {}
+        for rid, roi in self.current.rois.items():
+            if (rid.startswith("cell:") or roi.state == "cell_pick") and roi.cell_key is not None:
+                pts = _roi_points(roi)
+                if len(pts) >= 3:
+                    out[int(roi.cell_key)] = pts
+        return out
 
     def update(self) -> bool:
         """Commit the draft and keep one previous committed set."""
@@ -273,7 +287,7 @@ class ROIOverlayController:
         self.viewer = viewer
         self.session = session
         self.manager = manager
-        self.overlay = ROIVispyOverlay(viewer.window._qt_viewer.canvas.view)
+        self.overlay = ROIVispyOverlay(viewer.window._qt_viewer.canvas.view, tokens=manager.tokens)
         self.buffer = ROIBuffer()
         self.id_to_index: dict[str, int] = {}
         self.selected: set[str] = set()
@@ -310,6 +324,16 @@ class ROIOverlayController:
         self.overlay.update(self.buffer)
         self._apply_selection()
         self._clear_hover()
+        self._show_handles()
+
+    def sync_overlay(self) -> None:
+        """Alias of :meth:`refresh` for B-assist contour synchronization."""
+        self.refresh()
+
+    def apply_tokens(self, tokens: Tokens) -> None:
+        """Propagate live theme changes to the Vispy overlay visuals."""
+        self.overlay.apply_tokens(tokens)
+        self._apply_selection()
         self._show_handles()
 
     def start_add_mode(self, kind: str, continuous: bool = False) -> None:
@@ -422,8 +446,10 @@ class ROIOverlayController:
             selected = set(self.selected)
             selected.symmetric_difference_update({hit})
             self.select_ids(selected)
+            event.handled = True
         else:
             self.select_ids({hit})
+            event.handled = True
         yield
 
     def _add_drag_shape(self, event: Any, kind: str, start: tuple[float, float]):
@@ -562,6 +588,17 @@ class ROIOverlayController:
         index = int(np.argmin(distances))
         return index if distances[index] <= self._tolerance() else None
 
+    def _preview_drag_roi(self, roi: ROI) -> None:
+        """Render only the dragged ROI as a lightweight draft + handles (O(vertices), no buffer rebuild)."""
+        pts = _roi_points(roi)
+        handles = self._handle_points(roi)
+        if roi.kind == "point":
+            self.overlay.set_draft(np.empty((0, 2, 2), dtype=np.float32), pts)
+        else:
+            closed = roi.kind in ("box", "ellipse", "polygon")
+            self.overlay.set_draft(self._segments(pts, closed=closed), handles)
+        self.overlay.set_handles(handles)
+
     def _drag_to(self, x: float, y: float) -> None:
         if self._drag is None:
             return
@@ -600,13 +637,9 @@ class ROIOverlayController:
             if 0 <= index < len(points):
                 points[index] = (x, y)
             roi.geometry = {"points": points.tolist()}
-        self.session.current.rois[roi.roi_id] = roi
+        self._drag["draft_roi"] = roi
         self._drag["moved"] = True
-        self.buffer.build([_roi_record(item) for item in self.session.current.rois.values() if item.visible])
-        self.id_to_index = {roi_id: i for i, roi_id in enumerate(self.buffer.ids)}
-        self.overlay.update(self.buffer)
-        self._apply_selection()
-        self._show_handles()
+        self._preview_drag_roi(roi)
 
     def _move_to(self, x: float, y: float) -> None:
         if self._drag is None or self._drag.get("mode") != "move":
@@ -625,30 +658,30 @@ class ROIOverlayController:
         else:
             points = np.asarray(original.geometry["points"], dtype=np.float32) + (dx, dy)
             roi.geometry = {"points": points.tolist()}
-        self.session.current.rois[roi.roi_id] = roi
+        self._drag["draft_roi"] = roi
         self._drag["moved"] = True
-        self.buffer.build([_roi_record(item) for item in self.session.current.rois.values() if item.visible])
-        self.id_to_index = {roi_id: i for i, roi_id in enumerate(self.buffer.ids)}
-        self.overlay.update(self.buffer)
-        self._apply_selection()
-        self._show_handles()
+        self._preview_drag_roi(roi)
 
     def _finish_drag(self) -> None:
         if self._drag is None:
             return
         original: ROI = self._drag["roi"]
         moved = bool(self._drag["moved"])
-        current = self.session.current.rois.get(original.roi_id)
+        current: ROI | None = self._drag.get("draft_roi")
         self._drag = None
+        self.overlay.clear_draft()
         if not moved or current is None or current.geometry == original.geometry:
+            self._show_handles()
             return
-        # Restore baseline, then commit exactly one undoable modification.
+        # Commit exactly one undoable modification and rebuild buffer once on release.
         self.session.current.rois[original.roi_id] = original
         self.session.replace_roi(current)
         self.manager._refresh()
+        if (current.roi_id.startswith("cell:") or current.state == "cell_pick") and current.cell_key is not None:
+            self.manager.cell_roi_edited.emit(int(current.cell_key), _roi_points(current))
 
     def _hit(self, x: float, y: float) -> str | None:
-        tol = 1.5
+        tol = self._tolerance()
         candidates = self.buffer.index.query((x - tol, y - tol, x + tol, y + tol))
         for roi_id in sorted(candidates, key=lambda item: self.id_to_index[item], reverse=True):
             roi = self.session.current.rois.get(roi_id)
@@ -703,6 +736,8 @@ class ROIManagerWindow(QWidget):
     """Pop-out ROI Manager."""
 
     closed = Signal()
+    cell_roi_edited = Signal(int, object)  # (cell_id, (N, 2) world x,y ndarray)
+    cell_rois_committed = Signal(dict)  # {cell_id: (N, 2) world x,y ndarray}
 
     def __init__(self, session: ROISession, tokens: Tokens | None = None, parent: QWidget | None = None, viewer: Any = None) -> None:
         super().__init__(parent)
@@ -786,6 +821,13 @@ class ROIManagerWindow(QWidget):
         self._update_default_color_icon()
         toolbar.addWidget(self.color_button)
         toolbar.addStretch(1)
+        self.apply_labels_button = QPushButton("Write to Labels")
+        self.apply_labels_button.setObjectName("ROISecondaryButton")
+        self.apply_labels_button.setToolTip(
+            "Rasterize edited B-assist cell contour ROIs back into the active Labels layer"
+        )
+        self.apply_labels_button.clicked.connect(self.apply_cell_rois_to_labels)
+        toolbar.addWidget(self.apply_labels_button)
         self.rollback_button = QPushButton("Rollback update")
         self.rollback_button.setObjectName("ROISecondaryButton")
         self.rollback_button.clicked.connect(self._rollback)
@@ -861,19 +903,48 @@ class ROIManagerWindow(QWidget):
         self.closed.emit()
         super().closeEvent(event)
 
+    def refresh_table(self) -> None:
+        """Public alias to refresh the ROI table and synchronized Vispy overlay."""
+        self._refresh()
+
+    def apply_tokens(self, tokens: Tokens) -> None:
+        """Propagate live theme updates to both the ROI window and Vispy overlay."""
+        self.tokens = tokens
+        self.setStyleSheet(build_stylesheet(tokens))
+        if self.controller is not None:
+            self.controller.apply_tokens(tokens)
+
     def sync_cell_contours(
         self,
         contours: dict[int, np.ndarray],
         *,
         label: str = "cell",
-        color: str = "#f2b45e",
+        color: str | None = None,
+        coords_order: Literal["yx", "xy"] = "yx",
     ) -> list[str]:
         """Update B-assist cell contour projections in the ROI table and Vispy overlay."""
-        added = self.session.sync_cell_contours(contours, label=label, color=color)
-        self.refresh_table()
+        sel_color = color or getattr(self.tokens.palette, "overlay_selection", "#ff9f1c")
+        added = self.session.sync_cell_contours(
+            contours, label=label, color=sel_color, coords_order=coords_order
+        )
+        self._refresh()
         if self.controller is not None:
-            self.controller.sync_overlay()
+            if added:
+                self.controller.select_ids(set(added), sync_manager=True)
+            else:
+                remaining = {rid for rid in self.controller.selected if not rid.startswith("cell:")}
+                self.controller.select_ids(remaining, sync_manager=True)
         return added
+
+    def apply_cell_rois_to_labels(self) -> dict[int, np.ndarray]:
+        """Emit committed B-assist cell polygon contours for local Labels rasterization."""
+        polys = self.session.cell_contour_polygons()
+        if polys:
+            self.cell_rois_committed.emit(polys)
+            self.session.update()
+            self._refresh()
+            self.status.setText(f"Rasterized {len(polys)} cell contour(s) to active Labels layer.")
+        return polys
 
     def attach_viewer(self, viewer: Any) -> None:
         if self.controller is None:
@@ -1025,8 +1096,21 @@ class ROIManagerWindow(QWidget):
         self._refresh()
 
     def _update(self) -> None:
+        cell_polys = self.session.cell_contour_polygons()
+        changed_cells = any(
+            self.session.current.rois.get(f"cell:{cid}") != self.session.base.rois.get(f"cell:{cid}")
+            for cid in cell_polys
+        )
         if self.session.update():
-            self.status.setText("ROI set committed. Cell/track tables unchanged; previous set available for one rollback.")
+            if cell_polys and changed_cells:
+                self.cell_rois_committed.emit(cell_polys)
+                self.status.setText(
+                    f"ROI set committed and {len(cell_polys)} cell contour(s) rasterized to Labels."
+                )
+            else:
+                self.status.setText(
+                    "ROI set committed. Cell/track tables unchanged; previous set available for one rollback."
+                )
         self._refresh()
 
     def _rollback(self) -> None:
@@ -1053,7 +1137,9 @@ class ROIManagerWindow(QWidget):
             self._row_ids = [roi.roi_id for roi in rows]
             for row, roi in enumerate(rows):
                 link = "/".join(str(value) if value is not None else "-" for value in (roi.cell_key, roi.track_id))
-                values = ["", roi.name, roi.kind, link, str(roi.frame if roi.frame is not None else "-"), roi.summary(), roi.label, roi.state]
+                is_draft = roi != self.session.base.rois.get(roi.roi_id)
+                state_txt = f"{roi.state}*" if is_draft else roi.state
+                values = ["", roi.name, roi.kind, link, str(roi.frame if roi.frame is not None else "-"), roi.summary(), roi.label, state_txt]
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setData(Qt.UserRole, roi.roi_id)
@@ -1069,6 +1155,8 @@ class ROIManagerWindow(QWidget):
         self.undo_button.setEnabled(bool(self.session.actions))
         self.rollback_button.setEnabled(self.session.previous_roi_set is not None)
         self.update_button.setEnabled(self.session.current.rois != self.session.base.rois)
+        if hasattr(self, "apply_labels_button"):
+            self.apply_labels_button.setEnabled(bool(self.session.cell_contour_polygons()))
         if self.controller is not None:
             self.controller.refresh()
         self._sync_label_combo()
