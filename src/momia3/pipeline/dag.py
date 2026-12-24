@@ -128,8 +128,8 @@ _GEOMETRY_PROFILE_OPS = frozenset({
 _DEFAULT_OVERRIDES: dict[str, dict[str, Any]] = {
     "preprocess.vignetting_correct": {"estimate": "single_smooth"},
 }
-_TORCH_OPS = frozenset({"segment.omnipose_frame", "segment.ai_segment"})
-_HEAVY_OPS = frozenset({"segment.omnipose_frame", "segment.ai_segment", "preprocess.deconvolve"})
+_TORCH_OPS = frozenset({"segment.omnipose_frame", "segment.ai_segment", "segment.cellsift_filter"})
+_HEAVY_OPS = frozenset({"segment.omnipose_frame", "segment.ai_segment", "segment.cellsift_filter", "preprocess.deconvolve"})
 
 # Progressive disclosure: operators tagged as "advanced" are hidden from the
 # default DAG palette until "Show Advanced" is toggled or matched by Search.
@@ -238,6 +238,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "measure.labels_to_cells": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
     "measure.image_qc": ("Measure & Characterize", "Cell Tables & Multi-Channel", "numba / skimage"),
     "segment.mask_qc": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
+    "segment.cellsift_filter": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3 / CellSift v5"),
     "measure.intensity_stats": ("Measure & Characterize", "Intensity & Texture", "momia3"),
     "measure.colocalization": ("Measure & Characterize", "Intensity & Texture", "momia3 / skimage"),
     "measure.intensity_moments": ("Measure & Characterize", "Intensity & Texture", "momia3"),
@@ -295,6 +296,7 @@ def ensure_ops_loaded(project_dir: str | Path | None = None) -> None:
     if not REGISTRY:
         for mod in (
             "momia3.pipeline.steps",
+            "momia3.pipeline.cellsift_steps",
             "momia3.pipeline.io_ops",
             "momia3.pipeline.localization_steps",
             "momia3.pipeline.features",
@@ -452,6 +454,7 @@ class DagNodeOutput:
     cells_table: pl.DataFrame | None = None
     metrics: list[dict[str, Any]] = field(default_factory=list)
     thumbnail_rgb: np.ndarray | None = None
+    port_outputs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -478,7 +481,7 @@ def _classify_category(spec: OpSpec, output_port: PortType) -> CategoryId:
         return "calibration"
     if name.startswith("preprocess."):
         return "enhance"
-    if name == "segment.mask_qc":
+    if name in ("segment.mask_qc", "segment.cellsift_filter"):
         return "measure"
     if name.startswith("segment."):
         return "segment"
@@ -491,38 +494,58 @@ def _classify_category(spec: OpSpec, output_port: PortType) -> CategoryId:
     return "characterize"
 
 
-def _classify_output_port(spec: OpSpec) -> tuple[str, PortType] | None:
+def _classify_single_output(
+    out_key: str,
+    out_kind: str,
+    *,
+    allow_json: bool,
+) -> PortType | None:
+    base_kind = out_kind.rstrip("?")
+    if base_kind == "array":
+        if out_key == "labels":
+            return "labels"
+        if out_key in ("mask", "pass_mask"):
+            return "mask"
+        if out_key in ("image", "images", "channels", "dist", "score_map"):
+            return "image"
+    if base_kind in ("table", "table:cells"):
+        return "table"
+    if base_kind == "json" and allow_json:
+        return "metrics"
+    return None
+
+
+def _classify_output_ports(spec: OpSpec) -> tuple[DagPort, ...]:
     if spec.name == "outline.extract_outlines":
-        return "outlines", "outlines"
+        return (DagPort("outlines", "outlines", True),)
     if spec.name == "midline.extract_midlines":
-        return "midlines", "midlines"
+        return (DagPort("midlines", "midlines", True),)
     if spec.name == "characterize.find_puncta":
-        return "puncta", "points"
+        return (DagPort("puncta", "points", True),)
     if spec.name in (
         "characterize.curvature_shape_space",
         "characterize.efd_shape_space",
         "analytics.embed_pca_umap",
     ):
-        return "cells", "table"
+        return (DagPort("cells", "table", True),)
     if any(v.rstrip("?") == "store" for v in spec.outputs.values()):
-        return None
+        return ()
     if not spec.outputs:
-        return None
-    # Single output or primary output of a multi-output frame/analytics op
+        return ()
+    allow_json = len(spec.outputs) == 1
+    ports: list[DagPort] = []
     for out_key, out_kind in spec.outputs.items():
-        base_kind = out_kind.rstrip("?")
-        if base_kind == "array":
-            if out_key == "labels":
-                return out_key, "labels"
-            if out_key == "mask":
-                return out_key, "mask"
-            if out_key in ("image", "images", "channels", "dist"):
-                return out_key, "image"
-        if base_kind in ("table", "table:cells"):
-            return out_key, "table"
-        if base_kind == "json" and len(spec.outputs) == 1:
-            return out_key, "metrics"
-    return None
+        pk = _classify_single_output(out_key, out_kind, allow_json=allow_json)
+        if pk is not None:
+            ports.append(DagPort(out_key, pk, True))
+    return tuple(ports)
+
+
+def _classify_output_port(spec: OpSpec) -> tuple[str, PortType] | None:
+    ports = _classify_output_ports(spec)
+    if not ports:
+        return None
+    return ports[0].name, ports[0].kind
 
 
 def dag_ports_compatible(src: PortType, dst: PortType) -> bool:
@@ -635,10 +658,10 @@ def build_dag_catalog(project_dir: str | Path | None = None) -> dict[str, DagOpD
     for spec in list_ops():
         if spec.name.startswith(("preview.", "io.", "gui.", "track.")) or spec.name in _EXCLUDED_OPS:
             continue
-        out_info = _classify_output_port(spec)
-        if out_info is None:
+        out_ports = _classify_output_ports(spec)
+        if not out_ports:
             continue
-        out_key, out_port = out_info
+        out_key, out_port = out_ports[0].name, out_ports[0].kind
 
         in_ports: list[DagPort] = []
         valid = True
@@ -693,7 +716,7 @@ def build_dag_catalog(project_dir: str | Path | None = None) -> dict[str, DagOpD
             category=category,
             description=spec.description,
             inputs=tuple(in_ports),
-            outputs=(DagPort(out_key, out_port, True),),
+            outputs=out_ports,
             params_model=spec.params_model,
             default_params=_default_params_for_model(spec.params_model, spec.name),
             available=avail,
@@ -734,6 +757,8 @@ def _estimate_bytes(obj: Any) -> int:
     if isinstance(obj, list):
         return max(256, len(obj) * 128)
     if isinstance(obj, Mapping):
+        if any(isinstance(v, (np.ndarray, pl.DataFrame, Mapping)) for v in obj.values()):
+            return max(512, sum(_estimate_bytes(v) for v in obj.values()))
         return max(512, len(obj) * 512)
     return 1024
 
@@ -1265,10 +1290,52 @@ def execute_dag(
     node_kinds: dict[str, PortType] = {}
     node_channels: dict[str, str] = {}
     live_values: dict[str, Any] = {}
+    live_port_values: dict[tuple[str, str], Any] = {}
+    live_port_kinds: dict[tuple[str, str], PortType] = {}
     outputs: dict[str, DagNodeOutput] = {}
     latest_cells: pl.DataFrame | None = None
     all_metrics: list[dict[str, Any]] = []
     latest_image_ref: np.ndarray | None = None
+
+    def _resolve_edge(edge: DagEdgeSpec) -> tuple[Any, PortType] | None:
+        pkey = (edge.src_node, edge.src_port)
+        if pkey in live_port_values:
+            return live_port_values[pkey], live_port_kinds[pkey]
+        if edge.src_node in live_values:
+            return live_values[edge.src_node], node_kinds[edge.src_node]
+        return None
+
+    def _coerce_port_value(
+        p_kind: PortType,
+        raw_out: Any,
+        op_name: str,
+    ) -> tuple[Any, Any, str, pl.DataFrame | None, list[dict[str, Any]]]:
+        p_cells: pl.DataFrame | None = None
+        p_metrics: list[dict[str, Any]] = []
+        if p_kind == "image":
+            v = np.asarray(raw_out, dtype=np.float32)
+            return v, v, f"{v.shape[1]}×{v.shape[0]}", None, []
+        if p_kind == "mask":
+            v = np.asarray(raw_out) != 0
+            return v, v, f"{int(np.count_nonzero(v))} px", None, []
+        if p_kind == "labels":
+            arr = np.asarray(raw_out)
+            v = arr if np.issubdtype(arr.dtype, np.integer) else arr.astype(np.int32)
+            n_inst = int(np.count_nonzero(np.unique(v)))
+            return v, v, f"{n_inst} cells", None, []
+        if p_kind == "points":
+            v = _filter_points_in_bounds(np.asarray(raw_out), y0, x0, bounds)
+            return v, v, f"{len(v)} pts", None, []
+        if p_kind in ("outlines", "midlines"):
+            disp, shape_sum = _wire_to_display(p_kind, raw_out, y0, x0, bounds)
+            return raw_out, disp, shape_sum or "", None, []
+        if p_kind == "table":
+            v = _to_polars(raw_out)
+            p_cells = v
+            return v, v, f"{v.height} rows", p_cells, []
+        m_sum, m_details = _summarize_metrics(op_name, raw_out)
+        p_metrics = [{"op": op_name, "summary": m_sum, "details": m_details}]
+        return m_details, m_details, m_sum, None, p_metrics
 
     resolved_project = Path(project_path) if project_path is not None else None
     with tempfile.TemporaryDirectory(prefix="momia3_dag_") as tmpdir:
@@ -1286,6 +1353,7 @@ def execute_dag(
         for nid in order:
             if cancel_check is not None and cancel_check():
                 live_values.clear()
+                live_port_values.clear()
                 return DagExecutionResult(
                     bounds=bounds,
                     node_outputs=outputs,
@@ -1303,7 +1371,7 @@ def execute_dag(
 
             in_edges = incoming[nid]
             up_sigs = [
-                f"{p}={node_sigs.get(e.src_node, '')}"
+                f"{p}={node_sigs.get(e.src_node, '')}:{e.src_port}"
                 for p, e in sorted(in_edges.items())
             ]
             sig = _hash_signature(node.op, node.params, node.bypass, up_sigs, context_key)
@@ -1314,13 +1382,16 @@ def execute_dag(
             was_cached = cached_val is not None
             cells_df: pl.DataFrame | None = None
             node_metrics: list[dict[str, Any]] = []
+            port_wire_vals: dict[str, Any] = {}
+            port_disp_vals: dict[str, Any] = {}
 
             if node.bypass and desc.inputs:
                 first_edge = next(
                     (in_edges[p.name] for p in desc.inputs if p.name in in_edges),
                     None,
                 )
-                if first_edge is None or first_edge.src_node not in live_values:
+                resolved_in = _resolve_edge(first_edge) if first_edge is not None else None
+                if resolved_in is None:
                     if tolerate_incomplete:
                         out_kind_fallback = desc.outputs[0].kind if desc.outputs else "image"
                         outputs[nid] = DagNodeOutput(
@@ -1335,15 +1406,39 @@ def execute_dag(
                         )
                         continue
                     raise ValueError(f"Bypassed node {nid!r} has no connected input.")
-                val = live_values[first_edge.src_node]
-                out_kind = node_kinds[first_edge.src_node]
+                val, out_kind = resolved_in
                 display_val, _ = _wire_to_display(out_kind, val, y0, x0, bounds)
                 elapsed_ms = 0.0
                 summary = "bypassed"
+                if desc.outputs:
+                    port_wire_vals[desc.outputs[0].name] = val
+                    port_disp_vals[desc.outputs[0].name] = display_val
             elif was_cached:
-                val = cached_val
                 out_kind = desc.outputs[0].kind
                 elapsed_ms = 0.0
+                if isinstance(cached_val, Mapping) and cached_val.get("__multi_port__"):
+                    cached_ports = cached_val.get("ports") or {}
+                    cached_metrics = list(cached_val.get("metrics") or [])
+                    for op_port in desc.outputs:
+                        if op_port.name in cached_ports:
+                            pv = cached_ports[op_port.name]
+                            pdisp, _ = _wire_to_display(op_port.kind, pv, y0, x0, bounds)
+                            port_wire_vals[op_port.name] = pv
+                            port_disp_vals[op_port.name] = pdisp
+                            if op_port.kind == "table" and isinstance(pv, pl.DataFrame):
+                                cells_df = pv
+                                latest_cells = pv
+                    if cached_metrics:
+                        node_metrics = cached_metrics
+                        all_metrics.extend(cached_metrics)
+                    primary_name = desc.outputs[0].name
+                    val = port_wire_vals[primary_name]
+                    display_val = port_disp_vals[primary_name]
+                else:
+                    val = cached_val
+                    display_val, cached_sum = _wire_to_display(out_kind, val, y0, x0, bounds)
+                    port_wire_vals[desc.outputs[0].name] = val
+                    port_disp_vals[desc.outputs[0].name] = display_val
                 display_val, cached_sum = _wire_to_display(out_kind, val, y0, x0, bounds)
                 if cached_sum:
                     summary = cached_sum
@@ -1370,10 +1465,13 @@ def execute_dag(
                 node_channels[nid] = p.channel
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 summary = f"{p.channel} {val.shape[1]}×{val.shape[0]}"
+                port_wire_vals["image"] = val
+                port_disp_vals["image"] = display_val
             elif node.op == "gui.multi_measure":
                 p = MultiMeasureParams.model_validate(node.params)
                 lbl_edge = in_edges.get("labels")
-                if lbl_edge is None or lbl_edge.src_node not in live_values:
+                lbl_resolved = _resolve_edge(lbl_edge) if lbl_edge is not None else None
+                if lbl_resolved is None:
                     if tolerate_incomplete:
                         outputs[nid] = DagNodeOutput(
                             node_id=nid,
@@ -1386,16 +1484,18 @@ def execute_dag(
                         )
                         continue
                     raise ValueError(f"{node.title} requires a labels/mask input.")
-                lbl_val = np.asarray(live_values[lbl_edge.src_node])
-                if node_kinds[lbl_edge.src_node] == "mask" or not np.issubdtype(lbl_val.dtype, np.integer):
+                lbl_raw, lbl_src_kind = lbl_resolved
+                lbl_val = np.asarray(lbl_raw)
+                if lbl_src_kind == "mask" or not np.issubdtype(lbl_val.dtype, np.integer):
                     lbl_val = cc_label(lbl_val != 0).astype(np.int32)
                 intensity_map: dict[str, np.ndarray] = {}
                 for port_name in ("ch_1", "ch_2", "ch_3"):
                     ed = in_edges.get(port_name)
-                    if ed is not None and ed.src_node in live_values:
+                    ch_resolved = _resolve_edge(ed) if ed is not None else None
+                    if ch_resolved is not None:
                         src_node = nmap[ed.src_node]
                         ch_label = str(src_node.params.get("channel", ed.src_node))
-                        intensity_map[ch_label] = np.asarray(live_values[ed.src_node], dtype=np.float32)
+                        intensity_map[ch_label] = np.asarray(ch_resolved[0], dtype=np.float32)
                 if not intensity_map and latest_image_ref is not None:
                     intensity_map["intensity"] = latest_image_ref
                 effective_px = float(pixel_microns if pixel_microns is not None else p.pixel_microns)
@@ -1414,6 +1514,8 @@ def execute_dag(
                 latest_cells = cells_df
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 summary = f"{cells_df.height} cells · {len(intensity_map)} ch"
+                port_wire_vals["cells"] = val
+                port_disp_vals["cells"] = display_val
             else:
                 op_inputs: dict[str, Any] = {}
                 local_mask: np.ndarray | None = None
@@ -1423,15 +1525,15 @@ def execute_dag(
 
                 for port in desc.inputs:
                     edge = in_edges.get(port.name)
-                    if edge is None or edge.src_node not in live_values:
+                    resolved_in = _resolve_edge(edge) if edge is not None else None
+                    if resolved_in is None:
                         if port.required:
                             if tolerate_incomplete:
                                 missing_reason = "unwired" if edge is None else "waiting"
                                 break
                             raise ValueError(f"{node.title} ({node.op}): missing required input {port.name!r}")
                         continue
-                    src_val = live_values[edge.src_node]
-                    src_kind = node_kinds[edge.src_node]
+                    src_val, src_kind = resolved_in
                     if port.kind == "labels" and src_kind == "mask":
                         src_val = cc_label(np.asarray(src_val) != 0).astype(np.int32)
                     elif port.kind == "mask" and src_kind == "labels":
@@ -1509,53 +1611,60 @@ def execute_dag(
                         )
                         continue
                     raise
-                out_port = desc.outputs[0]
-                raw_out = raw_res[out_port.name]
-                out_kind = out_port.kind
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-                if out_kind == "image":
-                    val = np.asarray(raw_out, dtype=np.float32)
-                    display_val = val
-                    latest_image_ref = val
-                    summary = f"{val.shape[1]}×{val.shape[0]}"
-                elif out_kind == "mask":
-                    val = np.asarray(raw_out) != 0
-                    display_val = val
-                    summary = f"{int(np.count_nonzero(val))} px"
-                elif out_kind == "labels":
-                    arr = np.asarray(raw_out)
-                    val = arr if np.issubdtype(arr.dtype, np.integer) else arr.astype(np.int32)
-                    display_val = val
-                    n_inst = int(np.count_nonzero(np.unique(val)))
-                    summary = f"{n_inst} cells"
-                elif out_kind == "points":
-                    val = _filter_points_in_bounds(np.asarray(raw_out), y0, x0, bounds)
-                    display_val = val
-                    summary = f"{len(val)} pts"
-                elif out_kind in ("outlines", "midlines"):
-                    val = raw_out
-                    display_val, shape_sum = _wire_to_display(out_kind, val, y0, x0, bounds)
-                    summary = shape_sum or ""
-                elif out_kind == "table":
-                    val = _to_polars(raw_out)
-                    display_val = val
-                    cells_df = val
-                    latest_cells = val
-                    summary = f"{val.height} cells"
-                else:
-                    m_sum, m_details = _summarize_metrics(node.op, raw_out)
-                    val = m_details
-                    display_val = val
-                    node_metrics = [{"op": node.op, "summary": m_sum, "details": m_details}]
-                    all_metrics.extend(node_metrics)
-                    summary = m_sum
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                for idx_out, op_port in enumerate(desc.outputs):
+                    p_val, p_disp, p_sum, p_cells, p_metrics = _coerce_port_value(
+                        op_port.kind, raw_res[op_port.name], node.op
+                    )
+                    port_wire_vals[op_port.name] = p_val
+                    port_disp_vals[op_port.name] = p_disp
+                    if p_cells is not None:
+                        cells_df = p_cells
+                        latest_cells = p_cells
+                    if p_metrics:
+                        node_metrics.extend(p_metrics)
+                        all_metrics.extend(p_metrics)
+                    if idx_out == 0:
+                        val = p_val
+                        display_val = p_disp
+                        out_kind = op_port.kind
+                        summary = f"{p_val.height} cells" if (op_port.kind == "table" and isinstance(p_val, pl.DataFrame)) else p_sum
+                        if op_port.kind == "image" and isinstance(p_val, np.ndarray):
+                            latest_image_ref = p_val
+
+                # Surface auxiliary JSON summary dicts (e.g. segment.cellsift_filter.summary)
+                if (
+                    isinstance(raw_res, Mapping)
+                    and "summary" in raw_res
+                    and isinstance(raw_res["summary"], Mapping)
+                    and not any(p.name == "summary" for p in desc.outputs)
+                ):
+                    m_sum, m_details = _summarize_metrics(node.op, raw_res["summary"])
+                    extra_metric = {"op": node.op, "summary": m_sum, "details": m_details}
+                    node_metrics.append(extra_metric)
+                    all_metrics.append(extra_metric)
 
                 if work_cache is not None and not was_cached:
-                    work_cache.put(nid, sig, val)
+                    if len(desc.outputs) > 1:
+                        work_cache.put(
+                            nid,
+                            sig,
+                            {
+                                "__multi_port__": True,
+                                "ports": dict(port_wire_vals),
+                                "metrics": list(node_metrics),
+                            },
+                        )
+                    else:
+                        work_cache.put(nid, sig, val)
 
             node_kinds[nid] = out_kind
             live_values[nid] = val
+            for op_port in desc.outputs:
+                if op_port.name in port_wire_vals:
+                    live_port_values[(nid, op_port.name)] = port_wire_vals[op_port.name]
+                    live_port_kinds[(nid, op_port.name)] = op_port.kind
             thumb_rgb = render_micro_thumbnail_rgb(out_kind, display_val) if render_thumbnails else None
 
             keep_data = bool(keep_all_outputs) or (nid == focus_id) or (not is_full_frame and (y1 - y0) * (x1 - x0) <= MAX_LIVE_DAG_PIXELS)
@@ -1572,6 +1681,7 @@ def execute_dag(
                 cells_table=cells_df,
                 metrics=node_metrics,
                 thumbnail_rgb=thumb_rgb,
+                port_outputs=dict(port_disp_vals) if keep_data else {},
             )
 
             if is_full_frame:
@@ -1580,10 +1690,17 @@ def execute_dag(
                     downstream_refs[src_id] -= 1
                     if downstream_refs[src_id] <= 0 and src_id != focus_id:
                         live_values.pop(src_id, None)
-                        if not keep_all_outputs and src_id in outputs and outputs[src_id].data is not None:
-                            outputs[src_id].data = None
+                        for pkey in [k for k in live_port_values if k[0] == src_id]:
+                            live_port_values.pop(pkey, None)
+                            live_port_kinds.pop(pkey, None)
+                        if not keep_all_outputs and src_id in outputs:
+                            if outputs[src_id].data is not None:
+                                outputs[src_id].data = None
+                            if outputs[src_id].port_outputs:
+                                outputs[src_id].port_outputs.clear()
 
     live_values.clear()
+    live_port_values.clear()
     return DagExecutionResult(
         bounds=bounds,
         node_outputs=outputs,

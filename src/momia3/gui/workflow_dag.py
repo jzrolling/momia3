@@ -874,7 +874,11 @@ class DagGraphicsView(QGraphicsView):
             return
         kind = "image"
         if src_item.desc and src_item.desc.outputs:
-            kind = src_item.desc.outputs[0].kind
+            matched_out = next(
+                (p for p in src_item.desc.outputs if p.name == edge.src_port),
+                None,
+            )
+            kind = matched_out.kind if matched_out is not None else src_item.desc.outputs[0].kind
         wire = DagWireItem(edge, kind=kind)
         wire.set_highlighted(
             edge.src_node == self.workflow.active_node or edge.dst_node == self.workflow.active_node
