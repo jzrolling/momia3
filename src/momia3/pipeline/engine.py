@@ -52,7 +52,12 @@ intermediate store was deleted, the step (and its upstream) is recomputed.
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait as futures_wait,
+)
 from datetime import datetime, timezone
 import gc
 import hashlib
@@ -524,6 +529,534 @@ def _load_fov_frames(
         return fov_id, row, [], time.perf_counter() - t0, exc
 
 
+_WORKER_DAG_CACHE: dict[str, tuple[Any, Mapping[str, Any], list[str], str | None]] = {}
+
+
+def _can_spawn_process_pool() -> bool:
+    """Return False on Windows interactive/stdin sessions where spawn cannot import ``__main__``."""
+    if os.name != "nt":
+        return True
+    import sys as _sys
+
+    main_mod = _sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    if not main_file or main_file in ("<stdin>", "<string>"):
+        return False
+    return os.path.isfile(main_file)
+
+
+def _fast_frame_percentiles(
+    arr: np.ndarray, lo_p: float, hi_p: float
+) -> tuple[float, float]:
+    """Exact fast percentile bounds for uint8/uint16 microscopy frames (~3 ms vs ~60 ms)."""
+    a = np.asarray(arr)
+    if a.size == 0:
+        return 0.0, 0.0
+    if a.dtype == np.uint16 or a.dtype == np.uint8:
+        max_v = 65536 if a.dtype == np.uint16 else 256
+        hist = np.bincount(a.ravel(), minlength=max_v)
+        cdf = np.cumsum(hist)
+        n = int(cdf[-1])
+        out: list[float] = []
+        for q in (lo_p, hi_p):
+            pos = (float(q) / 100.0) * (n - 1)
+            i0 = int(np.floor(pos))
+            i1 = int(np.ceil(pos))
+            v0 = int(np.searchsorted(cdf, i0 + 1))
+            v1 = int(np.searchsorted(cdf, i1 + 1))
+            out.append(float(v0 + (pos - i0) * (v1 - v0)))
+        return out[0], out[1]
+    lo, hi = np.percentile(np.asarray(a, dtype=np.float32), [float(lo_p), float(hi_p)])
+    return float(lo), float(hi)
+
+
+def _analyze_cellsift_first_plan(
+    wf: Any,
+    cat: Mapping[str, Any],
+    order: Sequence[str],
+    torch_ops: set[str],
+) -> dict[str, Any] | None:
+    """Analyze whether a DAG qualifies for CellSift-first gating, early-exit & CPU pool decoupling."""
+    nmap = wf.node_map()
+    cs_nodes = [
+        nmap[nid]
+        for nid in order
+        if nmap[nid].op == "segment.cellsift_filter" and not nmap[nid].bypass
+    ]
+    if len(cs_nodes) != 1:
+        return None
+    cs_node = cs_nodes[0]
+    cs_nid = cs_node.id
+    if str(cs_node.params.get("filter_mode", "keep_high_mid")) == "score_only":
+        return None
+
+    incoming: dict[str, dict[str, Any]] = {nid: {} for nid in order}
+    outgoing: dict[str, list[Any]] = {nid: [] for nid in order}
+    for edge in wf.edges:
+        if edge.src_node in nmap and edge.dst_node in nmap:
+            incoming[edge.dst_node][edge.dst_port] = edge
+            outgoing[edge.src_node].append(edge)
+
+    # All image channels feeding CellSift must trace directly to gui.channel_source nodes
+    cs_in = incoming[cs_nid]
+    img_edge = cs_in.get("image")
+    if img_edge is None or nmap[img_edge.src_node].op != "gui.channel_source":
+        return None
+    bright_ch = str(nmap[img_edge.src_node].params.get("channel") or "Bright")
+
+    nilered_ch: str | None = None
+    nr_edge = cs_in.get("nilered")
+    if nr_edge is not None:
+        if nmap[nr_edge.src_node].op != "gui.channel_source":
+            return None
+        nilered_ch = str(nmap[nr_edge.src_node].params.get("channel") or "")
+
+    dapi_ch: str | None = None
+    dp_edge = cs_in.get("dapi")
+    if dp_edge is not None:
+        if nmap[dp_edge.src_node].op != "gui.channel_source":
+            return None
+        dapi_ch = str(nmap[dp_edge.src_node].params.get("channel") or "")
+
+    # Collect ancestors of cs_nid.labels (the segmentation sub-graph)
+    lbl_ancestors: set[str] = set()
+    lbl_edge = cs_in.get("labels")
+    if lbl_edge is not None:
+        stack = [lbl_edge.src_node]
+        while stack:
+            cur = stack.pop()
+            if cur in lbl_ancestors:
+                continue
+            lbl_ancestors.add(cur)
+            for e in incoming[cur].values():
+                stack.append(e.src_node)
+
+    mask_gate_nids: list[str] = []
+    norm_specs: list[tuple[str, str, float, float]] = []
+    for nid in order:
+        if nid not in lbl_ancestors:
+            continue
+        node = nmap[nid]
+        desc = cat.get(node.op)
+        if desc is not None and desc.outputs and desc.outputs[0].kind == "mask":
+            mask_gate_nids.append(nid)
+        if node.op == "preprocess.normalize" and not node.bypass:
+            n_in = incoming[nid].get("image")
+            if n_in is not None and nmap[n_in.src_node].op == "gui.channel_source":
+                from momia3.ops.preprocess import NormalizeParams
+
+                np_cfg = NormalizeParams.model_validate(node.params)
+                ch_name = str(nmap[n_in.src_node].params.get("channel") or bright_ch)
+                norm_specs.append(
+                    (nid, ch_name, float(np_cfg.lower_percentile), float(np_cfg.upper_percentile))
+                )
+
+    has_other_torch_op = any(
+        nid != cs_nid and (not nmap[nid].bypass) and (nmap[nid].op in torch_ops)
+        for nid in order
+    )
+
+    # Check if ROI cropping is safe (no full-frame score_map consumers or unshifted geometry ops)
+    has_score_map_consumer = any(e.src_port == "score_map" for e in outgoing[cs_nid])
+    has_geometry_op = any(
+        (not nmap[nid].bypass)
+        and (
+            nmap[nid].op.startswith(("outline.", "midline.", "track."))
+            or (
+                cat.get(nmap[nid].op) is not None
+                and getattr(cat[nmap[nid].op].wand_meta, "needs_geometry", False)
+            )
+        )
+        for nid in order
+    )
+    allow_roi_crop = (not has_score_map_consumer) and (not has_geometry_op)
+
+    final_labels_nid: str | None = None
+    for nid in reversed(order):
+        desc = cat.get(nmap[nid].op)
+        if desc is not None and any(p.kind == "labels" for p in desc.outputs):
+            final_labels_nid = nid
+            break
+
+    return {
+        "cs_nid": cs_nid,
+        "cs_params": dict(cs_node.params),
+        "bright_channel": bright_ch,
+        "nilered_channel": nilered_ch,
+        "dapi_channel": dapi_ch,
+        "mask_gate_nids": tuple(mask_gate_nids),
+        "norm_specs": norm_specs,
+        "has_other_torch_op": has_other_torch_op,
+        "allow_roi_crop": allow_roi_crop,
+        "final_labels_nid": final_labels_nid,
+    }
+
+
+def _reconstruct_roi_score_and_gate(
+    cs_compact: Mapping[str, Any],
+    crop_bounds: tuple[int, int, int, int],
+    *,
+    mask_pad: int = 36,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Reconstruct exact ``(score_map_roi, pass_mask_roi, dilated_gate_mask)`` from compact patch list."""
+    from scipy import ndimage as _ndi
+
+    ry0, ry1, rx0, rx1 = crop_bounds
+    roi_h, roi_w = int(ry1 - ry0), int(rx1 - rx0)
+    ps = int(cs_compact["patch_size"])
+    xs = cs_compact["patch_xs"]
+    ys = cs_compact["patch_ys"]
+    scores = cs_compact["patch_scores"]
+    cover_edges = bool(cs_compact["cover_edges"])
+    filter_mode = str(cs_compact["filter_mode"])
+    th_hi = float(cs_compact["threshold_high"])
+    th_lo = float(cs_compact["threshold_low"])
+
+    roi_sum = np.zeros((roi_h, roi_w), dtype=np.float32)
+    roi_cnt = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    for x, y, sc in zip(xs, ys, scores):
+        iy0 = y if y > ry0 else ry0
+        iy1 = (y + ps) if (y + ps) < ry1 else ry1
+        ix0 = x if x > rx0 else rx0
+        ix1 = (x + ps) if (x + ps) < rx1 else rx1
+        if iy0 < iy1 and ix0 < ix1:
+            roi_sum[iy0 - ry0 : iy1 - ry0, ix0 - rx0 : ix1 - rx0] += float(sc)
+            roi_cnt[iy0 - ry0 : iy1 - ry0, ix0 - rx0 : ix1 - rx0] += 1
+
+    np.divide(roi_sum, roi_cnt, out=roi_sum, where=roi_cnt > 1)
+    if not cover_edges:
+        roi_sum[roi_cnt == 0] = np.nan
+    score_map_roi = roi_sum
+
+    if filter_mode == "keep_high":
+        pass_mask_roi = np.isfinite(score_map_roi) & (score_map_roi < th_hi)
+    else:
+        pass_mask_roi = np.isfinite(score_map_roi) & (score_map_roi < th_lo)
+
+    if mask_pad > 0 and np.any(pass_mask_roi):
+        win = 2 * int(mask_pad) + 1
+        gate = _ndi.maximum_filter1d(pass_mask_roi, size=win, axis=0, mode="nearest")
+        gate = _ndi.maximum_filter1d(gate, size=win, axis=1, mode="nearest")
+    else:
+        gate = pass_mask_roi
+    return score_map_roi, pass_mask_roi, gate
+
+
+def _shift_cells_df_coords(
+    df: pl.DataFrame,
+    *,
+    ry0: int,
+    rx0: int,
+    full_h: int,
+    full_w: int,
+) -> pl.DataFrame:
+    """Translate ROI-local ``bbox`` / ``centroid`` coordinates back into full-frame space."""
+    if (ry0 == 0 and rx0 == 0) or df.height == 0:
+        return df
+    exprs: list[pl.Expr] = []
+    if "bbox" in df.columns:
+        bx0 = (pl.col("bbox").struct.field("x0") + int(rx0)).cast(pl.Int32)
+        by0 = (pl.col("bbox").struct.field("y0") + int(ry0)).cast(pl.Int32)
+        bx1 = (pl.col("bbox").struct.field("x1") + int(rx0)).cast(pl.Int32)
+        by1 = (pl.col("bbox").struct.field("y1") + int(ry0)).cast(pl.Int32)
+        exprs.append(
+            pl.struct(
+                bx0.alias("x0"),
+                by0.alias("y0"),
+                bx1.alias("x1"),
+                by1.alias("y1"),
+            ).alias("bbox")
+        )
+        if "touching_edge" in df.columns:
+            exprs.append(
+                ((bx0 <= 0) | (by0 <= 0) | (bx1 >= int(full_w)) | (by1 >= int(full_h))).alias(
+                    "touching_edge"
+                )
+            )
+    if "centroid" in df.columns:
+        cx = (pl.col("centroid").struct.field("x") + float(rx0)).cast(pl.Float32)
+        cy = (pl.col("centroid").struct.field("y") + float(ry0)).cast(pl.Float32)
+        exprs.append(pl.struct(cx.alias("x"), cy.alias("y")).alias("centroid"))
+    return df.with_columns(exprs) if exprs else df
+
+
+def _run_cellsift_gated_cpu_worker(
+    task: dict[str, Any],
+) -> tuple[
+    int,
+    dict[int, tuple[tuple[int, int, int, int], np.ndarray] | None],
+    tuple[int, int],
+    pl.DataFrame | None,
+    dict[str, Any],
+    dict[str, float],
+    float,
+    str | None,
+    str | None,
+]:
+    """Pure-CPU worker executing ROI-gated segmentation + multi-channel measurement without torch."""
+    t_w0 = time.perf_counter()
+    fov_id = int(task["fov_id"])
+    full_h, full_w = int(task["full_h"]), int(task["full_w"])
+    wf_hash = str(task["wf_hash"])
+    try:
+        from momia3.pipeline.dag import (
+            build_dag_catalog,
+            execute_dag,
+            load_workflow_json,
+            topological_sort_dag,
+        )
+
+        cached_dag = _WORKER_DAG_CACHE.get(wf_hash)
+        if cached_dag is None:
+            wf = load_workflow_json(task["pipeline_dict"])
+            cat = build_dag_catalog()
+            order = topological_sort_dag(wf)
+            final_labels_nid = task.get("final_labels_nid")
+            _WORKER_DAG_CACHE[wf_hash] = (wf, cat, order, final_labels_nid)
+        else:
+            wf, cat, order, final_labels_nid = cached_dag
+
+        cs_nid = str(task["cs_nid"])
+        mask_gate_nids: tuple[str, ...] = tuple(task.get("mask_gate_nids") or ())
+        px_um = task.get("pixel_microns")
+        batch_id = task.get("batch_id")
+        project_root = Path(str(task["project_root"]))
+
+        cropped_labels_by_t: dict[int, tuple[tuple[int, int, int, int], np.ndarray] | None] = {}
+        cells_frames: list[pl.DataFrame] = []
+        cs_summaries: list[dict[str, Any]] = []
+        timings = {"segment_s": 0.0, "measure_s": 0.0}
+
+        for frame_item in task["frames"]:
+            t = int(frame_item["t"])
+            cs_compact = frame_item["cs_compact"]
+            if frame_item["empty"]:
+                cropped_labels_by_t[t] = None
+                s_copy = dict(cs_compact["summary"])
+                s_copy.setdefault("n_cells_raw", 0)
+                s_copy.setdefault("n_cells_kept", 0)
+                s_copy.setdefault("n_cells_dropped", 0)
+                s_copy.setdefault("cell_keep_frac", 1.0)
+                cs_summaries.append(s_copy)
+                continue
+
+            crop_bounds = tuple(int(v) for v in frame_item["crop_bounds"])
+            ry0, ry1, rx0, rx1 = crop_bounds
+            roi_h, roi_w = ry1 - ry0, rx1 - rx0
+            cropped_sources = frame_item["cropped_sources"]
+            norm_bounds = frame_item.get("norm_bounds") or {}
+
+            score_map_roi, pass_mask_roi, gate_mask = _reconstruct_roi_score_and_gate(
+                cs_compact, crop_bounds, mask_pad=36
+            )
+            pre_cs = {
+                cs_nid: {
+                    "score_map": score_map_roi,
+                    "pass_mask": pass_mask_roi,
+                    "summary": dict(cs_compact["summary"]),
+                    "patches": None,
+                }
+            }
+            gate_map = {nid: gate_mask for nid in mask_gate_nids} if mask_gate_nids else None
+
+            res = execute_dag(
+                wf,
+                cropped_sources,
+                (0, roi_h, 0, roi_w),
+                catalog=cat,
+                focused_node_id=final_labels_nid or wf.active_node,
+                is_full_frame=True,
+                render_thumbnails=False,
+                tolerate_incomplete=False,
+                keep_all_outputs=False,
+                pixel_microns=px_um,
+                project_path=project_root,
+                fov_id=fov_id,
+                batch_id=batch_id,
+                precomputed_cellsift=pre_cs,
+                roi_mask_gate_nodes=gate_map,
+                precomputed_norm_bounds=norm_bounds or None,
+            )
+
+            for nid in order:
+                out = res.node_outputs.get(nid)
+                if out is None:
+                    continue
+                dt_s = float(out.elapsed_ms) / 1000.0
+                if out.op == "segment.cellsift_filter":
+                    timings["segment_s"] += dt_s
+                elif out.op.startswith(("preprocess.", "segment.", "calibrate.")):
+                    timings["segment_s"] += dt_s
+                elif out.op != "gui.channel_source":
+                    timings["measure_s"] += dt_s
+
+            final_lbl: np.ndarray | None = None
+            if final_labels_nid is not None:
+                out_lbl = res.node_outputs.get(final_labels_nid)
+                if out_lbl is not None and out_lbl.data is not None:
+                    final_lbl = np.asarray(out_lbl.data)
+            if final_lbl is None:
+                for nid in reversed(order):
+                    out = res.node_outputs.get(nid)
+                    if out is not None and out.kind == "labels" and out.data is not None:
+                        final_lbl = np.asarray(out.data)
+                        break
+
+            if final_lbl is not None:
+                max_id = int(final_lbl.max()) if final_lbl.size else 0
+                if max_id == 0:
+                    cropped_labels_by_t[t] = None
+                elif max_id <= 65535:
+                    cropped_labels_by_t[t] = (crop_bounds, np.ascontiguousarray(final_lbl, dtype=np.uint16))
+                else:
+                    cropped_labels_by_t[t] = (crop_bounds, np.ascontiguousarray(final_lbl, dtype=np.uint32))
+            else:
+                cropped_labels_by_t[t] = None
+
+            cs_sum, cs_qc_tbl = _extract_cellsift_outputs(res, order)
+            if cs_sum is not None:
+                cs_summaries.append(cs_sum)
+            else:
+                cs_summaries.append(dict(cs_compact["summary"]))
+
+            measured_df: pl.DataFrame | None = None
+            if _is_canonical_cells_df(res.cells_table):
+                measured_df = res.cells_table
+            else:
+                for nid in reversed(order):
+                    out = res.node_outputs.get(nid)
+                    if (
+                        out is not None
+                        and out.op != "segment.cellsift_filter"
+                        and _is_canonical_cells_df(out.cells_table)
+                    ):
+                        measured_df = out.cells_table
+                        break
+
+            if measured_df is not None and measured_df.height > 0:
+                df = _shift_cells_df_coords(
+                    measured_df, ry0=ry0, rx0=rx0, full_h=full_h, full_w=full_w
+                )
+                df = df.with_columns(
+                    pl.lit(fov_id).cast(pl.UInt32).alias("fov_id"),
+                    pl.lit(t).cast(pl.UInt32).alias("frame"),
+                )
+                if "label" in df.columns:
+                    df = df.with_columns(
+                        (
+                            pl.lit(fov_id * 1_000_000 + t * 10_000).cast(pl.UInt64)
+                            + pl.col("label").cast(pl.UInt64)
+                        ).alias("cell_key")
+                    )
+                    if (
+                        cs_qc_tbl is not None
+                        and cs_qc_tbl.height > 0
+                        and "label" in cs_qc_tbl.columns
+                        and "cellsift_score" in cs_qc_tbl.columns
+                        and "cellsift_score" not in df.columns
+                    ):
+                        join_cols = [
+                            c
+                            for c in ("label", "cellsift_score", "cellsift_tier", "cellsift_accepted")
+                            if c in cs_qc_tbl.columns
+                        ]
+                        qc_sub = cs_qc_tbl.select(join_cols).with_columns(
+                            pl.col("label").cast(df.schema["label"])
+                        )
+                        df = df.join(qc_sub, on="label", how="left")
+                cells_frames.append(df)
+
+        merged_cells = pl.concat(cells_frames, how="diagonal_relaxed") if cells_frames else None
+        n_cells_measured = int(merged_cells.height) if merged_cells is not None else 0
+        fov_metrics = _aggregate_cellsift_fov_metrics(fov_id, cs_summaries, n_cells_measured)
+        return (
+            fov_id,
+            cropped_labels_by_t,
+            (full_h, full_w),
+            merged_cells,
+            fov_metrics,
+            timings,
+            time.perf_counter() - t_w0,
+            None,
+            None,
+        )
+    except Exception as exc:
+        return (
+            fov_id,
+            {},
+            (full_h, full_w),
+            None,
+            {"fov_id": fov_id, "qc_status": "failed"},
+            {"segment_s": 0.0, "measure_s": 0.0},
+            time.perf_counter() - t_w0,
+            "cpu_worker",
+            f"{type(exc).__name__}: {exc}",
+        )
+
+
+def _aggregate_cellsift_fov_metrics(
+    fov_id: int,
+    cs_summaries: Sequence[Mapping[str, Any]],
+    n_cells_measured: int,
+) -> dict[str, Any]:
+    """Summarize frame-level CellSift dicts into canonical ``tables/fovs.parquet`` columns."""
+    fov_metrics: dict[str, Any] = {
+        "fov_id": int(fov_id),
+        "qc_status": "done",
+    }
+    if cs_summaries:
+        mean_scores = [
+            float(s["mean_score"])
+            for s in cs_summaries
+            if "mean_score" in s and np.isfinite(float(s["mean_score"]))
+        ]
+        high_fracs = [
+            float(s["frac_high"])
+            for s in cs_summaries
+            if "frac_high" in s and np.isfinite(float(s["frac_high"]))
+        ]
+        pass_fracs = [
+            float(s["frac_pass"])
+            for s in cs_summaries
+            if "frac_pass" in s and np.isfinite(float(s["frac_pass"]))
+        ]
+        raw_counts = [int(s["n_cells_raw"]) for s in cs_summaries if "n_cells_raw" in s]
+        kept_counts = [int(s["n_cells_kept"]) for s in cs_summaries if "n_cells_kept" in s]
+        fov_metrics["cellsift_mean_score"] = float(np.mean(mean_scores)) if mean_scores else None
+        fov_metrics["cellsift_high_frac"] = float(np.mean(high_fracs)) if high_fracs else None
+        fov_metrics["cellsift_pass_frac"] = float(np.mean(pass_fracs)) if pass_fracs else None
+        fov_metrics["cellsift_n_cells_raw"] = int(sum(raw_counts)) if raw_counts else n_cells_measured
+        fov_metrics["cellsift_n_cells_kept"] = int(sum(kept_counts)) if kept_counts else n_cells_measured
+        fov_metrics["cellsift_n_high"] = int(sum(int(s.get("n_high", 0)) for s in cs_summaries))
+        fov_metrics["cellsift_n_mid"] = int(sum(int(s.get("n_mid", 0)) for s in cs_summaries))
+        fov_metrics["cellsift_n_low"] = int(sum(int(s.get("n_low", 0)) for s in cs_summaries))
+        fov_metrics["cellsift_n_patches"] = int(sum(int(s.get("n_patches", 0)) for s in cs_summaries))
+    else:
+        fov_metrics["cellsift_n_cells_raw"] = n_cells_measured
+        fov_metrics["cellsift_n_cells_kept"] = n_cells_measured
+    return fov_metrics
+
+
+def _expand_cropped_labels(
+    cropped_labels_by_t: Mapping[int, tuple[tuple[int, int, int, int], np.ndarray] | None],
+    full_shape: tuple[int, int],
+) -> np.ndarray:
+    """Embed per-frame cropped ROI label arrays into a full ``(T, H, W)`` stack."""
+    full_h, full_w = int(full_shape[0]), int(full_shape[1])
+    max_t = max(cropped_labels_by_t.keys()) if cropped_labels_by_t else 0
+    non_empty = [v for v in cropped_labels_by_t.values() if v is not None]
+    if not non_empty:
+        return np.zeros((max_t + 1, full_h, full_w), dtype=np.uint8)
+    dtype = np.uint32 if any(arr.dtype == np.uint32 for _b, arr in non_empty) else np.uint16
+    stack = np.zeros((max_t + 1, full_h, full_w), dtype=dtype)
+    for t_idx, item in cropped_labels_by_t.items():
+        if item is None:
+            continue
+        (ry0, ry1, rx0, rx1), arr = item
+        stack[int(t_idx), ry0:ry1, rx0:rx1] = arr
+    return stack
+
+
 def _run_dag_fov_worker(
     args: tuple[str, int, dict[str, Any], bool],
 ) -> tuple[int, dict[int, np.ndarray], Any, dict[str, Any], dict[str, float], float, str | None, str | None]:
@@ -601,6 +1134,8 @@ def run_project_dag_batch(
     project_dir: str | Path,
     *,
     n_workers: int = 1,
+    cpu_workers: int = 8,
+    cellsift_first: bool = True,
     prefetch_workers: int = 4,
     chunk_size: int = 32,
     resume: bool = True,
@@ -613,11 +1148,13 @@ def run_project_dag_batch(
     - Eliminates unbounded ``list(pool.map(...))`` memory growth.
     - Uses bounded asynchronous TIF prefetching via :class:`ThreadPoolExecutor`
       coupled with a single resident GPU/compute worker (preserving hot CUDA
-      weights across thousands of FOVs) or chunked CPU multiprocessing.
-    - Writes Zstd-compressed labels directly to ``derived.zarr`` per FOV and
-      flushes ``tables/cells/``, ``tables/fovs.parquet`` QC summaries, and
-      ``tables/batch_progress.parquet`` every ``chunk_size`` FOVs followed by
-      memory release and :func:`gc.collect`.
+      weights across thousands of FOVs).
+    - When ``cellsift_first=True`` and the workflow contains a gating
+      ``segment.cellsift_filter`` node, runs CellSift FIRST on GPU, early-exits
+      FOVs with 0 passing patches, restricts segmentation/measurement to the
+      passing-patch ROI, and dispatches passing FOVs to a bounded CPU
+      :class:`ProcessPoolExecutor` (``cpu_workers`` processes, never importing
+      ``torch``) while the main thread streams Zarr + chunked Parquet writes.
     - Isolates per-FOV exceptions into ``tables/failed_fovs.parquet`` without
       aborting the batch, and supports ``resume=True`` checkpoint skipping.
     """
@@ -635,6 +1172,8 @@ def run_project_dag_batch(
         pipeline_dict,
         proj_path,
         n_workers=int(n_workers),
+        cpu_workers=int(cpu_workers),
+        cellsift_first=bool(cellsift_first),
         prefetch_workers=int(prefetch_workers),
         chunk_size=int(chunk_size),
         resume=bool(resume),
@@ -648,6 +1187,8 @@ def _run_dag_on_project(
     project_dir: Path,
     *,
     n_workers: int = 1,
+    cpu_workers: int = 8,
+    cellsift_first: bool = True,
     prefetch_workers: int = 4,
     chunk_size: int = 32,
     resume: bool = False,
@@ -760,12 +1301,16 @@ def _run_dag_on_project(
     n_labeled = 0
     n_tables = 0
     n_cells_total = 0
+    n_fovs_early_exit = 0
+    cellsift_first_active = False
+    eff_cpu_workers_used = 1
     timings_acc = {
         "io_wait_s": 0.0,
         "io_thread_s": 0.0,
         "cellsift_s": 0.0,
         "segment_s": 0.0,
         "measure_s": 0.0,
+        "cpu_wait_s": 0.0,
         "write_s": 0.0,
     }
     peak_rss_mb = _current_rss_mb()
@@ -841,17 +1386,20 @@ def _run_dag_on_project(
 
     def _record_fov_success(
         fid: int,
-        labels_by_t: dict[int, np.ndarray],
+        labels_by_t: dict[int, np.ndarray] | np.ndarray | None,
         cells_df: pl.DataFrame | None,
         fov_metrics: dict[str, Any],
         fov_elapsed_s: float,
     ) -> None:
         nonlocal n_computed, n_labeled, n_cells_total, peak_rss_mb
         tw0 = time.perf_counter()
-        if labels_by_t:
+        if isinstance(labels_by_t, np.ndarray):
+            proj.write_labels(fid, labels_by_t, layer=labels_layer)
+            n_labeled += 1
+        elif labels_by_t:
             max_t = max(labels_by_t.keys())
             sample = next(iter(labels_by_t.values()))
-            stack = np.zeros((max_t + 1, *sample.shape), dtype=np.uint32)
+            stack = np.zeros((max_t + 1, *sample.shape), dtype=sample.dtype)
             for t_idx, arr in labels_by_t.items():
                 stack[t_idx] = arr
             proj.write_labels(fid, stack, layer=labels_layer)
@@ -928,64 +1476,376 @@ def _run_dag_on_project(
                     final_labels_nid = nid
                     break
 
-            max_in_flight = max(2, min(len(pending_rows), eff_prefetch * 2))
-            row_iter = iter(pending_rows)
-            in_flight: deque[Any] = deque()
+            cs_plan = (
+                _analyze_cellsift_first_plan(wf, cat, order, set(_TORCH_OPS))
+                if bool(cellsift_first)
+                else None
+            )
 
-            with ThreadPoolExecutor(max_workers=eff_prefetch) as io_pool:
-                for _ in range(max_in_flight):
-                    nxt = next(row_iter, None)
-                    if nxt is None:
-                        break
-                    in_flight.append(io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic))
+            if cs_plan is not None:
+                from momia3.models.cellsift.scorer import CellSiftScorer
+                from momia3.ops.cellsift import CellSiftParams
 
-                while in_flight:
-                    twait0 = time.perf_counter()
-                    fut = in_flight.popleft()
-                    fid, row, frames_by_t, io_thread_s, load_err = fut.result()
-                    timings_acc["io_wait_s"] += time.perf_counter() - twait0
-                    timings_acc["io_thread_s"] += io_thread_s
+                cellsift_first_active = True
+                cs_cfg = CellSiftParams.model_validate(cs_plan["cs_params"])
+                cs_scorer = CellSiftScorer(
+                    weights_path=cs_cfg.weights_path,
+                    device=cs_cfg.device,
+                )
+                eff_cpu = (
+                    1
+                    if (
+                        cs_plan["has_other_torch_op"]
+                        or len(pending_rows) <= 1
+                        or not _can_spawn_process_pool()
+                    )
+                    else max(1, min(int(cpu_workers), len(pending_rows)))
+                )
+                eff_cpu_workers_used = eff_cpu
+                max_io_in_flight = max(2, min(len(pending_rows), eff_prefetch * 2))
+                max_cpu_in_flight = max(2, min(len(pending_rows), eff_cpu * 2))
+                row_iter = iter(pending_rows)
+                io_in_flight: deque[Any] = deque()
+                cpu_in_flight: dict[Any, tuple[Mapping[str, Any], float]] = {}
+                pipeline_dict_plain = dict(pipeline)
+                bbox_margin = 48
 
-                    # Keep prefetch queue filled while GPU/worker computes current FOV
-                    nxt = next(row_iter, None)
-                    if nxt is not None:
-                        in_flight.append(io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic))
-
-                    if load_err is not None:
-                        _record_fov_failure(row, "io_load", type(load_err).__name__, str(load_err))
+                def _consume_cpu_result(
+                    row_done: Mapping[str, Any],
+                    result_tuple: tuple[Any, ...],
+                    cs_elapsed_s: float,
+                ) -> None:
+                    (
+                        rfid,
+                        cropped_lbl_map,
+                        full_shape_hw,
+                        cells_df,
+                        fov_metrics,
+                        node_t,
+                        worker_s,
+                        err_stage,
+                        err_msg,
+                    ) = result_tuple
+                    if err_stage is not None:
+                        err_type, _, msg_body = (err_msg or "RuntimeError: unknown").partition(": ")
+                        _record_fov_failure(row_done, err_stage, err_type, msg_body or err_type)
                     else:
-                        tf0 = time.perf_counter()
-                        try:
-                            labels_by_t, cells_df, fov_metrics, node_t = _execute_dag_on_loaded_frames(
-                                proj=proj,
-                                fov_id=fid,
-                                row=row,
-                                frames_by_t=frames_by_t,
-                                wf=wf,
-                                cat=cat,
-                                order=order,
-                                final_labels_nid=final_labels_nid,
-                            )
-                            timings_acc["cellsift_s"] += node_t["cellsift_s"]
-                            timings_acc["segment_s"] += node_t["segment_s"]
-                            timings_acc["measure_s"] += node_t["measure_s"]
-                            _record_fov_success(
-                                fid,
-                                labels_by_t,
-                                cells_df,
-                                fov_metrics,
-                                time.perf_counter() - tf0,
-                            )
-                            del labels_by_t
-                        except Exception as exc:
-                            _record_fov_failure(row, "execute_dag", type(exc).__name__, str(exc))
-                        finally:
-                            frames_by_t.clear()
-
+                        timings_acc["segment_s"] += float(node_t.get("segment_s", 0.0))
+                        timings_acc["measure_s"] += float(node_t.get("measure_s", 0.0))
+                        full_stack = _expand_cropped_labels(cropped_lbl_map, full_shape_hw)
+                        _record_fov_success(
+                            rfid,
+                            full_stack,
+                            cells_df,
+                            fov_metrics,
+                            cs_elapsed_s + float(worker_s),
+                        )
+                        del full_stack
                     if len(chunk_fov_ids_buf) >= eff_chunk:
                         _flush_chunk()
 
-            _flush_chunk()
+                def _drain_cpu_futures(*, block_for_one: bool) -> None:
+                    if not cpu_in_flight:
+                        return
+                    done_futs = [f for f in list(cpu_in_flight.keys()) if f.done()]
+                    if not done_futs and block_for_one:
+                        tcw0 = time.perf_counter()
+                        done_set, _ = futures_wait(
+                            list(cpu_in_flight.keys()), return_when=FIRST_COMPLETED
+                        )
+                        timings_acc["cpu_wait_s"] += time.perf_counter() - tcw0
+                        done_futs = list(done_set)
+                    for dfut in done_futs:
+                        row_done, cs_dt = cpu_in_flight.pop(dfut)
+                        try:
+                            res_tup = dfut.result()
+                        except Exception as exc:
+                            _record_fov_failure(row_done, "cpu_worker", type(exc).__name__, str(exc))
+                            if len(chunk_fov_ids_buf) >= eff_chunk:
+                                _flush_chunk()
+                            continue
+                        _consume_cpu_result(row_done, res_tup, cs_dt)
+
+                def _resolve_ch(sources: Mapping[str, np.ndarray], ch_name: str | None) -> np.ndarray | None:
+                    if ch_name is None:
+                        return None
+                    if ch_name in sources:
+                        return sources[ch_name]
+                    if sources and ch_name == cs_plan["bright_channel"]:
+                        return next(iter(sources.values()))
+                    return None
+
+                cpu_pool = ProcessPoolExecutor(max_workers=eff_cpu) if eff_cpu > 1 else None
+                try:
+                    with ThreadPoolExecutor(max_workers=eff_prefetch) as io_pool:
+                        for _ in range(max_io_in_flight):
+                            nxt = next(row_iter, None)
+                            if nxt is None:
+                                break
+                            io_in_flight.append(
+                                io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic)
+                            )
+
+                        while io_in_flight:
+                            twait0 = time.perf_counter()
+                            fut = io_in_flight.popleft()
+                            fid, row, frames_by_t, io_thread_s, load_err = fut.result()
+                            timings_acc["io_wait_s"] += time.perf_counter() - twait0
+                            timings_acc["io_thread_s"] += io_thread_s
+
+                            nxt = next(row_iter, None)
+                            if nxt is not None:
+                                io_in_flight.append(
+                                    io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic)
+                                )
+
+                            if cpu_pool is not None:
+                                _drain_cpu_futures(block_for_one=False)
+
+                            if load_err is not None:
+                                _record_fov_failure(
+                                    row, "io_load", type(load_err).__name__, str(load_err)
+                                )
+                                if len(chunk_fov_ids_buf) >= eff_chunk:
+                                    _flush_chunk()
+                                continue
+
+                            if not frames_by_t:
+                                _record_fov_success(
+                                    fid,
+                                    None,
+                                    None,
+                                    {"fov_id": int(fid), "qc_status": "done"},
+                                    0.0,
+                                )
+                                if len(chunk_fov_ids_buf) >= eff_chunk:
+                                    _flush_chunk()
+                                continue
+
+                            t_cs0 = time.perf_counter()
+                            try:
+                                first_plane = next(iter(frames_by_t[0].values()))
+                                full_h, full_w = int(first_plane.shape[-2]), int(first_plane.shape[-1])
+                                scored_frames: list[dict[str, Any]] = []
+                                any_accepted = False
+
+                                for t_idx, sources in enumerate(frames_by_t):
+                                    if not sources:
+                                        continue
+                                    img_b = _resolve_ch(sources, cs_plan["bright_channel"])
+                                    if img_b is None:
+                                        raise ValueError(
+                                            f"Channel {cs_plan['bright_channel']!r} missing in FOV {fid}"
+                                        )
+                                    img_nr = _resolve_ch(sources, cs_plan["nilered_channel"])
+                                    img_dp = _resolve_ch(sources, cs_plan["dapi_channel"])
+                                    scored = cs_scorer.score_frame(
+                                        bright=img_b,
+                                        nilered=img_nr,
+                                        dapi=img_dp,
+                                        patch_size=cs_cfg.patch_size,
+                                        cover_edges=cs_cfg.cover_edges,
+                                        enable_bouncer=cs_cfg.enable_bouncer,
+                                        threshold_high=cs_cfg.threshold_high,
+                                        threshold_low=cs_cfg.threshold_low,
+                                        filter_mode=cs_cfg.filter_mode,
+                                        batch_size=cs_cfg.batch_size,
+                                        half=cs_cfg.half,
+                                    )
+                                    n_acc = int(scored["summary"].get("n_accepted", 0))
+                                    if n_acc > 0:
+                                        any_accepted = True
+                                    scored_frames.append({"t": t_idx, "scored": scored})
+
+                                cs_dt = time.perf_counter() - t_cs0
+                                timings_acc["cellsift_s"] += cs_dt
+
+                                if not any_accepted:
+                                    # Early-exit: 0 passing patches across all frames -> skip seg & meas
+                                    n_fovs_early_exit += 1
+                                    cs_sums = []
+                                    for sf in scored_frames:
+                                        sc_sum = dict(sf["scored"]["summary"])
+                                        sc_sum["n_cells_raw"] = 0
+                                        sc_sum["n_cells_kept"] = 0
+                                        sc_sum["n_cells_dropped"] = 0
+                                        sc_sum["cell_keep_frac"] = 1.0
+                                        cs_sums.append(sc_sum)
+                                    fov_metrics = _aggregate_cellsift_fov_metrics(fid, cs_sums, 0)
+                                    zero_stack = np.zeros(
+                                        (max(1, len(frames_by_t)), full_h, full_w),
+                                        dtype=np.uint8,
+                                    )
+                                    _record_fov_success(fid, zero_stack, None, fov_metrics, cs_dt)
+                                    del zero_stack, scored_frames
+                                    frames_by_t.clear()
+                                    if len(chunk_fov_ids_buf) >= eff_chunk:
+                                        _flush_chunk()
+                                    continue
+
+                                # Build lightweight cropped ROI task for CPU worker(s)
+                                task_frames: list[dict[str, Any]] = []
+                                for sf in scored_frames:
+                                    t_idx = int(sf["t"])
+                                    scored = sf["scored"]
+                                    patches_df = scored["patches"]
+                                    cs_compact = {
+                                        "patch_xs": patches_df["x"].to_list(),
+                                        "patch_ys": patches_df["y"].to_list(),
+                                        "patch_scores": patches_df["cellsift_score"].to_list(),
+                                        "patch_size": int(cs_cfg.patch_size),
+                                        "cover_edges": bool(cs_cfg.cover_edges),
+                                        "filter_mode": str(cs_cfg.filter_mode),
+                                        "threshold_high": float(cs_cfg.threshold_high),
+                                        "threshold_low": float(cs_cfg.threshold_low),
+                                        "summary": dict(scored["summary"]),
+                                    }
+                                    pass_mask = scored["pass_mask"]
+                                    if int(scored["summary"].get("n_accepted", 0)) == 0 or not np.any(pass_mask):
+                                        task_frames.append(
+                                            {"t": t_idx, "empty": True, "cs_compact": cs_compact}
+                                        )
+                                        continue
+
+                                    sources = frames_by_t[t_idx]
+                                    if cs_plan["allow_roi_crop"]:
+                                        ys_nz = np.flatnonzero(pass_mask.any(axis=1))
+                                        xs_nz = np.flatnonzero(pass_mask.any(axis=0))
+                                        ry0 = max(0, int(ys_nz[0]) - bbox_margin)
+                                        ry1 = min(full_h, int(ys_nz[-1]) + 1 + bbox_margin)
+                                        rx0 = max(0, int(xs_nz[0]) - bbox_margin)
+                                        rx1 = min(full_w, int(xs_nz[-1]) + 1 + bbox_margin)
+                                    else:
+                                        ry0, ry1, rx0, rx1 = 0, full_h, 0, full_w
+
+                                    norm_bounds: dict[str, tuple[float, float]] = {}
+                                    if ry0 > 0 or ry1 < full_h or rx0 > 0 or rx1 < full_w:
+                                        for norm_nid, ch_name, lo_p, hi_p in cs_plan["norm_specs"]:
+                                            ch_arr = _resolve_ch(sources, ch_name)
+                                            if ch_arr is not None:
+                                                norm_bounds[norm_nid] = _fast_frame_percentiles(
+                                                    ch_arr, lo_p, hi_p
+                                                )
+
+                                    cropped_sources = {
+                                        k: np.ascontiguousarray(v[ry0:ry1, rx0:rx1])
+                                        for k, v in sources.items()
+                                    }
+                                    task_frames.append(
+                                        {
+                                            "t": t_idx,
+                                            "empty": False,
+                                            "crop_bounds": (ry0, ry1, rx0, rx1),
+                                            "cropped_sources": cropped_sources,
+                                            "cs_compact": cs_compact,
+                                            "norm_bounds": norm_bounds,
+                                        }
+                                    )
+
+                                del scored_frames
+                                frames_by_t.clear()
+
+                                px_um = (
+                                    float(row["pixel_microns"])
+                                    if row.get("pixel_microns") is not None
+                                    else None
+                                )
+                                worker_task = {
+                                    "fov_id": int(fid),
+                                    "full_h": full_h,
+                                    "full_w": full_w,
+                                    "wf_hash": wf_hash,
+                                    "pipeline_dict": pipeline_dict_plain,
+                                    "final_labels_nid": cs_plan["final_labels_nid"],
+                                    "cs_nid": cs_plan["cs_nid"],
+                                    "mask_gate_nids": cs_plan["mask_gate_nids"],
+                                    "pixel_microns": px_um,
+                                    "batch_id": row.get("batch_id"),
+                                    "project_root": str(proj.root),
+                                    "frames": task_frames,
+                                }
+
+                                if cpu_pool is not None:
+                                    while len(cpu_in_flight) >= max_cpu_in_flight:
+                                        _drain_cpu_futures(block_for_one=True)
+                                    cfut = cpu_pool.submit(_run_cellsift_gated_cpu_worker, worker_task)
+                                    cpu_in_flight[cfut] = (row, cs_dt)
+                                else:
+                                    res_tup = _run_cellsift_gated_cpu_worker(worker_task)
+                                    _consume_cpu_result(row, res_tup, cs_dt)
+                            except Exception as exc:
+                                frames_by_t.clear()
+                                _record_fov_failure(row, "cellsift_gpu", type(exc).__name__, str(exc))
+                                if len(chunk_fov_ids_buf) >= eff_chunk:
+                                    _flush_chunk()
+
+                        # Drain all remaining CPU workers
+                        while cpu_in_flight:
+                            _drain_cpu_futures(block_for_one=True)
+                finally:
+                    if cpu_pool is not None:
+                        cpu_pool.shutdown(wait=True)
+
+                _flush_chunk()
+            else:
+                max_in_flight = max(2, min(len(pending_rows), eff_prefetch * 2))
+                row_iter = iter(pending_rows)
+                in_flight: deque[Any] = deque()
+
+                with ThreadPoolExecutor(max_workers=eff_prefetch) as io_pool:
+                    for _ in range(max_in_flight):
+                        nxt = next(row_iter, None)
+                        if nxt is None:
+                            break
+                        in_flight.append(io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic))
+
+                    while in_flight:
+                        twait0 = time.perf_counter()
+                        fut = in_flight.popleft()
+                        fid, row, frames_by_t, io_thread_s, load_err = fut.result()
+                        timings_acc["io_wait_s"] += time.perf_counter() - twait0
+                        timings_acc["io_thread_s"] += io_thread_s
+
+                        # Keep prefetch queue filled while GPU/worker computes current FOV
+                        nxt = next(row_iter, None)
+                        if nxt is not None:
+                            in_flight.append(io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic))
+
+                        if load_err is not None:
+                            _record_fov_failure(row, "io_load", type(load_err).__name__, str(load_err))
+                        else:
+                            tf0 = time.perf_counter()
+                            try:
+                                labels_by_t, cells_df, fov_metrics, node_t = _execute_dag_on_loaded_frames(
+                                    proj=proj,
+                                    fov_id=fid,
+                                    row=row,
+                                    frames_by_t=frames_by_t,
+                                    wf=wf,
+                                    cat=cat,
+                                    order=order,
+                                    final_labels_nid=final_labels_nid,
+                                )
+                                timings_acc["cellsift_s"] += node_t["cellsift_s"]
+                                timings_acc["segment_s"] += node_t["segment_s"]
+                                timings_acc["measure_s"] += node_t["measure_s"]
+                                _record_fov_success(
+                                    fid,
+                                    labels_by_t,
+                                    cells_df,
+                                    fov_metrics,
+                                    time.perf_counter() - tf0,
+                                )
+                                del labels_by_t
+                            except Exception as exc:
+                                _record_fov_failure(row, "execute_dag", type(exc).__name__, str(exc))
+                            finally:
+                                frames_by_t.clear()
+
+                        if len(chunk_fov_ids_buf) >= eff_chunk:
+                            _flush_chunk()
+
+                _flush_chunk()
         else:
             # CPU-only multi-process chunked streaming (never buffers all FOVs at once)
             row_by_id = {int(r["fov_id"]): r for r in pending_rows}
@@ -1055,7 +1915,10 @@ def _run_dag_on_project(
                 "n_fovs_total": len(target_rows),
                 "n_fovs_computed": n_computed,
                 "n_fovs_skipped_resume": n_skipped_resume,
+                "n_fovs_early_exit": n_fovs_early_exit,
                 "n_fovs_failed": n_failed,
+                "cellsift_first_active": cellsift_first_active,
+                "cpu_workers_used": eff_cpu_workers_used,
                 "n_labeled": n_labeled,
                 "n_tables": n_tables,
                 "n_cells_total": n_cells_total,
@@ -1452,6 +2315,8 @@ def run(
     resume: bool = False,
     chunk_size: int = 32,
     prefetch_workers: int = 4,
+    cpu_workers: int = 8,
+    cellsift_first: bool = True,
     fov_ids: Sequence[int] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
@@ -1508,6 +2373,8 @@ def run(
             pipeline,
             project_dir,
             n_workers=int(n_workers),
+            cpu_workers=int(cpu_workers),
+            cellsift_first=bool(cellsift_first),
             prefetch_workers=int(prefetch_workers),
             chunk_size=int(chunk_size),
             resume=bool(resume),

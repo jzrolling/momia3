@@ -20,6 +20,7 @@ from .network import (
     add_edge_channel,
     load_cellsift_checkpoint,
     normalize_4channel_tensor,
+    preprocess_patches_torch,
     resolve_device,
     robust_normalize,
 )
@@ -244,6 +245,39 @@ class CellSiftScorer:
 
         return np.concatenate(chunks, axis=0).astype(np.float32, copy=False)
 
+    def predict_normalized_tensor(
+        self,
+        x_tensor: Any,
+        *,
+        batch_size: int = 128,
+        half: bool = True,
+    ) -> np.ndarray:
+        """Predict defect scores from an already-normalized ``(N, 4, H, W)`` tensor on device."""
+        n_samples = int(x_tensor.shape[0])
+        if n_samples == 0:
+            return np.empty(0, dtype=np.float32)
+
+        import torch
+
+        model, device = self._ensure_model()
+        bs = max(1, int(batch_size))
+        use_amp = bool(half) and device.type == "cuda"
+        chunks: list[np.ndarray] = []
+
+        with torch.no_grad():
+            for start in range(0, n_samples, bs):
+                xb = x_tensor[start : start + bs]
+                if xb.device != device:
+                    xb = xb.to(device, non_blocking=(device.type == "cuda"))
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        out = model(xb)
+                else:
+                    out = model(xb)
+                chunks.append(out.float().reshape(-1).detach().cpu().numpy())
+
+        return np.concatenate(chunks, axis=0).astype(np.float32, copy=False)
+
     def score_frame(
         self,
         bright: np.ndarray,
@@ -302,44 +336,101 @@ class CellSiftScorer:
         use_bouncer = bool(enable_bouncer) and (dapi is not None)
         bouncer = Bouncer(**self.bouncer_params) if use_bouncer else None
 
-        rgba_for_expert: list[np.ndarray] = []
         expert_indices: list[int] = []
+        expert_coords: list[tuple[int, int]] = []
         gate1_statuses: list[str] = []
         gate1_edges: list[float] = []
 
-        for idx, (_r, _c, x, y) in enumerate(grid):
-            pb = work_bright[y : y + ps, x : x + ps]
-            pn = work_nilered[y : y + ps, x : x + ps]
-            pd = work_dapi[y : y + ps, x : x + ps]
-
-            if bouncer is not None:
+        if bouncer is not None:
+            for idx, (_r, _c, x, y) in enumerate(grid):
+                pb = work_bright[y : y + ps, x : x + ps]
+                pd = work_dapi[y : y + ps, x : x + ps]
                 passed, edge_val = bouncer.evaluate(pd, pb, patch_size=ps)
                 gate1_statuses.append("Pass" if passed else "Fail")
                 gate1_edges.append(float(edge_val))
-                if not passed:
-                    continue
-            else:
-                gate1_statuses.append("Skip")
-                gate1_edges.append(0.0)
+                if passed:
+                    expert_indices.append(idx)
+                    expert_coords.append((x, y))
+        else:
+            n_grid = len(grid)
+            gate1_statuses = ["Skip"] * n_grid
+            gate1_edges = [0.0] * n_grid
+            expert_indices = list(range(n_grid))
+            expert_coords = [(x, y) for (_r, _c, x, y) in grid]
 
-            norm_r = robust_normalize(pn, 0.05, 99.5) if nilered is not None else np.zeros((ps, ps), dtype=np.uint8)
-            norm_g = robust_normalize(pb, 0.05, 99.5)
-            norm_b = robust_normalize(pd, 0.05, 99.5) if dapi is not None else np.zeros((ps, ps), dtype=np.uint8)
-            rgb = np.stack([norm_r, norm_g, norm_b], axis=2)
-            rgba_for_expert.append(add_edge_channel(rgb))
-            expert_indices.append(idx)
-
-        expert_scores = self.predict_rgba_batches(
-            rgba_for_expert, batch_size=batch_size, half=half
+        preprocess_backend = "cpu_numpy"
+        can_use_gpu_direct = (
+            self._infer_fn is None
+            and type(self).predict_rgba_batches is _ORIG_PREDICT_RGBA_BATCHES
         )
+        if not expert_coords:
+            expert_scores = np.empty(0, dtype=np.float32)
+        elif can_use_gpu_direct:
+            _model, dev = self._ensure_model()
+            if dev.type == "cuda":
+                preprocess_backend = "gpu_torch"
+                x_gpu = preprocess_patches_torch(
+                    work_bright,
+                    work_nilered if nilered is not None else None,
+                    work_dapi if dapi is not None else None,
+                    expert_coords,
+                    patch_size=ps,
+                    device=dev,
+                )
+                expert_scores = self.predict_normalized_tensor(
+                    x_gpu, batch_size=batch_size, half=half
+                )
+                del x_gpu
+            else:
+                rgba_for_expert: list[np.ndarray] = []
+                zeros_u8 = np.zeros((ps, ps), dtype=np.uint8)
+                for x, y in expert_coords:
+                    pb = work_bright[y : y + ps, x : x + ps]
+                    norm_r = (
+                        robust_normalize(work_nilered[y : y + ps, x : x + ps], 0.05, 99.5)
+                        if nilered is not None
+                        else zeros_u8
+                    )
+                    norm_g = robust_normalize(pb, 0.05, 99.5)
+                    norm_b = (
+                        robust_normalize(work_dapi[y : y + ps, x : x + ps], 0.05, 99.5)
+                        if dapi is not None
+                        else zeros_u8
+                    )
+                    rgb = np.stack([norm_r, norm_g, norm_b], axis=2)
+                    rgba_for_expert.append(add_edge_channel(rgb))
+                expert_scores = self.predict_rgba_batches(
+                    rgba_for_expert, batch_size=batch_size, half=half
+                )
+        else:
+            rgba_for_expert = []
+            zeros_u8 = np.zeros((ps, ps), dtype=np.uint8)
+            for x, y in expert_coords:
+                pb = work_bright[y : y + ps, x : x + ps]
+                norm_r = (
+                    robust_normalize(work_nilered[y : y + ps, x : x + ps], 0.05, 99.5)
+                    if nilered is not None
+                    else zeros_u8
+                )
+                norm_g = robust_normalize(pb, 0.05, 99.5)
+                norm_b = (
+                    robust_normalize(work_dapi[y : y + ps, x : x + ps], 0.05, 99.5)
+                    if dapi is not None
+                    else zeros_u8
+                )
+                rgb = np.stack([norm_r, norm_g, norm_b], axis=2)
+                rgba_for_expert.append(add_edge_channel(rgb))
+            expert_scores = self.predict_rgba_batches(
+                rgba_for_expert, batch_size=batch_size, half=half
+            )
 
         # Assemble per-patch table & dense pixel-level score map
         patch_scores = np.ones(len(grid), dtype=np.float32)
-        for pos, grid_idx in enumerate(expert_indices):
-            patch_scores[grid_idx] = float(expert_scores[pos])
+        if expert_indices:
+            patch_scores[np.asarray(expert_indices, dtype=np.intp)] = expert_scores
 
-        score_sum = np.zeros((work_h, work_w), dtype=np.float64)
-        score_cnt = np.zeros((work_h, work_w), dtype=np.int32)
+        score_sum = np.zeros((work_h, work_w), dtype=np.float32)
+        score_cnt = np.zeros((work_h, work_w), dtype=np.uint8)
 
         records: list[dict[str, Any]] = []
         n_high = 0
@@ -397,17 +488,31 @@ class CellSiftScorer:
                 }
             )
 
-        score_map_full = np.full((work_h, work_w), np.nan, dtype=np.float32)
-        covered = score_cnt > 0
-        score_map_full[covered] = (score_sum[covered] / score_cnt[covered]).astype(np.float32)
-        score_map = score_map_full[:orig_h, :orig_w]
-
-        if filter_mode == "score_only":
-            pass_mask = np.isfinite(score_map)
-        elif filter_mode == "keep_high":
-            pass_mask = np.isfinite(score_map) & (score_map < threshold_high)
+        all_covered = bool(cover_edges)
+        if all_covered:
+            # Every pixel has score_cnt >= 1; only edge-overlap strips need division
+            np.divide(score_sum, score_cnt, out=score_sum, where=score_cnt > 1)
+            score_map = score_sum[:orig_h, :orig_w]
+            if filter_mode == "score_only":
+                pass_mask = np.ones((orig_h, orig_w), dtype=bool)
+            elif n_accepted == 0:
+                pass_mask = np.zeros((orig_h, orig_w), dtype=bool)
+            elif filter_mode == "keep_high":
+                pass_mask = score_map < threshold_high
+            else:
+                pass_mask = score_map < threshold_low
         else:
-            pass_mask = np.isfinite(score_map) & (score_map < threshold_low)
+            np.divide(score_sum, score_cnt, out=score_sum, where=score_cnt > 1)
+            score_sum[score_cnt == 0] = np.nan
+            score_map = score_sum[:orig_h, :orig_w]
+            if filter_mode == "score_only":
+                pass_mask = np.isfinite(score_map)
+            elif n_accepted == 0:
+                pass_mask = np.zeros((orig_h, orig_w), dtype=bool)
+            elif filter_mode == "keep_high":
+                pass_mask = np.isfinite(score_map) & (score_map < threshold_high)
+            else:
+                pass_mask = np.isfinite(score_map) & (score_map < threshold_low)
 
         patches_df = pl.DataFrame(
             records,
@@ -443,6 +548,7 @@ class CellSiftScorer:
             "missing_channels": missing_channels,
             "padded_roi": padded_roi,
             "cover_edges": bool(cover_edges),
+            "preprocess_backend": preprocess_backend,
             "device": str(self._device) if self._device is not None else ("mock" if self._infer_fn is not None else str(self.device_spec or "auto")),
             "weights_path": self._resolved_path or self.weights_path or "",
         }
@@ -452,6 +558,9 @@ class CellSiftScorer:
             "pass_mask": pass_mask,
             "summary": summary,
         }
+
+
+_ORIG_PREDICT_RGBA_BATCHES = CellSiftScorer.predict_rgba_batches
 
 
 def filter_labels_with_scores(

@@ -455,6 +455,7 @@ class DagNodeOutput:
     metrics: list[dict[str, Any]] = field(default_factory=list)
     thumbnail_rgb: np.ndarray | None = None
     port_outputs: dict[str, Any] = field(default_factory=dict)
+    aux_data: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -1264,6 +1265,9 @@ def execute_dag(
     fov_id: int | None = None,
     batch_id: str | None = None,
     keep_all_outputs: bool = False,
+    precomputed_cellsift: Mapping[str, Mapping[str, Any]] | None = None,
+    roi_mask_gate_nodes: Mapping[str, np.ndarray] | None = None,
+    precomputed_norm_bounds: Mapping[str, tuple[float, float]] | None = None,
 ) -> DagExecutionResult:
     """Execute a DAG workflow over an ROI or full frame with bounded memory."""
     ops = catalog if catalog is not None else build_dag_catalog()
@@ -1384,6 +1388,7 @@ def execute_dag(
             node_metrics: list[dict[str, Any]] = []
             port_wire_vals: dict[str, Any] = {}
             port_disp_vals: dict[str, Any] = {}
+            aux_data: dict[str, Any] = {}
 
             if node.bypass and desc.inputs:
                 first_edge = next(
@@ -1431,6 +1436,9 @@ def execute_dag(
                     if cached_metrics:
                         node_metrics = cached_metrics
                         all_metrics.extend(cached_metrics)
+                    cached_aux = cached_val.get("aux_data")
+                    if isinstance(cached_aux, Mapping):
+                        aux_data = dict(cached_aux)
                     primary_name = desc.outputs[0].name
                     val = port_wire_vals[primary_name]
                     display_val = port_disp_vals[primary_name]
@@ -1597,7 +1605,36 @@ def execute_dag(
                     if inferred_ch is not None:
                         node_channels[nid] = inferred_ch
                     ctx.metadata["inferred_channel"] = inferred_ch
-                    raw_res = spec.runner(op_inputs, validated_params, ctx)
+                    if precomputed_cellsift is not None and nid in precomputed_cellsift:
+                        ctx.metadata["precomputed_cellsift"] = precomputed_cellsift[nid]
+                    else:
+                        ctx.metadata.pop("precomputed_cellsift", None)
+
+                    if (
+                        node.op == "preprocess.normalize"
+                        and precomputed_norm_bounds is not None
+                        and nid in precomputed_norm_bounds
+                        and "image" in op_inputs
+                    ):
+                        lo_b, hi_b = precomputed_norm_bounds[nid]
+                        work_n = np.asarray(op_inputs["image"], dtype=np.float32)
+                        if hi_b - lo_b < 1e-12:
+                            out_n = np.zeros_like(work_n)
+                        else:
+                            out_n = np.clip((work_n - float(lo_b)) / float(hi_b - lo_b), 0.0, 1.0)
+                        gamma_v = float(getattr(validated_params, "gamma", 1.0))
+                        if gamma_v != 1.0:
+                            out_n = out_n ** np.float32(gamma_v)
+                        dtype_v = str(getattr(validated_params, "dtype", "float32"))
+                        if dtype_v == "uint8":
+                            out_n = np.round(out_n * 255.0).astype(np.uint8)
+                        elif dtype_v == "uint16":
+                            out_n = np.round(out_n * 65535.0).astype(np.uint16)
+                        else:
+                            out_n = out_n.astype(np.float32, copy=False)
+                        raw_res = {"image": out_n}
+                    else:
+                        raw_res = spec.runner(op_inputs, validated_params, ctx)
                 except Exception as exc:
                     if tolerate_incomplete:
                         outputs[nid] = DagNodeOutput(
@@ -1613,9 +1650,22 @@ def execute_dag(
                     raise
 
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                gate_mask = (
+                    roi_mask_gate_nodes.get(nid)
+                    if roi_mask_gate_nodes is not None
+                    else None
+                )
                 for idx_out, op_port in enumerate(desc.outputs):
+                    raw_port_val = raw_res[op_port.name]
+                    if (
+                        gate_mask is not None
+                        and op_port.kind == "mask"
+                        and isinstance(raw_port_val, np.ndarray)
+                        and raw_port_val.shape == gate_mask.shape
+                    ):
+                        raw_port_val = (raw_port_val != 0) & gate_mask
                     p_val, p_disp, p_sum, p_cells, p_metrics = _coerce_port_value(
-                        op_port.kind, raw_res[op_port.name], node.op
+                        op_port.kind, raw_port_val, node.op
                     )
                     port_wire_vals[op_port.name] = p_val
                     port_disp_vals[op_port.name] = p_disp
@@ -1633,17 +1683,20 @@ def execute_dag(
                         if op_port.kind == "image" and isinstance(p_val, np.ndarray):
                             latest_image_ref = p_val
 
-                # Surface auxiliary JSON summary dicts (e.g. segment.cellsift_filter.summary)
-                if (
-                    isinstance(raw_res, Mapping)
-                    and "summary" in raw_res
-                    and isinstance(raw_res["summary"], Mapping)
-                    and not any(p.name == "summary" for p in desc.outputs)
-                ):
-                    m_sum, m_details = _summarize_metrics(node.op, raw_res["summary"])
-                    extra_metric = {"op": node.op, "summary": m_sum, "details": m_details}
-                    node_metrics.append(extra_metric)
-                    all_metrics.append(extra_metric)
+                # Surface auxiliary JSON summary dicts & patch tables (e.g. segment.cellsift_filter)
+                if isinstance(raw_res, Mapping):
+                    if (
+                        "summary" in raw_res
+                        and isinstance(raw_res["summary"], Mapping)
+                        and not any(p.name == "summary" for p in desc.outputs)
+                    ):
+                        m_sum, m_details = _summarize_metrics(node.op, raw_res["summary"])
+                        extra_metric = {"op": node.op, "summary": m_sum, "details": m_details}
+                        node_metrics.append(extra_metric)
+                        all_metrics.append(extra_metric)
+                        aux_data["summary"] = dict(raw_res["summary"])
+                    if "patches" in raw_res and isinstance(raw_res["patches"], pl.DataFrame):
+                        aux_data["patches"] = raw_res["patches"]
 
                 if work_cache is not None and not was_cached:
                     if len(desc.outputs) > 1:
@@ -1654,6 +1707,7 @@ def execute_dag(
                                 "__multi_port__": True,
                                 "ports": dict(port_wire_vals),
                                 "metrics": list(node_metrics),
+                                "aux_data": dict(aux_data),
                             },
                         )
                     else:
@@ -1682,6 +1736,7 @@ def execute_dag(
                 metrics=node_metrics,
                 thumbnail_rgb=thumb_rgb,
                 port_outputs=dict(port_disp_vals) if keep_data else {},
+                aux_data=dict(aux_data),
             )
 
             if is_full_frame:

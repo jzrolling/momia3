@@ -297,7 +297,15 @@ def test_streaming_batch_error_isolation_resume_and_well_summary(tmp_path: Path,
     recipe = export_workflow_json(wf)
 
     # Pass 1: 5 succeed, 1 fails (isolated into failed_fovs.parquet without aborting)
-    res1 = run_project_dag_batch(recipe, proj.root, chunk_size=2, prefetch_workers=2, resume=True)
+    # Test full-frame legacy path (cellsift_first=False) where n_cells_raw counts LOW FOVs too
+    res1 = run_project_dag_batch(
+        recipe,
+        proj.root,
+        chunk_size=2,
+        prefetch_workers=2,
+        cellsift_first=False,
+        resume=True,
+    )
     meta1 = res1.outputs["dag_batch"]
     assert meta1["n_fovs_computed"] == 5
     assert meta1["n_fovs_failed"] == 1
@@ -325,7 +333,14 @@ def test_streaming_batch_error_isolation_resume_and_well_summary(tmp_path: Path,
     # Restore corrupted file and run Pass 2 with resume=True: skips 5 done FOVs, recovers FOV 4
     corrupt_path.write_bytes(backup_bytes)
     calls_before_p2 = call_counter["n"]
-    res2 = run_project_dag_batch(recipe, proj.root, chunk_size=2, prefetch_workers=2, resume=True)
+    res2 = run_project_dag_batch(
+        recipe,
+        proj.root,
+        chunk_size=2,
+        prefetch_workers=2,
+        cellsift_first=False,
+        resume=True,
+    )
     meta2 = res2.outputs["dag_batch"]
     assert meta2["n_fovs_skipped_resume"] == 5
     assert meta2["n_fovs_computed"] == 1
@@ -335,7 +350,14 @@ def test_streaming_batch_error_isolation_resume_and_well_summary(tmp_path: Path,
 
     # Pass 3 with resume=True: 100% skipped, zero compute!
     calls_before_p3 = call_counter["n"]
-    res3 = run_project_dag_batch(recipe, proj.root, chunk_size=2, prefetch_workers=2, resume=True)
+    res3 = run_project_dag_batch(
+        recipe,
+        proj.root,
+        chunk_size=2,
+        prefetch_workers=2,
+        cellsift_first=False,
+        resume=True,
+    )
     meta3 = res3.outputs["dag_batch"]
     assert meta3["n_fovs_skipped_resume"] == 6
     assert meta3["n_fovs_computed"] == 0
@@ -360,6 +382,150 @@ def test_streaming_batch_error_isolation_resume_and_well_summary(tmp_path: Path,
     well_fovs = proj_final.fovs_in_well("plate7", "c2")
     assert well_fovs.height == 3
     assert well_fovs["fov_in_well"].to_list() == [1, 2, 3]
+
+
+def test_cellsift_first_early_exit_roi_gating_and_cpu_pool(tmp_path: Path, monkeypatch):
+    """Verify CellSift-first early-exit, ROI coordinate restoration, CPU ProcessPool, and resume."""
+    raw_root = tmp_path / "raw_fast"
+    b1 = raw_root / "#7" / "2024-01-22" / "20240118_HT_differetial_plate7_row1-4"
+    b1.mkdir(parents=True)
+
+    # 4 FOVs of 448x448 (2x2 = 4 patches each):
+    #   FOV 0, 1: all 4 patches LOW -> early-exit (0 seg/meas!)
+    #   FOV 2: ONLY bottom-right patch (y=224..448, x=224..448) HIGH -> exercises ROI crop + coord shift!
+    #   FOV 3: all 4 patches HIGH -> full-frame pass
+    for p_idx in range(1, 5):
+        stem = f"20240118_HT_differetial_plate7_row1-4_S{p_idx:04d}(P{p_idx}-B3)"
+        h, w = 448, 448
+        bright = np.full((h, w), 14000, dtype=np.uint16)
+        af594 = np.full((h, w), 600, dtype=np.uint16)
+        dapi = np.full((h, w), 500, dtype=np.uint16)
+        # Put 2 dark cells in top-left patch and 2 dark cells in bottom-right patch
+        for cy, cx in ((70, 70), (140, 140), (290, 290), (360, 360)):
+            bright[cy : cy + 24, cx : cx + 18] = 6000
+            af594[cy : cy + 24, cx : cx + 18] = 4500
+            dapi[cy + 4 : cy + 20, cx + 3 : cx + 15] = 3800
+        # Encode FOV index into corner marker intensity in AF594[0,0] for deterministic mock scoring
+        af594[0, 0] = 1000 * p_idx
+        tifffile.imwrite(str(b1 / f"{stem}_C00(Bright)_M0000_ORG.tif"), bright)
+        tifffile.imwrite(str(b1 / f"{stem}_C01(AF594)_M0000_ORG.tif"), af594)
+        tifffile.imwrite(str(b1 / f"{stem}_C02(DAPI)_M0000_ORG.tif"), dapi)
+
+    wf = DagWorkflow(
+        name="cellsift_first_test",
+        nodes=[
+            DagNodeSpec("src_b", "gui.channel_source", "Bright", {"channel": "Bright"}, 0, 0),
+            DagNodeSpec("src_r", "gui.channel_source", "AF594", {"channel": "AF594"}, 0, 100),
+            DagNodeSpec("src_d", "gui.channel_source", "DAPI", {"channel": "DAPI"}, 0, 200),
+            DagNodeSpec("norm", "preprocess.normalize", "Norm", {"lower_percentile": 0.5, "upper_percentile": 99.5}, 120, 0),
+            DagNodeSpec("thr", "segment.threshold_segment", "Threshold", {"method": "otsu", "dark_foreground": True, "min_size": 20}, 240, 0),
+            DagNodeSpec("m2l", "segment.mask_to_labels", "Labels", {"min_size": 20}, 360, 0),
+            DagNodeSpec(
+                "cs",
+                "segment.cellsift_filter",
+                "CellSift",
+                {
+                    "patch_size": 224,
+                    "cover_edges": False,
+                    "enable_bouncer": False,
+                    "filter_mode": "keep_high_mid",
+                    "threshold_high": 0.30,
+                    "threshold_low": 0.60,
+                },
+                480,
+                0,
+            ),
+            DagNodeSpec("meas", "gui.multi_measure", "Measure", {"pixel_microns": 0.065}, 600, 0),
+        ],
+        edges=[
+            DagEdgeSpec("src_b", "image", "norm", "image"),
+            DagEdgeSpec("norm", "image", "thr", "image"),
+            DagEdgeSpec("thr", "mask", "m2l", "mask"),
+            DagEdgeSpec("src_b", "image", "cs", "image"),
+            DagEdgeSpec("m2l", "labels", "cs", "labels"),
+            DagEdgeSpec("src_r", "image", "cs", "nilered"),
+            DagEdgeSpec("src_d", "image", "cs", "dapi"),
+            DagEdgeSpec("cs", "labels", "meas", "labels"),
+            DagEdgeSpec("src_b", "image", "meas", "ch_1"),
+            DagEdgeSpec("src_r", "image", "meas", "ch_2"),
+            DagEdgeSpec("src_d", "image", "meas", "ch_3"),
+        ],
+        active_node="meas",
+    )
+    recipe = export_workflow_json(wf)
+
+    # Deterministic mock scorer (runs in main process even when cpu_workers=2!)
+    score_plan = {
+        0: np.array([0.85, 0.85, 0.85, 0.85], dtype=np.float32),  # Early-exit
+        1: np.array([0.90, 0.80, 0.75, 0.88], dtype=np.float32),  # Early-exit
+        2: np.array([0.85, 0.85, 0.85, 0.12], dtype=np.float32),  # Only bottom-right (patch 3) passes!
+        3: np.array([0.10, 0.12, 0.15, 0.18], dtype=np.float32),  # All 4 pass
+    }
+    call_idx = {"i": 0}
+
+    def fake_predict(self, rgba_patches, *, batch_size=128, half=True):
+        del batch_size, half
+        assert np.asarray(rgba_patches).shape[0] == 4
+        idx = call_idx["i"] % 4
+        call_idx["i"] += 1
+        return score_plan[idx]
+
+    monkeypatch.setattr(cs_scorer.CellSiftScorer, "predict_rgba_batches", fake_predict)
+
+    # 1) Run reference full-frame (cellsift_first=False)
+    proj_ref = Project.create(tmp_path / "ref.momia3", pixel_microns=0.065, raw_roots={"RAW_ROOT": raw_root})
+    proj_ref.register_multichannel_fovs(raw_root / "#7", batch_id="plate7")
+    res_ref = run_project_dag_batch(recipe, proj_ref.root, cellsift_first=False, chunk_size=2, resume=False)
+    assert res_ref.outputs["dag_batch"]["n_fovs_failed"] == 0
+
+    # 2) Run accelerated CellSift-first + decoupled CPU ProcessPoolExecutor(cpu_workers=2)
+    call_idx["i"] = 0
+    proj_fast = Project.create(tmp_path / "fast.momia3", pixel_microns=0.065, raw_roots={"RAW_ROOT": raw_root})
+    proj_fast.register_multichannel_fovs(raw_root / "#7", batch_id="plate7")
+    res_fast = run_project_dag_batch(
+        recipe,
+        proj_fast.root,
+        cellsift_first=True,
+        cpu_workers=2,
+        prefetch_workers=2,
+        chunk_size=2,
+        resume=True,
+    )
+    meta = res_fast.outputs["dag_batch"]
+    assert meta["cellsift_first_active"] is True
+    assert meta["cpu_workers_used"] == 2
+    assert meta["n_fovs_computed"] == 4
+    assert meta["n_fovs_early_exit"] == 2
+    assert meta["n_fovs_failed"] == 0
+
+    # Compare kept cells & full-frame shifted coordinates (especially FOV 2 bottom-right crop!)
+    c_ref = Project.open(proj_ref.root, read_only=True).scan_cells().collect().sort(["fov_id", "area"])
+    c_fast = Project.open(proj_fast.root, read_only=True).scan_cells().collect().sort(["fov_id", "area"])
+    assert c_fast.height == c_ref.height == 6  # FOV 2 -> 2 cells, FOV 3 -> 4 cells
+
+    # FOV 2 cells must have centroids shifted back to > 250 (bottom-right quadrant, NOT 0..224!)
+    fov2_fast = c_fast.filter(pl.col("fov_id") == 2)
+    fov2_ref = c_ref.filter(pl.col("fov_id") == 2)
+    assert fov2_fast.height == 2
+    f2_cx = sorted(fov2_fast.select(pl.col("centroid").struct.field("x")).to_series().to_list())
+    r2_cx = sorted(fov2_ref.select(pl.col("centroid").struct.field("x")).to_series().to_list())
+    assert all(x > 280.0 for x in f2_cx)
+    assert np.allclose(f2_cx, r2_cx, atol=1e-2)
+
+    # Labels written for early-exit FOV 0 are valid all-zero (1, 448, 448) arrays
+    lbl0 = Project.open(proj_fast.root, read_only=True).get_labels(0)
+    assert lbl0.shape == (1, 448, 448) and int(lbl0.max()) == 0
+    lbl2 = Project.open(proj_fast.root, read_only=True).get_labels(2)
+    assert lbl2.shape == (1, 448, 448) and int(lbl2[0, :200, :200].max()) == 0 and int(lbl2[0, 250:, 250:].max()) > 0
+
+    # Resume pass skips all 4 FOVs (including the 2 early-exit FOVs) with 0 compute
+    calls_before = call_idx["i"]
+    res_resume = run_project_dag_batch(
+        recipe, proj_fast.root, cellsift_first=True, cpu_workers=2, chunk_size=2, resume=True
+    )
+    assert res_resume.outputs["dag_batch"]["n_fovs_skipped_resume"] == 4
+    assert res_resume.outputs["dag_batch"]["n_fovs_computed"] == 0
+    assert call_idx["i"] == calls_before
 
 
 _REAL_PLATE7_DIR = Path(

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import polars as pl
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -73,6 +73,8 @@ def _format_cell(value: Any) -> str:
 class ResultsPanel(QWidget):
     """Live measurement and QC inspector bound to PipelineComposer runs."""
 
+    patch_heatmap_requested = Signal()
+
     def __init__(self, tokens: Tokens | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.tokens = tokens or Tokens()
@@ -107,6 +109,14 @@ class ResultsPanel(QWidget):
         self.qc_badge.hide()
         header.addWidget(self.qc_badge)
         header.addStretch(1)
+        self.patch_heatmap_button = QPushButton("Open Patch Heatmap")
+        self.patch_heatmap_button.setObjectName("OpenPatchHeatmapButton")
+        self.patch_heatmap_button.setProperty("variant", "primary")
+        self.patch_heatmap_button.setToolTip(
+            "Open interactive CellSift 224×224 patch score heatmap & 4-channel crop inspector"
+        )
+        self.patch_heatmap_button.clicked.connect(self.patch_heatmap_requested.emit)
+        header.addWidget(self.patch_heatmap_button)
         self.export_csv_button = QPushButton("Export CSV")
         self.export_csv_button.setProperty("variant", "ghost")
         self.export_csv_button.setEnabled(False)

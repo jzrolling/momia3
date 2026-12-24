@@ -482,8 +482,24 @@ class _InspectorPanel(_Panel):
         self._analyze_stack.addWidget(self._pipeline_host)
         self._analyze_stack.addWidget(self._dag_inspector_host)
 
+        self._analyze_container = QWidget()
+        ac_lay = QVBoxLayout(self._analyze_container)
+        ac_lay.setContentsMargins(0, 0, 0, 0)
+        ac_lay.setSpacing(tokens.space(0.5))
+        cs_strip = QHBoxLayout()
+        cs_strip.setContentsMargins(0, 0, 0, 0)
+        self.analyze_patch_heatmap_btn = QPushButton("Open Patch Heatmap")
+        self.analyze_patch_heatmap_btn.setObjectName("AnalyzeOpenPatchHeatmapButton")
+        self.analyze_patch_heatmap_btn.setProperty("variant", "primary")
+        self.analyze_patch_heatmap_btn.setToolTip(
+            "Open interactive CellSift 224×224 Patch Score Heatmap (auto-runs CellSift if not yet scored)"
+        )
+        cs_strip.addWidget(self.analyze_patch_heatmap_btn, 1)
+        ac_lay.addLayout(cs_strip)
+        ac_lay.addWidget(self._analyze_stack, 1)
+
         self.results_panel = ResultsPanel(tokens, self)
-        self.tabs.addTab(self._analyze_stack, "Analyze")
+        self.tabs.addTab(self._analyze_container, "Analyze")
         self.tabs.addTab(self.results_panel, "Results")
 
         # Corner pop-out button on InspectorTabs header
@@ -941,7 +957,14 @@ class MainShell(QWidget):
         self._dag_popout = None
         self._node_inspector = None
         self._agent_controller = None
+        self._cellsift_inspector = None
+        self._last_cellsift_patches = None
+        self._last_cellsift_summary: dict[str, Any] = {}
+        self._last_cellsift_thresholds: tuple[float, float] = (0.30, 0.60)
+        self._last_cellsift_source_key: str | None = None
         self._current_image_path: str | None = None
+        self._active_project = None
+        self._active_fov_id: int | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(self.tokens.space(0.8), self.tokens.space(0.8), self.tokens.space(0.8), self.tokens.space(0.8))
@@ -977,6 +1000,12 @@ class MainShell(QWidget):
         self._viewer_panel = viewer
 
         inspector = _InspectorPanel(self.tokens)
+        inspector.results_panel.patch_heatmap_requested.connect(
+            lambda: self.open_cellsift_patch_inspector()
+        )
+        inspector.analyze_patch_heatmap_btn.clicked.connect(
+            lambda _c=False: self.open_cellsift_patch_inspector()
+        )
         self._inspector = inspector
 
         # Wire AppToolBar controls cleanly to existing panels & actions
@@ -1060,6 +1089,7 @@ class MainShell(QWidget):
             self._hyperview_popout,
             self._plugin_dialog,
             self._roi_window,
+            self._cellsift_inspector,
         ):
             if widget is not None:
                 try:
@@ -2245,6 +2275,7 @@ class MainShell(QWidget):
         dag.popout_requested.connect(self.set_workflow_popped_out)
         node_inspector.params_changed.connect(dag.update_node_params)
         node_inspector.bypass_toggled.connect(lambda nid, bypassed: dag.toggle_node_bypass(nid, bypassed))
+        node_inspector.patch_heatmap_requested.connect(self.open_cellsift_patch_inspector)
 
         self._node_inspector = node_inspector
         self._workflow_dag = dag
@@ -2342,6 +2373,30 @@ class MainShell(QWidget):
         self._inspector.copilot_panel.focus_on_node(node_id)
 
     def _on_dag_results(self, result: Any, scope: str) -> None:
+        # Capture latest CellSift patch table/summary regardless of active tab so Open Patch Heatmap is instant
+        if result is not None and hasattr(result, "node_outputs"):
+            for out in result.node_outputs.values():
+                if getattr(out, "op", "") == "segment.cellsift_filter":
+                    aux = getattr(out, "aux_data", None) or {}
+                    patches = aux.get("patches")
+                    if patches is None and getattr(out, "cells_table", None) is not None:
+                        ct = out.cells_table
+                        if "patch_id" in getattr(ct, "columns", ()):
+                            patches = ct
+                    if patches is not None:
+                        self._last_cellsift_patches = patches
+                        self._last_cellsift_summary = dict(aux.get("summary") or {})
+                        if not self._last_cellsift_summary and out.metrics:
+                            self._last_cellsift_summary = dict(out.metrics[0].get("details") or {})
+                        self._last_cellsift_source_key = self._current_image_path
+                        if self._workflow_dag is not None:
+                            for n in self._workflow_dag.workflow.nodes:
+                                if n.op == "segment.cellsift_filter":
+                                    self._last_cellsift_thresholds = (
+                                        float(n.params.get("threshold_high", 0.30)),
+                                        float(n.params.get("threshold_low", 0.60)),
+                                    )
+                                    break
         if not self._workflow_mode:
             return
         n_instances = int(result.cells_table.height) if result.cells_table is not None else 0
@@ -2428,64 +2483,94 @@ class MainShell(QWidget):
             n_points=result.n_points,
         )
 
+    def _apply_loaded_image(
+        self,
+        loaded: Any,
+        *,
+        source_key: str,
+        info: str,
+        same_dataset: bool = False,
+        stage_map_path: Path | None = None,
+        show_scenes: bool = True,
+    ) -> bool:
+        from ..io import SceneMeta
+
+        self._ensure_hyperview()
+        self._current_image_path = source_key
+        if not same_dataset:
+            self._last_cellsift_patches = None
+            self._last_cellsift_summary = {}
+            self._last_cellsift_source_key = None
+
+        widget = self._viewer_panel._hyperview
+        reused = widget.load_image(loaded, preserve_display=same_dataset)
+        if self._hyperview_controls is not None:
+            if reused:
+                self._hyperview_controls.sync_all()
+            else:
+                self._hyperview_controls.bind_layers(widget.layers)
+        if self._hyperview_dimensions is not None:
+            self._hyperview_dimensions.bind_layers(widget.layers)
+        if self._hyperview_popout is not None and not reused:
+            self._hyperview_popout.close()
+            self._hyperview_popout = None
+
+        axes = "".join(loaded.axes)
+        scenes = loaded.scenes if show_scenes else ()
+        scene_index = loaded.scene_index if show_scenes else 0
+        self._viewer_panel.set_source_info(
+            info,
+            axes=axes,
+            scenes=scenes,
+            scene_index=scene_index,
+        )
+        if show_scenes and stage_map_path is not None and len(loaded.scenes) > 1:
+            stage_map = self._viewer_panel.ensure_stage_map()
+            metas = loaded.scene_metas or tuple(
+                SceneMeta(index=i, name=s) for i, s in enumerate(loaded.scenes)
+            )
+            if not same_dataset:
+                stage_map.set_dataset(stage_map_path, metas, active_index=loaded.scene_index)
+                self._viewer_panel._stage_map_button.setChecked(True)
+            else:
+                stage_map.set_active_scene(loaded.scene_index)
+        if not same_dataset:
+            self._inspector.results_panel.clear_results()
+        if self._composer is not None:
+            if not same_dataset or not reused:
+                self._composer.on_source_dataset_changed()
+            else:
+                self._composer._schedule_preview()
+        if self._workflow_dag is not None:
+            if not same_dataset or not reused:
+                self._workflow_dag.on_source_dataset_changed()
+                if self._node_inspector is not None:
+                    self._node_inspector.set_channels(self._workflow_dag.available_channels())
+            else:
+                self._workflow_dag.cache.clear()
+                self._workflow_dag.schedule_roi_refresh()
+        return reused
+
     def _load_project_image(self, path_text: str, scene: int = 0) -> None:
-        from ..io import SceneMeta, open_image
+        from ..io import open_image
 
         path = Path(path_text)
         same_dataset = self._current_image_path == str(path)
         self._clear_cell_interaction_state(clear_history=True)
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self._ensure_hyperview()
             loaded = open_image(path, scene=scene)
-            self._current_image_path = str(path)
-            widget = self._viewer_panel._hyperview
-            reused = widget.load_image(loaded, preserve_display=same_dataset)
-            if self._hyperview_controls is not None:
-                if reused:
-                    self._hyperview_controls.sync_all()
-                else:
-                    self._hyperview_controls.bind_layers(widget.layers)
-            if self._hyperview_dimensions is not None:
-                self._hyperview_dimensions.bind_layers(widget.layers)
-            if self._hyperview_popout is not None and not reused:
-                self._hyperview_popout.close()
-                self._hyperview_popout = None
-            axes = "".join(loaded.axes)
             info = f"{path.name} · {loaded.source}"
             if loaded.pixel_microns is not None:
                 info += f" · {loaded.pixel_microns:.3g} µm/px"
-            self._viewer_panel.set_source_info(
-                info,
-                axes=axes,
-                scenes=loaded.scenes,
-                scene_index=loaded.scene_index,
+            self._apply_loaded_image(
+                loaded,
+                source_key=str(path),
+                info=info,
+                same_dataset=same_dataset,
+                stage_map_path=path,
+                show_scenes=True,
             )
-            if len(loaded.scenes) > 1:
-                stage_map = self._viewer_panel.ensure_stage_map()
-                metas = loaded.scene_metas or tuple(
-                    SceneMeta(index=i, name=s) for i, s in enumerate(loaded.scenes)
-                )
-                if not same_dataset:
-                    stage_map.set_dataset(path, metas, active_index=loaded.scene_index)
-                    self._viewer_panel._stage_map_button.setChecked(True)
-                else:
-                    stage_map.set_active_scene(loaded.scene_index)
-            if not same_dataset:
-                self._inspector.results_panel.clear_results()
-            if self._composer is not None:
-                if not same_dataset:
-                    self._composer.on_source_dataset_changed()
-                else:
-                    self._composer._schedule_preview()
-            if self._workflow_dag is not None:
-                if not same_dataset:
-                    self._workflow_dag.on_source_dataset_changed()
-                    if self._node_inspector is not None:
-                        self._node_inspector.set_channels(self._workflow_dag.available_channels())
-                else:
-                    self._workflow_dag.cache.clear()
-                    self._workflow_dag.schedule_roi_refresh()
         except Exception as exc:
             QMessageBox.warning(self, "Load failed", f"{path}\n\n{exc}")
         finally:
@@ -2595,9 +2680,12 @@ class MainShell(QWidget):
 
     def _load_project_fov(self, project: Any, fov_id: int, calibrated: bool = False) -> None:
         from ..io import ChannelData, DEFAULT_LUTS, LoadedImage
+        from ..project import _parse_channel_uris
 
         try:
             self._clear_cell_interaction_state(clear_history=True)
+            self._active_project = project
+            self._active_fov_id = int(fov_id)
             row = project._fov_row(int(fov_id))
             resolved_path = project.resolve_source_uri(row["source_uri"])
             scene_index = int(row.get("scene_index") or 0)
@@ -2607,21 +2695,38 @@ class MainShell(QWidget):
             has_picasso = bool(batch_id and project.has_calibration("picasso", batch_id))
             has_drift = project.has_calibration("alignment", "channel_drift")
             use_calibrated = bool(calibrated and (has_basic or has_picasso or has_drift))
+            has_virtual_channels = bool(_parse_channel_uris(row.get("channel_uris")))
 
             if self._workflow_dag is not None:
                 self._workflow_dag.set_project_context(
                     project, fov_id=int(fov_id), batch_id=basic_key if has_basic else batch_id
                 )
 
-            if not use_calibrated:
+            if not use_calibrated and not has_virtual_channels:
                 self._load_project_image(str(resolved_path), scene=scene_index)
                 self._overlay_project_labels(project, int(fov_id))
                 return
 
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                self._ensure_hyperview()
                 raw_loaded = project.open_raw_fov(int(fov_id))
+                well_tag = row.get("well_id") or row.get("well")
+                well_suffix = f" · {well_tag}" if well_tag else ""
+                if not use_calibrated:
+                    # Multi-file virtual FOV: load all channels (e.g. Bright, AF594, DAPI)
+                    info = f"FOV #{fov_id}{well_suffix} · {row.get('scene_name') or resolved_path.name} · {len(raw_loaded.channels)} ch"
+                    if row.get("pixel_microns") is not None:
+                        info += f" · {float(row['pixel_microns']):.3g} µm/px"
+                    self._apply_loaded_image(
+                        raw_loaded,
+                        source_key=f"project:{project.root}:fov:{int(fov_id)}",
+                        info=info,
+                        same_dataset=False,
+                        show_scenes=False,
+                    )
+                    self._overlay_project_labels(project, int(fov_id))
+                    return
+
                 cal_channels: list[ChannelData] = []
                 for idx, ch in enumerate(raw_loaded.channels):
                     arr = project.get_calibrated_frame(
@@ -2650,30 +2755,202 @@ class MainShell(QWidget):
                     scene_index=scene_index,
                     backend=raw_loaded.backend,
                 )
-                self._current_image_path = str(resolved_path)
-                widget = self._viewer_panel._hyperview
-                reused = widget.load_image(cal_loaded, preserve_display=False)
-                if self._hyperview_controls is not None:
-                    if reused:
-                        self._hyperview_controls.sync_all()
-                    else:
-                        self._hyperview_controls.bind_layers(widget.layers)
-                if self._hyperview_dimensions is not None:
-                    self._hyperview_dimensions.bind_layers(widget.layers)
-                info = f"FOV #{fov_id} · {row.get('scene_name') or resolved_path.name} · Calibrated"
+                info = f"FOV #{fov_id}{well_suffix} · {row.get('scene_name') or resolved_path.name} · Calibrated"
                 if row.get("pixel_microns") is not None:
                     info += f" · {float(row['pixel_microns']):.3g} µm/px"
-                self._viewer_panel.set_source_info(
-                    info,
-                    axes="YX",
-                    scenes=(),
-                    scene_index=0,
+                self._apply_loaded_image(
+                    cal_loaded,
+                    source_key=f"project:{project.root}:fov:{int(fov_id)}:cal",
+                    info=info,
+                    same_dataset=False,
+                    show_scenes=False,
                 )
                 self._overlay_project_labels(project, int(fov_id))
             finally:
                 QApplication.restoreOverrideCursor()
         except Exception as exc:
             QMessageBox.warning(self, "Load FOV failed", f"FOV #{fov_id}\n\n{exc}")
+
+    def _extract_active_cellsift_channels(
+        self,
+    ) -> tuple[Any | None, Any | None, Any | None, str]:
+        """Extract current 2D (Bright, AF594, DAPI) planes & title from active HyperView layers."""
+        import numpy as np
+
+        self._ensure_hyperview()
+        hv = self._viewer_panel._hyperview
+        if hv is None or not hv.layers:
+            return None, None, None, ""
+        step = tuple(hv.viewer.dims.current_step)
+
+        def _plane_2d(layer: Any) -> np.ndarray:
+            arr = layer.data
+            if getattr(arr, "ndim", 2) <= 2:
+                return np.asarray(arr)
+            # Slice leading non-spatial dims using current viewer dims step
+            n_lead = arr.ndim - 2
+            idx = tuple(
+                int(step[i]) if i < len(step) and 0 <= int(step[i]) < arr.shape[i] else 0
+                for i in range(n_lead)
+            )
+            return np.asarray(arr[idx])
+
+        bright = nilered = dapi = None
+        fallback = None
+        for layer in hv.layers:
+            lname = str(layer.name).lower()
+            plane = _plane_2d(layer)
+            if fallback is None:
+                fallback = plane
+            if bright is None and any(k in lname for k in ("bright", "phase", "bf", "trans", "dic", "c00")):
+                bright = plane
+            elif nilered is None and any(k in lname for k in ("af594", "nile", "red", "mcherry", "txred", "membrane", "c01")):
+                nilered = plane
+            elif dapi is None and any(k in lname for k in ("dapi", "blue", "hoechst", "nucleoid", "c02")):
+                dapi = plane
+
+        if bright is None:
+            bright = fallback
+        title = self._viewer_panel._source_label.text().split(" · ")[0]
+        return bright, nilered, dapi, title
+
+    def _locate_patch_on_canvas(self, y0: int, y1: int, x0: int, x1: int) -> bool:
+        """Center & zoom the main Napari viewport onto the selected CellSift patch bounds."""
+        import numpy as np
+
+        hv = getattr(self._viewer_panel, "_hyperview", None)
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        if viewer is None:
+            return False
+
+        cy = 0.5 * (float(y0) + float(y1))
+        cx = 0.5 * (float(x0) + float(x1))
+        ph = max(16.0, float(y1 - y0))
+        pw = max(16.0, float(x1 - x0))
+        try:
+            cur_center = list(viewer.camera.center)
+            if len(cur_center) >= 2:
+                cur_center[-2] = cy
+                cur_center[-1] = cx
+                viewer.camera.center = tuple(cur_center)
+            else:
+                viewer.camera.center = (cy, cx)
+            canvas_w = max(200.0, float(hv.width() or 640))
+            canvas_h = max(200.0, float(hv.height() or 480))
+            viewer.camera.zoom = float(min(canvas_w / (pw * 1.8), canvas_h / (ph * 1.8)))
+        except Exception:
+            pass
+
+        # Highlight selected patch rectangle on main Napari canvas
+        rect = np.array([[y0, x0], [y0, x1], [y1, x1], [y1, x0]], dtype=np.float32)
+        layer_name = "CellSift Patch Focus"
+        try:
+            if layer_name in viewer.layers:
+                lyr = viewer.layers[layer_name]
+                lyr.data = [rect]
+                lyr.visible = True
+            else:
+                viewer.add_shapes(
+                    [rect],
+                    shape_type="rectangle",
+                    name=layer_name,
+                    edge_color="#38bdf8",
+                    face_color=[0.22, 0.74, 0.97, 0.12],
+                    edge_width=4,
+                )
+        except Exception:
+            pass
+        return True
+
+    def open_cellsift_patch_inspector(
+        self,
+        *,
+        auto_score: bool = True,
+        params: Any = None,
+        _infer_fn: Any = None,
+    ) -> Any:
+        """Open (or update) the non-modal CellSiftPatchInspector for the active frame.
+
+        Reuses cached patch scores from the latest ``segment.cellsift_filter`` DAG
+        run on the current frame when available; otherwise automatically runs
+        ``cellsift_score`` on the active channels.
+        """
+        from ..ops.cellsift import CellSiftParams, cellsift_score
+        from .cellsift_inspector import CellSiftPatchInspector
+
+        bright, nilered, dapi, title = self._extract_active_cellsift_channels()
+        if bright is None:
+            QMessageBox.information(self, "CellSift Patch Heatmap", "Load an image or FOV first.")
+            return None
+
+        patches = (
+            self._last_cellsift_patches
+            if self._last_cellsift_source_key == self._current_image_path
+            else None
+        )
+        summary = dict(self._last_cellsift_summary) if patches is not None else {}
+        th_hi, th_lo = self._last_cellsift_thresholds
+
+        if patches is None and auto_score:
+            cfg = params
+            if cfg is None:
+                # Inherit parameters from any segment.cellsift_filter node in the active DAG
+                node_params: dict[str, Any] = {}
+                if self._workflow_dag is not None:
+                    for n in self._workflow_dag.workflow.nodes:
+                        if n.op == "segment.cellsift_filter":
+                            node_params = dict(n.params)
+                            break
+                cfg = CellSiftParams.model_validate(node_params)
+            th_hi = float(cfg.threshold_high)
+            th_lo = float(cfg.threshold_low)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                res = cellsift_score(
+                    bright,
+                    nilered=nilered,
+                    dapi=dapi,
+                    params=cfg,
+                    _infer_fn=_infer_fn,
+                )
+                patches = res.patches
+                summary = dict(res.summary)
+                self._last_cellsift_patches = patches
+                self._last_cellsift_summary = summary
+                self._last_cellsift_thresholds = (th_hi, th_lo)
+                self._last_cellsift_source_key = self._current_image_path
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "CellSift Scoring Failed",
+                    f"Could not score the active frame with CellSift v5:\n\n{exc}",
+                )
+                return None
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        if patches is None:
+            return None
+
+        if self._cellsift_inspector is None:
+            dlg = CellSiftPatchInspector(self.tokens, self)
+            dlg.locate_patch_requested.connect(self._locate_patch_on_canvas)
+            self._cellsift_inspector = dlg
+
+        self._cellsift_inspector.set_data(
+            bright=bright,
+            patches_df=patches,
+            nilered=nilered,
+            dapi=dapi,
+            summary=summary,
+            threshold_high=th_hi,
+            threshold_low=th_lo,
+            title=title,
+        )
+        self._cellsift_inspector.show()
+        self._cellsift_inspector.raise_()
+        self._cellsift_inspector.activateWindow()
+        return self._cellsift_inspector
 
     def _on_scene_changed(self, scene_index: int) -> None:
         self._clear_cell_interaction_state(clear_history=True)
@@ -2741,6 +3018,9 @@ class MainShell(QWidget):
             self._roi_window.close()
         if self._plugin_dialog is not None:
             self._plugin_dialog.close()
+        if self._cellsift_inspector is not None:
+            self._cellsift_inspector.close()
+            self._cellsift_inspector = None
         hyperview = self._viewer_panel._hyperview
         if hyperview is not None:
             try:

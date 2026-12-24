@@ -7,7 +7,9 @@ torch-free; PyTorch is loaded lazily only when the runner executes.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
+
+import numpy as np
 
 from momia3.ops import cellsift as cellsift_ops
 from momia3.pipeline.registry import StepContext, register
@@ -51,7 +53,44 @@ def run_cellsift_filter(
     ctx: StepContext,
 ) -> dict[str, Any]:
     """Runner of ``segment.cellsift_filter`` (frame/DAG quality filter)."""
-    del ctx
+    pre = (
+        ctx.metadata.get("precomputed_cellsift")
+        if (ctx is not None and isinstance(ctx.metadata, dict))
+        else None
+    )
+    if isinstance(pre, Mapping) and "score_map" in pre:
+        score_map = np.asarray(pre["score_map"], dtype=np.float32)
+        pass_mask = np.asarray(pre["pass_mask"], dtype=bool)
+        summary = dict(pre.get("summary") or {})
+        patches = pre.get("patches")
+        labels_in = inputs.get("labels")
+        if labels_in is None:
+            return {
+                "labels": pass_mask.astype(np.uint32),
+                "qc_table": patches,
+                "score_map": score_map,
+                "summary": summary,
+                "patches": patches,
+            }
+        from momia3.models.cellsift.scorer import filter_labels_with_scores
+
+        filtered_labels, cells_qc, cell_summary = filter_labels_with_scores(
+            labels_in,
+            score_map,
+            filter_mode=params.filter_mode,
+            threshold_high=params.threshold_high,
+            threshold_low=params.threshold_low,
+            cell_assign_mode=params.cell_assign_mode,
+        )
+        summary.update(cell_summary)
+        return {
+            "labels": filtered_labels,
+            "qc_table": cells_qc,
+            "score_map": score_map,
+            "summary": summary,
+            "patches": patches,
+        }
+
     res = cellsift_ops.cellsift_filter(
         image=inputs["image"],
         labels=inputs.get("labels"),
@@ -64,4 +103,5 @@ def run_cellsift_filter(
         "qc_table": res.qc_table,
         "score_map": res.score_map,
         "summary": res.summary,
+        "patches": res.patches,
     }

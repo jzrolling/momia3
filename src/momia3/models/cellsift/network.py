@@ -46,6 +46,7 @@ __all__ = [
     "build_cellsift_v5_model",
     "load_cellsift_checkpoint",
     "normalize_4channel_tensor",
+    "preprocess_patches_torch",
     "resolve_device",
     "rgb_to_gray_u8",
     "robust_normalize",
@@ -328,6 +329,180 @@ def normalize_4channel_tensor(tensor: Any) -> Any:
         out[3:4] = torch.clamp(out[3:4], 0.0, 1.0)
         return out
     raise ValueError(f"Expected 3D or 4D tensor, got {out.dim()}D with shape {tuple(out.shape)}")
+
+
+def _to_device_float_plane(arr: np.ndarray, device: Any) -> Any:
+    """Upload a 2D numpy image plane to ``device`` preserving full precision."""
+    import torch
+
+    contiguous = np.ascontiguousarray(arr)
+    if contiguous.dtype == np.uint8:
+        return torch.from_numpy(contiguous).to(device, non_blocking=(device.type == "cuda")).to(torch.float32)
+    if contiguous.dtype == np.uint16:
+        try:
+            return (
+                torch.from_numpy(contiguous)
+                .to(device, non_blocking=(device.type == "cuda"))
+                .to(torch.float32)
+            )
+        except (TypeError, RuntimeError):
+            return torch.from_numpy(contiguous.astype(np.float32)).to(
+                device, non_blocking=(device.type == "cuda")
+            )
+    if contiguous.dtype == np.float64:
+        return torch.from_numpy(contiguous).to(device, non_blocking=(device.type == "cuda"))
+    return torch.from_numpy(contiguous.astype(np.float32, copy=False)).to(
+        device, non_blocking=(device.type == "cuda")
+    )
+
+
+def _robust_normalize_patches_torch(
+    patches: Any,
+    *,
+    lower_percentile: float = 0.05,
+    upper_percentile: float = 99.5,
+) -> Any:
+    """Vectorized per-patch percentile normalization ``(N, ps, ps) -> uint8 (N, ps, ps)``.
+
+    Matches :func:`robust_normalize` linearly interpolated quantiles and uint8
+    truncation semantics while executing entirely on ``patches.device``.
+    """
+    import math
+    import torch
+
+    n_patches, ps_h, ps_w = int(patches.shape[0]), int(patches.shape[1]), int(patches.shape[2])
+    m = ps_h * ps_w
+    if n_patches == 0 or m == 0:
+        return torch.zeros((n_patches, ps_h, ps_w), dtype=torch.uint8, device=patches.device)
+
+    flat = patches.reshape(n_patches, m)
+    pos_lo = (float(lower_percentile) / 100.0) * (m - 1)
+    i0 = int(math.floor(pos_lo))
+    i1 = int(math.ceil(pos_lo))
+    f_lo = pos_lo - i0
+
+    pos_hi = (float(upper_percentile) / 100.0) * (m - 1)
+    j0 = int(math.floor(pos_hi))
+    j1 = int(math.ceil(pos_hi))
+    f_hi = pos_hi - j0
+
+    k_lo = i1 + 1
+    k_hi = m - j0
+    if k_lo <= m // 4 and k_hi <= m // 4:
+        lo_vals, _ = torch.topk(flat, k=k_lo, dim=1, largest=False, sorted=True)
+        v_lo0 = lo_vals[:, i0].to(torch.float64)
+        v_lo1 = lo_vals[:, i1].to(torch.float64)
+        hi_vals, _ = torch.topk(flat, k=k_hi, dim=1, largest=True, sorted=True)
+        v_hi0 = hi_vals[:, (m - 1) - j0].to(torch.float64)
+        v_hi1 = hi_vals[:, (m - 1) - j1].to(torch.float64)
+    else:
+        sorted_vals, _ = torch.sort(flat, dim=1)
+        v_lo0 = sorted_vals[:, i0].to(torch.float64)
+        v_lo1 = sorted_vals[:, i1].to(torch.float64)
+        v_hi0 = sorted_vals[:, j0].to(torch.float64)
+        v_hi1 = sorted_vals[:, j1].to(torch.float64)
+
+    p_low = (v_lo0 + f_lo * (v_lo1 - v_lo0)).unsqueeze(1)
+    p_high = (v_hi0 + f_hi * (v_hi1 - v_hi0)).unsqueeze(1)
+    span = p_high - p_low
+    valid = span >= 1e-6
+    safe_span = torch.where(valid, span, torch.ones_like(span))
+
+    flat64 = flat.to(torch.float64)
+    clipped = torch.minimum(torch.maximum(flat64, p_low), p_high)
+    norm = (clipped - p_low) / safe_span * 255.0
+    norm = torch.where(valid, norm, torch.zeros_like(norm))
+    return norm.to(torch.uint8).reshape(n_patches, ps_h, ps_w)
+
+
+def preprocess_patches_torch(
+    bright: np.ndarray,
+    nilered: np.ndarray | None,
+    dapi: np.ndarray | None,
+    coords: list[tuple[int, int]],
+    *,
+    patch_size: int = 224,
+    device: Any = None,
+    lower_percentile: float = 0.05,
+    upper_percentile: float = 99.5,
+) -> Any:
+    """Vectorized GPU/torch patch extraction, normalization, RGB2GRAY, and Laplacian.
+
+    Returns a normalized ``(N, 4, patch_size, patch_size)`` ``float32`` tensor on
+    ``device`` ready for direct ResNet18 inference, with bit-exact parity to the
+    NumPy/SciPy CPU path (:func:`robust_normalize` + :func:`add_edge_channel` +
+    :func:`normalize_4channel_tensor`).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    dev = resolve_device(None) if device is None else device
+    ps = int(patch_size)
+    n_patches = len(coords)
+    if n_patches == 0:
+        return torch.empty((0, 4, ps, ps), dtype=torch.float32, device=dev)
+
+    xs = torch.tensor([int(c[0]) for c in coords], dtype=torch.long, device=dev)
+    ys = torch.tensor([int(c[1]) for c in coords], dtype=torch.long, device=dev)
+    offs = torch.arange(ps, dtype=torch.long, device=dev)
+    y_idx = ys[:, None, None] + offs[None, :, None]
+    x_idx = xs[:, None, None] + offs[None, None, :]
+
+    g_plane = _to_device_float_plane(bright, dev)
+    g_u8 = _robust_normalize_patches_torch(
+        g_plane[y_idx, x_idx],
+        lower_percentile=lower_percentile,
+        upper_percentile=upper_percentile,
+    )
+    del g_plane
+
+    if nilered is not None:
+        r_plane = _to_device_float_plane(nilered, dev)
+        r_u8 = _robust_normalize_patches_torch(
+            r_plane[y_idx, x_idx],
+            lower_percentile=lower_percentile,
+            upper_percentile=upper_percentile,
+        )
+        del r_plane
+    else:
+        r_u8 = torch.zeros((n_patches, ps, ps), dtype=torch.uint8, device=dev)
+
+    if dapi is not None:
+        b_plane = _to_device_float_plane(dapi, dev)
+        b_u8 = _robust_normalize_patches_torch(
+            b_plane[y_idx, x_idx],
+            lower_percentile=lower_percentile,
+            upper_percentile=upper_percentile,
+        )
+        del b_plane
+    else:
+        b_u8 = torch.zeros((n_patches, ps, ps), dtype=torch.uint8, device=dev)
+
+    # Exact OpenCV 15-bit fixed-point RGB2GRAY
+    gray_i32 = (
+        9798 * r_u8.to(torch.int32)
+        + 19235 * g_u8.to(torch.int32)
+        + 3735 * b_u8.to(torch.int32)
+        + 16384
+    ) >> 15
+
+    # Exact 3x3 reflect-padded 4-neighbor Laplacian with modulo-256 uint8 wrap
+    g_f = gray_i32.to(torch.float32).unsqueeze(1)
+    pad = F.pad(g_f, (1, 1, 1, 1), mode="reflect")
+    lap = (
+        pad[:, :, :-2, 1:-1]
+        + pad[:, :, 2:, 1:-1]
+        + pad[:, :, 1:-1, :-2]
+        + pad[:, :, 1:-1, 2:]
+        - 4.0 * g_f
+    )
+    edge_u8 = (lap.abs().to(torch.int32) & 255).to(torch.uint8).squeeze(1)
+
+    x = torch.stack([r_u8, g_u8, b_u8, edge_u8], dim=1).to(torch.float32).div_(255.0)
+    mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+    x[:, :3] = (x[:, :3] - mean) / std
+    return x
 
 
 def load_cellsift_checkpoint(

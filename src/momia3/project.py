@@ -1557,21 +1557,20 @@ class Project:
                 ch_data = sub.channels[0]
                 if idx == 0:
                     sample_axes = sub.axes
-                lut = _io.DEFAULT_LUTS[idx % len(_io.DEFAULT_LUTS)]
+                lut = _io._default_lut(str(ch_name), idx)
                 channels.append(
                     _io.ChannelData(
                         data=ch_data.data,
                         name=str(ch_name),
-                        lut=ch_data.lut or lut,
+                        lut=lut,
                         contrast_limits=ch_data.contrast_limits,
                     )
                 )
-            axes_str = _axes_str(sample_axes)
-            if "C" not in axes_str:
-                axes_str = "C" + axes_str
+            # LoadedImage.axes stores per-channel axes (without 'C'), matching io._make_loaded
+            axes_clean = "".join(a for a in _axes_str(sample_axes) if a != "C") or "YX"
             return _io.LoadedImage(
                 path=primary_path or self.resolve_source_uri(str(row["source_uri"])),
-                axes=axes_str,
+                axes=axes_clean,
                 channels=channels,
                 source="virtual_multichannel",
                 keepalive=keepalives,

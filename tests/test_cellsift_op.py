@@ -553,3 +553,65 @@ def test_golden_real_samples_numerical_regression():
     assert float(np.mean(abs_errors)) < 0.001
     # Process-level model cache holds exactly 1 cached model after 2 FOVs
     assert len(cs_scorer._MODEL_CACHE) == 1
+    # When CUDA is active, GPU-vectorized preprocessing must have been selected
+    import torch
+
+    if torch.cuda.is_available():
+        assert res.summary["preprocess_backend"] == "gpu_torch"
+        assert max(abs_errors) < 0.002
+
+
+def test_torch_vectorized_preprocess_matches_cpu_numpy_exact():
+    torch = pytest.importorskip("torch")
+
+    rng = np.random.default_rng(123)
+    h, w = 300, 500
+    bright = rng.integers(0, 65535, size=(h, w), dtype=np.uint16)
+    nilered = rng.integers(0, 20000, size=(h, w), dtype=np.uint16)
+    dapi = rng.integers(0, 15000, size=(h, w), dtype=np.uint16)
+    # Include a sharp high-contrast stripe where |Laplacian| > 255 to verify uint8 wrap parity
+    bright[50:80, 50:80] = 65535
+    bright[50:80, 80:110] = 0
+
+    grid = cs_scorer.build_patch_grid(h, w, 224, cover_edges=True)
+    coords = [(x, y) for (_r, _c, x, y) in grid]
+
+    cpu_rgba = []
+    for x, y in coords:
+        r = cs_net.robust_normalize(nilered[y : y + 224, x : x + 224], 0.05, 99.5)
+        g = cs_net.robust_normalize(bright[y : y + 224, x : x + 224], 0.05, 99.5)
+        b = cs_net.robust_normalize(dapi[y : y + 224, x : x + 224], 0.05, 99.5)
+        cpu_rgba.append(cs_net.add_edge_channel(np.stack([r, g, b], axis=2)))
+    x_cpu = cs_net.normalize_4channel_tensor(
+        torch.from_numpy(np.stack(cpu_rgba, axis=0)).permute(0, 3, 1, 2).float().div_(255.0)
+    )
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        x_vec = cs_net.preprocess_patches_torch(
+            bright, nilered, dapi, coords, patch_size=224, device=dev
+        ).cpu()
+        assert x_vec.shape == x_cpu.shape
+        assert float((x_vec - x_cpu).abs().max().item()) < 1e-5
+
+        # Also test missing-channel (Bright-only) parity
+        x_vec_1ch = cs_net.preprocess_patches_torch(
+            bright, None, None, coords, patch_size=224, device=dev
+        ).cpu()
+        zeros = np.zeros((224, 224), dtype=np.uint8)
+        cpu_1ch = [
+            cs_net.add_edge_channel(
+                np.stack(
+                    [zeros, cs_net.robust_normalize(bright[y : y + 224, x : x + 224], 0.05, 99.5), zeros],
+                    axis=2,
+                )
+            )
+            for x, y in coords
+        ]
+        x_cpu_1ch = cs_net.normalize_4channel_tensor(
+            torch.from_numpy(np.stack(cpu_1ch, axis=0)).permute(0, 3, 1, 2).float().div_(255.0)
+        )
+        assert float((x_vec_1ch - x_cpu_1ch).abs().max().item()) < 1e-5

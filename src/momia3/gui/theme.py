@@ -311,7 +311,7 @@ def initialize_application(app: QApplication | None = None, tokens: Tokens | Non
 _QSS = Template(
     """
 * { font-size: ${base_size}px; font-family: "${family}"; }
-QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog, QDialog#ThemeSettingsDialog { background-color: $bg; color: $text; }
+QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog, QDialog#ThemeSettingsDialog, QDialog#CellSiftPatchInspector { background-color: $bg; color: $text; }
 QPlainTextEdit#WorkflowJsonEditor { background-color: $input_bg; color: $text; border: 1px solid $border; border-radius: ${radius}px; font-family: "Menlo", "Monaco", monospace; padding: ${input_h}px; }
 QDialog { background-color: $bg; color: $text; }
 QFrame#AppToolBar { background-color: $surface; border: $panel_border; border-radius: ${panel_radius}px; }
