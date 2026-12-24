@@ -51,13 +51,20 @@ intermediate store was deleted, the step (and its upstream) is recomputed.
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timezone
+import gc
+import hashlib
 import io
 import json
 import logging
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -78,6 +85,7 @@ __all__ = [
     "is_dag_pipeline",
     "load_pipeline",
     "run",
+    "run_project_dag_batch",
     "validate",
 ]
 
@@ -263,96 +271,164 @@ def _validate_dag_pipeline(
     return errors
 
 
-def _run_dag_fov_worker(
-    args: tuple[str, int, dict[str, Any], bool],
-) -> tuple[int, dict[int, np.ndarray], Any]:
-    """Execute one compiled ``DagWorkflow`` across all frames of ``fov_id``."""
-    project_str, fov_id, pipeline_dict, has_apply_basic = args
-    from momia3.pipeline.dag import (
-        build_dag_catalog,
-        execute_dag,
-        load_workflow_json,
-        topological_sort_dag,
-    )
-    from momia3.project import Project
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    proj = Project.open(project_str, read_only=True)
-    row = proj._fov_row(int(fov_id))
+
+def _atomic_write_parquet(df: pl.DataFrame, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".parquet", dir=str(path.parent))
+    os.close(fd)
+    try:
+        df.write_parquet(tmp_name, compression="zstd")
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return path
+
+
+def _current_rss_mb() -> float:
+    try:
+        import psutil
+
+        return float(psutil.Process(os.getpid()).memory_info().rss) / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
+
+
+def _cuda_vram_peaks_mb() -> tuple[float, float]:
+    try:
+        import sys
+
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None and torch_mod.cuda.is_available():
+            alloc = float(torch_mod.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
+            resv = float(torch_mod.cuda.max_memory_reserved()) / (1024.0 * 1024.0)
+            return alloc, resv
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def _is_canonical_cells_df(df: pl.DataFrame | None) -> bool:
+    if df is None or df.height == 0:
+        return False
+    cols = set(df.columns)
+    return "label" in cols and ("bbox" in cols or "area" in cols or "centroid" in cols)
+
+
+def _extract_cellsift_outputs(
+    res: Any,
+    order: Sequence[str],
+) -> tuple[dict[str, Any] | None, pl.DataFrame | None]:
+    """Extract raw summary dict and per-cell QC table from the last ``segment.cellsift_filter`` node."""
+    for nid in reversed(order):
+        out = res.node_outputs.get(nid)
+        if out is None or out.op != "segment.cellsift_filter":
+            continue
+        summary: dict[str, Any] | None = None
+        for m in out.metrics or ():
+            details = m.get("details") if isinstance(m, Mapping) else None
+            if isinstance(details, Mapping):
+                summary = dict(details)
+        qc_tbl = out.cells_table if isinstance(out.cells_table, pl.DataFrame) else None
+        return summary, qc_tbl
+    return None, None
+
+
+def _execute_dag_on_loaded_frames(
+    *,
+    proj: Any,
+    fov_id: int,
+    row: Mapping[str, Any],
+    frames_by_t: list[dict[str, np.ndarray]],
+    wf: Any,
+    cat: Mapping[str, Any],
+    order: Sequence[str],
+    final_labels_nid: str | None,
+) -> tuple[dict[int, np.ndarray], pl.DataFrame | None, dict[str, Any], dict[str, float]]:
+    """Run ``execute_dag`` over preloaded frames with memory-bounded eviction."""
+    from momia3.pipeline.dag import execute_dag
+
     batch_id = row.get("batch_id")
-    basic_key = batch_id or "default"
-    has_basic = (not has_apply_basic) and bool(proj.has_calibration("basic", basic_key))
-    has_picasso = bool(batch_id and proj.has_calibration("picasso", batch_id))
-    has_drift = proj.has_calibration("alignment", "channel_drift")
     px_um = float(row["pixel_microns"]) if row.get("pixel_microns") is not None else None
-
-    raw = proj.open_raw_fov(int(fov_id))
-    if not raw.channels:
-        return int(fov_id), {}, None
-
-    first_arr = np.asarray(raw.channels[0].data)
-    n_frames = int(first_arr.shape[0]) if first_arr.ndim >= 3 else 1
-    h, w = int(first_arr.shape[-2]), int(first_arr.shape[-1])
-    bounds = (0, h, 0, w)
-
-    wf = load_workflow_json(pipeline_dict)
-    cat = build_dag_catalog()
-    order = topological_sort_dag(wf)
 
     labels_by_t: dict[int, np.ndarray] = {}
     cells_frames: list[pl.DataFrame] = []
+    cs_summaries: list[dict[str, Any]] = []
+    timings = {"cellsift_s": 0.0, "segment_s": 0.0, "measure_s": 0.0}
 
-    for t in range(n_frames):
-        sources: dict[str, np.ndarray] = {}
-        for ch in raw.channels:
-            if has_basic or has_picasso or has_drift:
-                plane = proj.get_calibrated_frame(
-                    int(fov_id),
-                    ch.name,
-                    t=t,
-                    apply_basic=has_basic,
-                    apply_drift=has_drift,
-                    apply_picasso=has_picasso,
-                )
-            else:
-                arr = ch.data
-                if getattr(arr, "ndim", 2) <= 2:
-                    plane = np.asarray(arr)
-                elif arr.ndim == 3:
-                    plane = np.asarray(arr[t])
-                else:
-                    plane = np.asarray(arr[t, 0])
-            sources[ch.name] = plane
+    for t, sources in enumerate(frames_by_t):
+        if not sources:
+            continue
+        first_plane = next(iter(sources.values()))
+        h, w = int(first_plane.shape[-2]), int(first_plane.shape[-1])
+        bounds = (0, h, 0, w)
 
         res = execute_dag(
             wf,
             sources,
             bounds,
             catalog=cat,
-            focused_node_id=wf.active_node,
+            focused_node_id=final_labels_nid or wf.active_node,
             is_full_frame=True,
             render_thumbnails=False,
             tolerate_incomplete=False,
-            keep_all_outputs=True,
+            keep_all_outputs=False,
             pixel_microns=px_um,
             project_path=proj.root,
             fov_id=int(fov_id),
             batch_id=batch_id,
         )
 
-        # Persist final labels layer (last topological labels output)
-        final_lbl: np.ndarray | None = None
-        for nid in reversed(order):
+        for nid in order:
             out = res.node_outputs.get(nid)
-            if out is not None and out.kind == "labels" and out.data is not None:
-                final_lbl = np.asarray(out.data, dtype=np.uint32)
-                break
+            if out is None:
+                continue
+            dt_s = float(out.elapsed_ms) / 1000.0
+            if out.op == "segment.cellsift_filter":
+                timings["cellsift_s"] += dt_s
+            elif out.op.startswith(("preprocess.", "segment.", "calibrate.")):
+                timings["segment_s"] += dt_s
+            elif out.op != "gui.channel_source":
+                timings["measure_s"] += dt_s
+
+        # Persist final labels layer
+        final_lbl: np.ndarray | None = None
+        if final_labels_nid is not None:
+            out_lbl = res.node_outputs.get(final_labels_nid)
+            if out_lbl is not None and out_lbl.data is not None:
+                final_lbl = np.asarray(out_lbl.data, dtype=np.uint32)
+        if final_lbl is None:
+            for nid in reversed(order):
+                out = res.node_outputs.get(nid)
+                if out is not None and out.kind == "labels" and out.data is not None:
+                    final_lbl = np.asarray(out.data, dtype=np.uint32)
+                    break
         if final_lbl is not None:
             labels_by_t[t] = final_lbl
 
-        if res.cells_table is not None and res.cells_table.height > 0:
-            df = res.cells_table.with_columns(
-                pl.lit(int(fov_id)).cast(pl.Int32).alias("fov_id"),
-                pl.lit(int(t)).cast(pl.Int32).alias("frame"),
+        cs_sum, cs_qc_tbl = _extract_cellsift_outputs(res, order)
+        if cs_sum is not None:
+            cs_summaries.append(cs_sum)
+
+        # Find canonical measured cells table (do not confuse with patch-level QC table)
+        measured_df: pl.DataFrame | None = None
+        if _is_canonical_cells_df(res.cells_table):
+            measured_df = res.cells_table
+        else:
+            for nid in reversed(order):
+                out = res.node_outputs.get(nid)
+                if out is not None and out.op != "segment.cellsift_filter" and _is_canonical_cells_df(out.cells_table):
+                    measured_df = out.cells_table
+                    break
+
+        if measured_df is not None and measured_df.height > 0:
+            df = measured_df.with_columns(
+                pl.lit(int(fov_id)).cast(pl.UInt32).alias("fov_id"),
+                pl.lit(int(t)).cast(pl.UInt32).alias("frame"),
             )
             if "label" in df.columns:
                 df = df.with_columns(
@@ -361,10 +437,210 @@ def _run_dag_fov_worker(
                         + pl.col("label").cast(pl.UInt64)
                     ).alias("cell_key")
                 )
+                # Join per-cell CellSift score/tier if available and not yet present
+                if (
+                    cs_qc_tbl is not None
+                    and cs_qc_tbl.height > 0
+                    and "label" in cs_qc_tbl.columns
+                    and "cellsift_score" in cs_qc_tbl.columns
+                    and "cellsift_score" not in df.columns
+                ):
+                    join_cols = [
+                        c
+                        for c in ("label", "cellsift_score", "cellsift_tier", "cellsift_accepted")
+                        if c in cs_qc_tbl.columns
+                    ]
+                    qc_sub = cs_qc_tbl.select(join_cols).with_columns(
+                        pl.col("label").cast(df.schema["label"])
+                    )
+                    df = df.join(qc_sub, on="label", how="left")
             cells_frames.append(df)
 
     merged_cells = pl.concat(cells_frames, how="diagonal_relaxed") if cells_frames else None
-    return int(fov_id), labels_by_t, merged_cells
+    n_cells_measured = int(merged_cells.height) if merged_cells is not None else 0
+
+    fov_metrics: dict[str, Any] = {
+        "fov_id": int(fov_id),
+        "qc_status": "done",
+    }
+    if cs_summaries:
+        mean_scores = [float(s["mean_score"]) for s in cs_summaries if "mean_score" in s and np.isfinite(float(s["mean_score"]))]
+        high_fracs = [float(s["frac_high"]) for s in cs_summaries if "frac_high" in s and np.isfinite(float(s["frac_high"]))]
+        pass_fracs = [float(s["frac_pass"]) for s in cs_summaries if "frac_pass" in s and np.isfinite(float(s["frac_pass"]))]
+        raw_counts = [int(s["n_cells_raw"]) for s in cs_summaries if "n_cells_raw" in s]
+        kept_counts = [int(s["n_cells_kept"]) for s in cs_summaries if "n_cells_kept" in s]
+        fov_metrics["cellsift_mean_score"] = float(np.mean(mean_scores)) if mean_scores else None
+        fov_metrics["cellsift_high_frac"] = float(np.mean(high_fracs)) if high_fracs else None
+        fov_metrics["cellsift_pass_frac"] = float(np.mean(pass_fracs)) if pass_fracs else None
+        fov_metrics["cellsift_n_cells_raw"] = int(sum(raw_counts)) if raw_counts else n_cells_measured
+        fov_metrics["cellsift_n_cells_kept"] = int(sum(kept_counts)) if kept_counts else n_cells_measured
+        fov_metrics["cellsift_n_high"] = int(sum(int(s.get("n_high", 0)) for s in cs_summaries))
+        fov_metrics["cellsift_n_mid"] = int(sum(int(s.get("n_mid", 0)) for s in cs_summaries))
+        fov_metrics["cellsift_n_low"] = int(sum(int(s.get("n_low", 0)) for s in cs_summaries))
+        fov_metrics["cellsift_n_patches"] = int(sum(int(s.get("n_patches", 0)) for s in cs_summaries))
+    else:
+        fov_metrics["cellsift_n_cells_raw"] = n_cells_measured
+        fov_metrics["cellsift_n_cells_kept"] = n_cells_measured
+
+    return labels_by_t, merged_cells, fov_metrics, timings
+
+
+def _load_fov_frames(
+    proj: Any,
+    row: Mapping[str, Any],
+    has_apply_basic: bool,
+) -> tuple[int, Mapping[str, Any], list[dict[str, np.ndarray]], float, BaseException | None]:
+    """Prefetch all frames of one FOV into memory, closing file handles immediately."""
+    t0 = time.perf_counter()
+    fov_id = int(row["fov_id"])
+    try:
+        batch_id = row.get("batch_id")
+        basic_key = batch_id or "default"
+        has_basic = (not has_apply_basic) and bool(proj.has_calibration("basic", basic_key))
+        has_picasso = bool(batch_id and proj.has_calibration("picasso", batch_id))
+        has_drift = proj.has_calibration("alignment", "channel_drift")
+
+        first_sources, n_frames = proj.read_fov_frame_dict(
+            fov_id,
+            row=row,
+            t=0,
+            apply_basic=has_basic,
+            apply_drift=has_drift,
+            apply_picasso=has_picasso,
+        )
+        frames: list[dict[str, np.ndarray]] = [first_sources] if first_sources else []
+        for t in range(1, max(1, int(n_frames))):
+            src_t, _ = proj.read_fov_frame_dict(
+                fov_id,
+                row=row,
+                t=t,
+                apply_basic=has_basic,
+                apply_drift=has_drift,
+                apply_picasso=has_picasso,
+            )
+            frames.append(src_t)
+        return fov_id, row, frames, time.perf_counter() - t0, None
+    except BaseException as exc:
+        return fov_id, row, [], time.perf_counter() - t0, exc
+
+
+def _run_dag_fov_worker(
+    args: tuple[str, int, dict[str, Any], bool],
+) -> tuple[int, dict[int, np.ndarray], Any, dict[str, Any], dict[str, float], float, str | None, str | None]:
+    """Process-pool worker for CPU-only chunked DAG execution with error isolation."""
+    project_str, fov_id, pipeline_dict, has_apply_basic = args
+    from momia3.pipeline.dag import (
+        build_dag_catalog,
+        load_workflow_json,
+        topological_sort_dag,
+    )
+    from momia3.project import Project
+
+    try:
+        proj = Project.open(project_str, read_only=True)
+        row = proj._fov_row(int(fov_id))
+        _, _, frames, io_s, load_err = _load_fov_frames(proj, row, has_apply_basic)
+        if load_err is not None:
+            return (
+                int(fov_id),
+                {},
+                None,
+                {"fov_id": int(fov_id), "qc_status": "failed"},
+                {"cellsift_s": 0.0, "segment_s": 0.0, "measure_s": 0.0},
+                io_s,
+                "io_load",
+                f"{type(load_err).__name__}: {load_err}",
+            )
+        if not frames:
+            return (
+                int(fov_id),
+                {},
+                None,
+                {"fov_id": int(fov_id), "qc_status": "done"},
+                {"cellsift_s": 0.0, "segment_s": 0.0, "measure_s": 0.0},
+                io_s,
+                None,
+                None,
+            )
+        wf = load_workflow_json(pipeline_dict)
+        cat = build_dag_catalog()
+        order = topological_sort_dag(wf)
+        final_labels_nid: str | None = None
+        nmap = wf.node_map()
+        for nid in reversed(order):
+            desc = cat.get(nmap[nid].op)
+            if desc is not None and any(p.kind == "labels" for p in desc.outputs):
+                final_labels_nid = nid
+                break
+        labels_by_t, cells_df, fov_metrics, timings = _execute_dag_on_loaded_frames(
+            proj=proj,
+            fov_id=int(fov_id),
+            row=row,
+            frames_by_t=frames,
+            wf=wf,
+            cat=cat,
+            order=order,
+            final_labels_nid=final_labels_nid,
+        )
+        return int(fov_id), labels_by_t, cells_df, fov_metrics, timings, io_s, None, None
+    except Exception as exc:
+        return (
+            int(fov_id),
+            {},
+            None,
+            {"fov_id": int(fov_id), "qc_status": "failed"},
+            {"cellsift_s": 0.0, "segment_s": 0.0, "measure_s": 0.0},
+            0.0,
+            "execute_dag",
+            f"{type(exc).__name__}: {exc}",
+        )
+
+
+def run_project_dag_batch(
+    pipeline: Mapping[str, Any] | str | Path,
+    project_dir: str | Path,
+    *,
+    n_workers: int = 1,
+    prefetch_workers: int = 4,
+    chunk_size: int = 32,
+    resume: bool = True,
+    fov_ids: Sequence[int] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> RunResult:
+    """Streaming, fault-tolerant, resumable batch executor for a compiled ``DagWorkflow`` on a ``Project``.
+
+    Architecture:
+    - Eliminates unbounded ``list(pool.map(...))`` memory growth.
+    - Uses bounded asynchronous TIF prefetching via :class:`ThreadPoolExecutor`
+      coupled with a single resident GPU/compute worker (preserving hot CUDA
+      weights across thousands of FOVs) or chunked CPU multiprocessing.
+    - Writes Zstd-compressed labels directly to ``derived.zarr`` per FOV and
+      flushes ``tables/cells/``, ``tables/fovs.parquet`` QC summaries, and
+      ``tables/batch_progress.parquet`` every ``chunk_size`` FOVs followed by
+      memory release and :func:`gc.collect`.
+    - Isolates per-FOV exceptions into ``tables/failed_fovs.parquet`` without
+      aborting the batch, and supports ``resume=True`` checkpoint skipping.
+    """
+    if isinstance(pipeline, (str, Path)):
+        pipeline_dict: dict[str, Any] = dict(load_pipeline(pipeline))
+    else:
+        pipeline_dict = dict(pipeline)
+
+    proj_path = Path(project_dir).resolve()
+    errors = _validate_dag_pipeline(pipeline_dict, project=proj_path)
+    if errors:
+        raise PipelineError(errors)
+
+    return _run_dag_on_project(
+        pipeline_dict,
+        proj_path,
+        n_workers=int(n_workers),
+        prefetch_workers=int(prefetch_workers),
+        chunk_size=int(chunk_size),
+        resume=bool(resume),
+        fov_ids=fov_ids,
+        progress_cb=progress_cb,
+    )
 
 
 def _run_dag_on_project(
@@ -372,72 +648,430 @@ def _run_dag_on_project(
     project_dir: Path,
     *,
     n_workers: int = 1,
+    prefetch_workers: int = 4,
+    chunk_size: int = 32,
+    resume: bool = False,
+    fov_ids: Sequence[int] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
-    """Execute a compiled ``DagWorkflow`` JSON across all included FOVs of a ``Project``."""
-    from concurrent.futures import ProcessPoolExecutor
-
+    """Execute a compiled ``DagWorkflow`` JSON across FOVs of a ``Project`` with streaming flushes."""
+    from momia3.pipeline.dag import (
+        _TORCH_OPS,
+        build_dag_catalog,
+        load_workflow_json,
+        topological_sort_dag,
+    )
     from momia3.project import Project
 
     t0 = time.perf_counter()
     proj = Project.open(project_dir)
-    if "included" in proj.fovs.columns:
-        fov_ids = [
-            int(r["fov_id"])
-            for r in proj.fovs.iter_rows(named=True)
-            if bool(r.get("included", True))
-        ]
+    fovs_df = proj.fovs
+    include_col = "included" if "included" in fovs_df.columns else ("include" if "include" in fovs_df.columns else None)
+
+    all_rows = fovs_df.to_dicts()
+    if fov_ids is not None:
+        want_order = [int(x) for x in fov_ids]
+        by_id = {int(r["fov_id"]): r for r in all_rows}
+        target_rows = [by_id[fid] for fid in want_order if fid in by_id]
+    elif include_col is not None:
+        target_rows = [r for r in all_rows if bool(r.get(include_col, True))]
     else:
-        fov_ids = [int(r["fov_id"]) for r in proj.fovs.iter_rows(named=True)]
+        target_rows = list(all_rows)
 
     steps = [s for s in pipeline.get("steps", []) if isinstance(s, Mapping)]
     has_apply_basic = any(str(s.get("op", "")) == "calibrate.apply_basic" for s in steps)
+    has_torch_op = any(str(s.get("op", "")) in _TORCH_OPS for s in steps)
     labels_layer = str(pipeline.get("labels_layer") or "default")
+    eff_chunk = max(1, int(chunk_size))
+    eff_prefetch = max(1, int(prefetch_workers))
 
-    items = [(str(proj.root), fid, dict(pipeline), has_apply_basic) for fid in fov_ids]
-    if n_workers > 1 and len(items) > 1:
-        with ProcessPoolExecutor(max_workers=int(n_workers)) as pool:
-            results = list(pool.map(_run_dag_fov_worker, items))
-    else:
-        results = [_run_dag_fov_worker(item) for item in items]
+    wf_hash = hashlib.sha256(
+        json.dumps({"steps": steps, "labels_layer": labels_layer}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
 
+    progress_path = proj.tables_dir / "batch_progress.parquet"
+    failed_path = proj.tables_dir / "failed_fovs.parquet"
+    progress_schema = {
+        "fov_id": pl.UInt32,
+        "workflow_hash": pl.Utf8,
+        "labels_layer": pl.Utf8,
+        "status": pl.Utf8,
+        "n_cells_raw": pl.Int32,
+        "n_cells_kept": pl.Int32,
+        "elapsed_s": pl.Float32,
+        "updated_at": pl.Utf8,
+    }
+    failed_schema = {
+        "fov_id": pl.UInt32,
+        "source_uri": pl.Utf8,
+        "plate_id": pl.Utf8,
+        "well_id": pl.Utf8,
+        "stage": pl.Utf8,
+        "error_type": pl.Utf8,
+        "error_message": pl.Utf8,
+        "timestamp": pl.Utf8,
+    }
+
+    existing_progress_rows: dict[tuple[int, str, str], dict[str, Any]] = {}
+    if progress_path.is_file():
+        try:
+            for rec in pl.read_parquet(progress_path).to_dicts():
+                key = (int(rec["fov_id"]), str(rec["workflow_hash"]), str(rec["labels_layer"]))
+                existing_progress_rows[key] = rec
+        except Exception:
+            existing_progress_rows = {}
+
+    existing_failed_by_fov: dict[int, dict[str, Any]] = {}
+    if failed_path.is_file():
+        try:
+            for rec in pl.read_parquet(failed_path).to_dicts():
+                existing_failed_by_fov[int(rec["fov_id"])] = rec
+        except Exception:
+            existing_failed_by_fov = {}
+
+    # Determine already-completed FOVs when resume=True
+    done_fov_ids: set[int] = set()
+    if resume:
+        for (fid, wh, layer), rec in existing_progress_rows.items():
+            if wh == wf_hash and layer == labels_layer and str(rec.get("status", "")) == "done":
+                done_fov_ids.add(fid)
+        if not done_fov_ids:
+            # Fallback if progress table was removed: rely on fovs.parquet qc_status + derived.zarr labels
+            for r in target_rows:
+                fid = int(r["fov_id"])
+                if str(r.get("qc_status", "")).lower() == "done" and proj.has_labels(fid, layer=labels_layer):
+                    done_fov_ids.add(fid)
+
+    pending_rows = [r for r in target_rows if int(r["fov_id"]) not in done_fov_ids]
+    n_skipped_resume = len(target_rows) - len(pending_rows)
+
+    # Reset CUDA peak stats if torch CUDA is already initialized
+    try:
+        import sys as _sys
+
+        _tmod = _sys.modules.get("torch")
+        if _tmod is not None and _tmod.cuda.is_available():
+            _tmod.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+    n_computed = 0
+    n_failed = 0
     n_labeled = 0
     n_tables = 0
-    for fov_id, labels_by_t, cells_df in results:
+    n_cells_total = 0
+    timings_acc = {
+        "io_wait_s": 0.0,
+        "io_thread_s": 0.0,
+        "cellsift_s": 0.0,
+        "segment_s": 0.0,
+        "measure_s": 0.0,
+        "write_s": 0.0,
+    }
+    peak_rss_mb = _current_rss_mb()
+
+    chunk_cells_buf: list[pl.DataFrame] = []
+    chunk_fov_metrics_buf: list[dict[str, Any]] = []
+    chunk_fov_ids_buf: list[int] = []
+    new_failed_rows: list[dict[str, Any]] = []
+
+    def _flush_chunk() -> None:
+        nonlocal n_tables, peak_rss_mb
+        if not chunk_fov_ids_buf and not chunk_cells_buf and not chunk_fov_metrics_buf and not new_failed_rows:
+            return
+        tw0 = time.perf_counter()
+        if chunk_cells_buf:
+            merged_chunk = (
+                chunk_cells_buf[0]
+                if len(chunk_cells_buf) == 1
+                else pl.concat(chunk_cells_buf, how="diagonal_relaxed")
+            )
+            fids_sorted = sorted(
+                {int(x) for df in chunk_cells_buf for x in df["fov_id"].unique().to_list()}
+            )
+            part_key = (
+                f"fov_{fids_sorted[0]:06d}"
+                if len(fids_sorted) == 1
+                else f"chunk_fov_{fids_sorted[0]:06d}_{fids_sorted[-1]:06d}"
+            )
+            proj.write_cells(merged_chunk, partition_key=part_key, channels=proj.channels)
+            n_tables += 1
+
+        if chunk_fov_metrics_buf:
+            proj.update_fov_metrics(chunk_fov_metrics_buf)
+
+        if existing_progress_rows:
+            prog_df = pl.from_dicts(
+                list(existing_progress_rows.values()),
+                schema=progress_schema,
+            )
+            _atomic_write_parquet(prog_df, progress_path)
+
+        if existing_failed_by_fov:
+            fail_df = pl.from_dicts(
+                list(existing_failed_by_fov.values()),
+                schema=failed_schema,
+            )
+            _atomic_write_parquet(fail_df, failed_path)
+        elif failed_path.is_file():
+            try:
+                failed_path.unlink()
+            except OSError:
+                pass
+
+        chunk_cells_buf.clear()
+        chunk_fov_metrics_buf.clear()
+        chunk_fov_ids_buf.clear()
+        new_failed_rows.clear()
+        gc.collect()
+        timings_acc["write_s"] += time.perf_counter() - tw0
+        peak_rss_mb = max(peak_rss_mb, _current_rss_mb())
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "done": n_skipped_resume + n_computed,
+                    "computed": n_computed,
+                    "skipped": n_skipped_resume,
+                    "failed": n_failed,
+                    "total": len(target_rows),
+                    "elapsed_s": time.perf_counter() - t0,
+                    "rss_mb": peak_rss_mb,
+                }
+            )
+
+    def _record_fov_success(
+        fid: int,
+        labels_by_t: dict[int, np.ndarray],
+        cells_df: pl.DataFrame | None,
+        fov_metrics: dict[str, Any],
+        fov_elapsed_s: float,
+    ) -> None:
+        nonlocal n_computed, n_labeled, n_cells_total, peak_rss_mb
+        tw0 = time.perf_counter()
         if labels_by_t:
             max_t = max(labels_by_t.keys())
             sample = next(iter(labels_by_t.values()))
             stack = np.zeros((max_t + 1, *sample.shape), dtype=np.uint32)
             for t_idx, arr in labels_by_t.items():
                 stack[t_idx] = arr
-            proj.write_labels(fov_id, stack, layer=labels_layer)
+            proj.write_labels(fid, stack, layer=labels_layer)
+            del stack
             n_labeled += 1
-        if cells_df is not None and cells_df.height > 0:
-            proj.write_cells(cells_df, partition_key=f"fov={fov_id}", channels=proj.channels)
-            n_tables += 1
+        timings_acc["write_s"] += time.perf_counter() - tw0
 
-    import hashlib
+        if cells_df is not None and cells_df.height > 0:
+            chunk_cells_buf.append(cells_df)
+            n_cells_total += int(cells_df.height)
+
+        chunk_fov_metrics_buf.append(fov_metrics)
+        chunk_fov_ids_buf.append(fid)
+        existing_failed_by_fov.pop(fid, None)
+        existing_progress_rows[(fid, wf_hash, labels_layer)] = {
+            "fov_id": int(fid),
+            "workflow_hash": wf_hash,
+            "labels_layer": labels_layer,
+            "status": "done",
+            "n_cells_raw": int(fov_metrics.get("cellsift_n_cells_raw") or 0),
+            "n_cells_kept": int(fov_metrics.get("cellsift_n_cells_kept") or 0),
+            "elapsed_s": float(fov_elapsed_s),
+            "updated_at": _utc_now_iso(),
+        }
+        n_computed += 1
+        peak_rss_mb = max(peak_rss_mb, _current_rss_mb())
+
+    def _record_fov_failure(
+        row: Mapping[str, Any],
+        stage: str,
+        err_type: str,
+        err_msg: str,
+    ) -> None:
+        nonlocal n_failed
+        fid = int(row["fov_id"])
+        rec = {
+            "fov_id": fid,
+            "source_uri": str(row.get("source_uri") or ""),
+            "plate_id": str(row.get("plate_id") or row.get("plate_dir") or ""),
+            "well_id": str(row.get("well_id") or row.get("well") or ""),
+            "stage": str(stage),
+            "error_type": str(err_type),
+            "error_message": str(err_msg)[:2000],
+            "timestamp": _utc_now_iso(),
+        }
+        existing_failed_by_fov[fid] = rec
+        new_failed_rows.append(rec)
+        chunk_fov_metrics_buf.append({"fov_id": fid, "qc_status": "failed"})
+        chunk_fov_ids_buf.append(fid)
+        existing_progress_rows[(fid, wf_hash, labels_layer)] = {
+            "fov_id": fid,
+            "workflow_hash": wf_hash,
+            "labels_layer": labels_layer,
+            "status": "failed",
+            "n_cells_raw": 0,
+            "n_cells_kept": 0,
+            "elapsed_s": 0.0,
+            "updated_at": _utc_now_iso(),
+        }
+        n_failed += 1
+        logger.warning("FOV %d failed at %s (%s): %s", fid, stage, err_type, err_msg)
+
+    if pending_rows:
+        use_resident_worker = (int(n_workers) <= 1) or has_torch_op or (len(pending_rows) <= 1)
+        if use_resident_worker:
+            wf = load_workflow_json(pipeline)
+            cat = build_dag_catalog()
+            order = topological_sort_dag(wf)
+            nmap = wf.node_map()
+            final_labels_nid: str | None = None
+            for nid in reversed(order):
+                desc = cat.get(nmap[nid].op)
+                if desc is not None and any(p.kind == "labels" for p in desc.outputs):
+                    final_labels_nid = nid
+                    break
+
+            max_in_flight = max(2, min(len(pending_rows), eff_prefetch * 2))
+            row_iter = iter(pending_rows)
+            in_flight: deque[Any] = deque()
+
+            with ThreadPoolExecutor(max_workers=eff_prefetch) as io_pool:
+                for _ in range(max_in_flight):
+                    nxt = next(row_iter, None)
+                    if nxt is None:
+                        break
+                    in_flight.append(io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic))
+
+                while in_flight:
+                    twait0 = time.perf_counter()
+                    fut = in_flight.popleft()
+                    fid, row, frames_by_t, io_thread_s, load_err = fut.result()
+                    timings_acc["io_wait_s"] += time.perf_counter() - twait0
+                    timings_acc["io_thread_s"] += io_thread_s
+
+                    # Keep prefetch queue filled while GPU/worker computes current FOV
+                    nxt = next(row_iter, None)
+                    if nxt is not None:
+                        in_flight.append(io_pool.submit(_load_fov_frames, proj, nxt, has_apply_basic))
+
+                    if load_err is not None:
+                        _record_fov_failure(row, "io_load", type(load_err).__name__, str(load_err))
+                    else:
+                        tf0 = time.perf_counter()
+                        try:
+                            labels_by_t, cells_df, fov_metrics, node_t = _execute_dag_on_loaded_frames(
+                                proj=proj,
+                                fov_id=fid,
+                                row=row,
+                                frames_by_t=frames_by_t,
+                                wf=wf,
+                                cat=cat,
+                                order=order,
+                                final_labels_nid=final_labels_nid,
+                            )
+                            timings_acc["cellsift_s"] += node_t["cellsift_s"]
+                            timings_acc["segment_s"] += node_t["segment_s"]
+                            timings_acc["measure_s"] += node_t["measure_s"]
+                            _record_fov_success(
+                                fid,
+                                labels_by_t,
+                                cells_df,
+                                fov_metrics,
+                                time.perf_counter() - tf0,
+                            )
+                            del labels_by_t
+                        except Exception as exc:
+                            _record_fov_failure(row, "execute_dag", type(exc).__name__, str(exc))
+                        finally:
+                            frames_by_t.clear()
+
+                    if len(chunk_fov_ids_buf) >= eff_chunk:
+                        _flush_chunk()
+
+            _flush_chunk()
+        else:
+            # CPU-only multi-process chunked streaming (never buffers all FOVs at once)
+            row_by_id = {int(r["fov_id"]): r for r in pending_rows}
+            with ProcessPoolExecutor(max_workers=int(n_workers)) as pool:
+                for start in range(0, len(pending_rows), eff_chunk):
+                    slice_rows = pending_rows[start : start + eff_chunk]
+                    items = [
+                        (str(proj.root), int(r["fov_id"]), dict(pipeline), has_apply_basic)
+                        for r in slice_rows
+                    ]
+                    for (
+                        fid,
+                        labels_by_t,
+                        cells_df,
+                        fov_metrics,
+                        node_t,
+                        io_s,
+                        err_stage,
+                        err_msg,
+                    ) in pool.map(_run_dag_fov_worker, items):
+                        timings_acc["io_thread_s"] += io_s
+                        if err_stage is not None:
+                            err_type, _, msg_body = (err_msg or "RuntimeError: unknown").partition(": ")
+                            _record_fov_failure(row_by_id[fid], err_stage, err_type, msg_body or err_type)
+                        else:
+                            timings_acc["cellsift_s"] += node_t["cellsift_s"]
+                            timings_acc["segment_s"] += node_t["segment_s"]
+                            timings_acc["measure_s"] += node_t["measure_s"]
+                            _record_fov_success(
+                                fid,
+                                labels_by_t,
+                                cells_df,
+                                fov_metrics,
+                                io_s + node_t["cellsift_s"] + node_t["segment_s"] + node_t["measure_s"],
+                            )
+                            del labels_by_t
+                    _flush_chunk()
 
     dur = time.perf_counter() - t0
+    vram_alloc_mb, vram_resv_mb = _cuda_vram_peaks_mb()
+    peak_rss_mb = max(peak_rss_mb, _current_rss_mb())
+    throughput = float(n_computed / max(dur, 1e-9)) if n_computed > 0 else 0.0
+
     dag_key = hashlib.sha256(
-        json.dumps({"op": "dag.project_run", "n_fovs": len(fov_ids), "steps": steps}, sort_keys=True, default=str).encode("utf-8")
+        json.dumps({"op": "dag.project_run", "n_fovs": len(target_rows), "steps": steps}, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
     rec = StepRecord(
         step_id="dag_batch",
         op="dag.project_run",
-        status="computed",
+        status="cached" if (n_computed == 0 and n_skipped_resume > 0 and n_failed == 0) else "computed",
         cache_key=dag_key,
         duration_s=dur,
         outputs={
             "labels": f"derived.zarr ({n_labeled} fov)",
-            "cells": f"tables/cells ({n_tables} fov)",
+            "cells": f"tables/cells ({n_tables} shard)",
+            "failed": str(failed_path.relative_to(proj.root)) if existing_failed_by_fov else "none",
         },
     )
     return RunResult(
         name=str(pipeline.get("name", "dag_workflow")),
         workspace=proj.root,
         steps=[rec],
-        stats={"computed": len(results), "cached": 0},
-        outputs={"dag_batch": {"n_fovs": len(results), "n_labeled": n_labeled, "n_tables": n_tables}},
+        stats={"computed": n_computed, "cached": n_skipped_resume},
+        outputs={
+            "dag_batch": {
+                "n_fovs": n_computed + n_skipped_resume,
+                "n_fovs_total": len(target_rows),
+                "n_fovs_computed": n_computed,
+                "n_fovs_skipped_resume": n_skipped_resume,
+                "n_fovs_failed": n_failed,
+                "n_labeled": n_labeled,
+                "n_tables": n_tables,
+                "n_cells_total": n_cells_total,
+                "workflow_hash": wf_hash,
+                "timings_s": {
+                    "wall_s": dur,
+                    **timings_acc,
+                    "segment_measure_s": timings_acc["segment_s"] + timings_acc["measure_s"],
+                },
+                "throughput_fov_per_s": throughput,
+                "peak_rss_mb": peak_rss_mb,
+                "peak_vram_allocated_mb": vram_alloc_mb,
+                "peak_vram_reserved_mb": vram_resv_mb,
+                "failed_fovs_path": str(failed_path) if existing_failed_by_fov else None,
+            }
+        },
     )
 
 
@@ -815,6 +1449,11 @@ def run(
     use_cache: bool = True,
     *,
     project: str | Path | None = None,
+    resume: bool = False,
+    chunk_size: int = 32,
+    prefetch_workers: int = 4,
+    fov_ids: Sequence[int] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
     """Execute a pipeline in topological order.
 
@@ -865,7 +1504,16 @@ def run(
             raise PipelineError(
                 "DagWorkflow recipes require a momia3.Project (pass project=... or 'momia3 project run <proj> <recipe.json>')."
             )
-        return _run_dag_on_project(pipeline, project_dir, n_workers=int(n_workers))
+        return _run_dag_on_project(
+            pipeline,
+            project_dir,
+            n_workers=int(n_workers),
+            prefetch_workers=int(prefetch_workers),
+            chunk_size=int(chunk_size),
+            resume=bool(resume),
+            fov_ids=fov_ids,
+            progress_cb=progress_cb,
+        )
 
     if workspace is not None:
         ws = Path(workspace).resolve()

@@ -501,15 +501,28 @@ def filter_labels_with_scores(
         )
 
     flat_lbl = lbl.ravel()
-    counts = np.bincount(flat_lbl, minlength=max_id + 1)
+    nz_idx = np.flatnonzero(flat_lbl)
+    if nz_idx.size == 0:
+        return (
+            lbl.copy(),
+            pl.DataFrame(schema=empty_schema),
+            {
+                "n_cells_raw": 0,
+                "n_cells_kept": 0,
+                "n_cells_dropped": 0,
+                "cell_keep_frac": 1.0,
+            },
+        )
+    nz_lbl = flat_lbl[nz_idx]
+    counts = np.bincount(nz_lbl, minlength=max_id + 1)
     present_ids = np.flatnonzero(counts[1:]) + 1
     n_cells = int(present_ids.size)
     areas = counts[present_ids].astype(np.int32)
 
     h, w = lbl.shape
-    ys_grid, xs_grid = np.indices((h, w), dtype=np.float64)
-    sum_y = np.bincount(flat_lbl, weights=ys_grid.ravel(), minlength=max_id + 1)
-    sum_x = np.bincount(flat_lbl, weights=xs_grid.ravel(), minlength=max_id + 1)
+    ys_nz, xs_nz = np.divmod(nz_idx, w)
+    sum_y = np.bincount(nz_lbl, weights=ys_nz.astype(np.float64), minlength=max_id + 1)
+    sum_x = np.bincount(nz_lbl, weights=xs_nz.astype(np.float64), minlength=max_id + 1)
     cy = (sum_y[present_ids] / counts[present_ids]).astype(np.float32)
     cx = (sum_x[present_ids] / counts[present_ids]).astype(np.float32)
 

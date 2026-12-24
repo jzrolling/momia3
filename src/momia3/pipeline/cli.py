@@ -360,6 +360,9 @@ def project_run_cmd(
     pipeline: Path = typer.Argument(..., help="Pipeline JSON file.", exists=True),
     workers: int = typer.Option(1, "--workers", "-n", min=1, help="Worker processes."),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the content cache."),
+    resume: bool = typer.Option(False, "--resume", help="Skip already-completed FOVs when resuming a DAG batch."),
+    chunk_size: int = typer.Option(32, "--chunk-size", min=1, help="FOVs per streaming table/metadata flush."),
+    prefetch: int = typer.Option(4, "--prefetch", min=1, help="Async I/O threads for TIF prefetching."),
 ) -> None:
     """Execute a pipeline JSON directly against a momia3 Project."""
     try:
@@ -368,6 +371,9 @@ def project_run_cmd(
             project=project_dir,
             n_workers=workers,
             use_cache=not no_cache,
+            resume=resume,
+            chunk_size=chunk_size,
+            prefetch_workers=prefetch,
         )
     except _engine.PipelineError as exc:
         typer.secho("project pipeline failed:", fg=typer.colors.RED, err=True)

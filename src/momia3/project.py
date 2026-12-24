@@ -131,6 +131,71 @@ def _infer_frame_count(arr: Any, axes: str | Sequence[str]) -> int:
     return 1
 
 
+def _close_keepalive(obj: Any) -> None:
+    """Best-effort close of file handles stored in ``LoadedImage.keepalive``."""
+    if obj is None:
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _close_keepalive(item)
+        return
+    close_fn = getattr(obj, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _parse_channel_uris(raw: Any) -> dict[str, str] | None:
+    """Decode ``channel_uris`` JSON column into an ordered ``{channel: uri}`` dict."""
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        return {str(k): str(v) for k, v in raw.items()}
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        parsed = json.loads(s)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict) and parsed:
+        return {str(k): str(v) for k, v in parsed.items()}
+    return None
+
+
+def _atomic_write_csv(df: pl.DataFrame, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".csv", dir=str(path.parent))
+    os.close(fd)
+    try:
+        df.write_csv(tmp_name)
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return path
+
+
+def _inspect_tiff_shape_and_px(path: Path) -> tuple[int, int, int, float | None]:
+    """Read TIFF spatial dimensions without decoding pixel buffers (closes handle immediately)."""
+    import tifffile
+
+    with tifffile.TiffFile(str(path)) as tf:
+        if not tf.series:
+            raise ValueError(f"TIFF has no image series: {path}")
+        s0 = tf.series[0]
+        shape = tuple(int(v) for v in s0.shape)
+        if len(shape) < 2:
+            raise ValueError(f"TIFF series is not >=2D ({shape}): {path}")
+        h, w = shape[-2], shape[-1]
+        axes = str(s0.axes or "").upper()
+        n_frames = shape[axes.index("T")] if "T" in axes and axes.index("T") < len(shape) else 1
+        return h, w, int(n_frames), None
+
+
 class Project:
     """Unified handle on one ``momia3`` experiment project directory.
 
@@ -700,6 +765,614 @@ class Project:
         _tables.write_fovs(merged, self.fovs_path)
         return self.fovs
 
+    def register_multichannel_fovs(
+        self,
+        paths: str | Path | Sequence[str | Path],
+        *,
+        channel_pattern: str = r"^(?P<group>.+?)_C(?P<channel_index>\d+)\((?P<channel>[^)]+)\)(?P<suffix>.*)$",
+        required_channels: Sequence[str] | None = ("Bright", "AF594", "DAPI"),
+        channel_order: Sequence[str] | None = ("Bright", "AF594", "DAPI"),
+        channel_roles: Mapping[str, str] | None = None,
+        filename_rule: Any | None = "zeiss_ht_block_well",
+        plate_id: str | None = None,
+        plate_dir: str | None = None,
+        plate_format: str = "96-well",
+        root_name: str | None = "RAW_ROOT",
+        batch_id: str | None = None,
+        pixel_microns: float | None = None,
+        inspect_first_only: bool = True,
+        validate_tiff_headers: bool = False,
+        skipped_csv_path: str | Path | None = None,
+        metadata_fn: Callable[[str, Mapping[str, Path]], Mapping[str, Any]] | None = None,
+    ) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """Zero-copy register multi-file per-channel FOVs (e.g. Bright/AF594/DAPI) with bad-file skipping.
+
+        Groups separate per-channel ``.tif`` files belonging to the same logical FOV
+        into a single row in ``tables/fovs.parquet`` with a JSON ``channel_uris``
+        mapping so :meth:`open_raw_fov` loads all channels on demand without copying
+        raw pixels. Zero-byte files, unreadable TIFF headers (when validated), and
+        FOVs missing any required channel are recorded in ``skipped_fovs.csv`` and
+        never abort batch registration.
+
+        Returns
+        -------
+        tuple[polars.DataFrame, polars.DataFrame]
+            ``(updated_fovs_df, skipped_fovs_df)``.
+        """
+        from momia3.analytics.plate_map import FilenameRule, parse_filename_metadata
+
+        self._ensure_writable()
+        files = self._collect_input_files(paths)
+        skipped_schema = {
+            "group_id": pl.Utf8,
+            "path": pl.Utf8,
+            "channel": pl.Utf8,
+            "file_size": pl.Int64,
+            "reason": pl.Utf8,
+            "details": pl.Utf8,
+        }
+        skip_out = (
+            Path(skipped_csv_path).expanduser().resolve()
+            if skipped_csv_path is not None
+            else (self.tables_dir / "skipped_fovs.csv")
+        )
+        if not files:
+            empty_skip = pl.DataFrame(schema=skipped_schema)
+            _atomic_write_csv(empty_skip, skip_out)
+            return self.fovs, empty_skip
+
+        if root_name and root_name not in self.raw_roots:
+            if isinstance(paths, (str, Path)) and Path(paths).expanduser().is_dir():
+                root_candidate = Path(paths).expanduser().resolve()
+            else:
+                common = os.path.commonpath([str(f.parent) for f in files])
+                root_candidate = Path(common)
+            self.register_raw_root(root_name, root_candidate)
+
+        ch_rx = re.compile(channel_pattern)
+        req_set = tuple(str(c) for c in required_channels) if required_channels else ()
+        order_list = list(channel_order) if channel_order else list(req_set)
+
+        groups: dict[tuple[Path, str], dict[str, tuple[Path, int]]] = {}
+        all_group_keys: set[tuple[Path, str]] = set()
+        group_bad_channels: dict[tuple[Path, str], list[str]] = {}
+        skipped_rows: list[dict[str, Any]] = []
+
+        for fp in files:
+            m = ch_rx.match(fp.stem)
+            if not m:
+                try:
+                    sz = int(fp.stat().st_size) if fp.is_file() else -1
+                except OSError:
+                    sz = -1
+                skipped_rows.append(
+                    {
+                        "group_id": fp.stem,
+                        "path": str(fp),
+                        "channel": "",
+                        "file_size": sz,
+                        "reason": "unmatched_pattern",
+                        "details": "filename did not match channel_pattern",
+                    }
+                )
+                continue
+
+            g_stem = m.group("group")
+            ch_name = m.group("channel").strip()
+            g_key = (fp.parent, g_stem)
+            all_group_keys.add(g_key)
+
+            try:
+                fsize = int(fp.stat().st_size)
+            except OSError as exc:
+                skipped_rows.append(
+                    {
+                        "group_id": g_stem,
+                        "path": str(fp),
+                        "channel": ch_name,
+                        "file_size": -1,
+                        "reason": "stat_error",
+                        "details": str(exc),
+                    }
+                )
+                group_bad_channels.setdefault(g_key, []).append(f"{ch_name}(stat_error)")
+                continue
+
+            if fsize <= 0:
+                skipped_rows.append(
+                    {
+                        "group_id": g_stem,
+                        "path": str(fp),
+                        "channel": ch_name,
+                        "file_size": fsize,
+                        "reason": "zero_byte_file",
+                        "details": "0-byte corrupt file skipped",
+                    }
+                )
+                group_bad_channels.setdefault(g_key, []).append(f"{ch_name}(0B)")
+                continue
+
+            if validate_tiff_headers:
+                try:
+                    _inspect_tiff_shape_and_px(fp)
+                except Exception as exc:
+                    skipped_rows.append(
+                        {
+                            "group_id": g_stem,
+                            "path": str(fp),
+                            "channel": ch_name,
+                            "file_size": fsize,
+                            "reason": "corrupt_header",
+                            "details": str(exc),
+                        }
+                    )
+                    group_bad_channels.setdefault(g_key, []).append(f"{ch_name}(corrupt)")
+                    continue
+
+            groups.setdefault(g_key, {})[ch_name] = (fp, fsize)
+
+        # Build filename parser rule
+        rule: FilenameRule | None
+        if filename_rule is None:
+            rule = None
+        elif isinstance(filename_rule, FilenameRule):
+            rule = filename_rule
+        elif isinstance(filename_rule, str):
+            if filename_rule == "auto":
+                rule = FilenameRule(mode="auto", use_relative_path=True)
+            else:
+                rule = FilenameRule(
+                    mode="preset",
+                    preset_name=filename_rule,  # type: ignore[arg-type]
+                    use_relative_path=True,
+                )
+        elif isinstance(filename_rule, Mapping):
+            rule = FilenameRule.model_validate(filename_rule)
+        else:
+            raise TypeError(f"Unsupported filename_rule: {type(filename_rule).__name__}")
+
+        existing = self.fovs
+        seen_pairs: set[tuple[str, int]] = set()
+        next_fov_id = 0
+        if existing.height > 0:
+            for row in existing.select(["source_uri", "scene_index"]).iter_rows():
+                seen_pairs.add((str(row[0]), int(row[1])))
+            next_fov_id = int(existing["fov_id"].max()) + 1
+
+        # Filter complete groups and collect valid ordered candidates
+        valid_groups: list[tuple[tuple[Path, str], list[str], dict[str, tuple[Path, int]]]] = []
+        for g_key in sorted(all_group_keys, key=lambda kv: (str(kv[0]), kv[1])):
+            ch_map = groups.get(g_key, {})
+            missing = [c for c in req_set if c not in ch_map]
+            if missing or not ch_map:
+                bad_info = group_bad_channels.get(g_key, [])
+                detail = f"missing={','.join(missing)}"
+                if bad_info:
+                    detail += f"; bad_files={','.join(bad_info)}"
+                skipped_rows.append(
+                    {
+                        "group_id": g_key[1],
+                        "path": str(g_key[0] / g_key[1]),
+                        "channel": ",".join(missing),
+                        "file_size": 0,
+                        "reason": "missing_channel",
+                        "details": detail,
+                    }
+                )
+                continue
+            ordered_chs = [c for c in order_list if c in ch_map] + sorted(
+                c for c in ch_map if c not in order_list
+            )
+            valid_groups.append((g_key, ordered_chs, ch_map))
+
+        # Parse plate/well metadata in one vectorized call over primary channel paths
+        parsed_rows: list[dict[str, Any]] = []
+        if valid_groups and rule is not None:
+            parse_targets = [
+                str(ch_map[ordered_chs[0]][0]) for _, ordered_chs, ch_map in valid_groups
+            ]
+            parsed_df = parse_filename_metadata(parse_targets, rule=rule)
+            parsed_rows = parsed_df.to_dicts()
+        else:
+            parsed_rows = [{} for _ in valid_groups]
+
+        cached_shape: tuple[int, int, int] | None = None
+        new_rows: list[dict[str, Any]] = []
+        discovered_channels: list[str] = list(self.channels)
+
+        for (g_key, ordered_chs, ch_map), pmeta in zip(valid_groups, parsed_rows):
+            parent_dir, g_stem = g_key
+            primary_path, _ = ch_map[ordered_chs[0]]
+            primary_uri = self.encode_source_uri(primary_path)
+            pair = (primary_uri, 0)
+            if pair in seen_pairs:
+                continue
+
+            if cached_shape is None or not inspect_first_only:
+                try:
+                    h, w, n_frames, _ = _inspect_tiff_shape_and_px(primary_path)
+                    cached_shape = (h, w, n_frames)
+                except Exception as exc:
+                    skipped_rows.append(
+                        {
+                            "group_id": g_stem,
+                            "path": str(primary_path),
+                            "channel": ordered_chs[0],
+                            "file_size": ch_map[ordered_chs[0]][1],
+                            "reason": "corrupt_header",
+                            "details": str(exc),
+                        }
+                    )
+                    continue
+            else:
+                h, w, n_frames = cached_shape
+
+            seen_pairs.add(pair)
+            ch_uris = {ch: self.encode_source_uri(ch_map[ch][0]) for ch in ordered_chs}
+            total_size = sum(ch_map[ch][1] for ch in ordered_chs)
+            for ch in ordered_chs:
+                if ch not in discovered_channels:
+                    discovered_channels.append(ch)
+
+            resolved_plate_dir = plate_dir or pmeta.get("plate_dir")
+            if not resolved_plate_dir:
+                # Try ancestor '#N' folder, else immediate parent
+                for anc in primary_path.parents:
+                    if re.fullmatch(r"#\d+", anc.name):
+                        resolved_plate_dir = anc.name
+                        break
+                if not resolved_plate_dir:
+                    resolved_plate_dir = parent_dir.name
+
+            resolved_plate_id = (
+                plate_id
+                or pmeta.get("plate_id")
+                or pmeta.get("plate")
+                or resolved_plate_dir
+            )
+            well_val = pmeta.get("well") or pmeta.get("well_id")
+            well_row = pmeta.get("well_row") or (well_val[0] if isinstance(well_val, str) and len(well_val) >= 2 else None)
+            well_col = pmeta.get("well_col")
+            if well_col is None and isinstance(well_val, str) and well_val[1:].isdigit():
+                well_col = int(well_val[1:])
+
+            px = float(pixel_microns if pixel_microns is not None else self.pixel_microns)
+            row: dict[str, Any] = {
+                "fov_id": next_fov_id,
+                "source_uri": primary_uri,
+                "scene_index": 0,
+                "scene_name": g_stem,
+                "pixel_microns": px,
+                "time_interval_s": self.time_interval_s,
+                "n_frames": int(n_frames),
+                "height": int(h),
+                "width": int(w),
+                "batch_id": None if batch_id is None else str(batch_id),
+                "well": well_val,
+                "stage_x_um": None,
+                "stage_y_um": None,
+                "stage_z_um": None,
+                "file_size": int(total_size),
+                "include": True,
+                # Task C / multi-well plate & virtual channel fields
+                "plate_id": None if resolved_plate_id is None else str(resolved_plate_id),
+                "plate_dir": None if resolved_plate_dir is None else str(resolved_plate_dir),
+                "plate_format": str(pmeta.get("plate_format") or plate_format),
+                "scan_block": pmeta.get("scan_block"),
+                "local_well": pmeta.get("local_well"),
+                "well_id": well_val,
+                "well_row": well_row,
+                "well_col": None if well_col is None else int(well_col),
+                "site_id": pmeta.get("site_id"),
+                "fov_in_well": pmeta.get("fov_in_well"),
+                "channel_uris": json.dumps(ch_uris, ensure_ascii=False),
+                # CellSift FOV-level summary placeholders
+                "cellsift_mean_score": None,
+                "cellsift_high_frac": None,
+                "cellsift_pass_frac": None,
+                "cellsift_n_cells_raw": None,
+                "cellsift_n_cells_kept": None,
+                "qc_status": "pending",
+            }
+            if metadata_fn is not None:
+                extra = metadata_fn(g_stem, {ch: ch_map[ch][0] for ch in ordered_chs})
+                if extra:
+                    for k, v in extra.items():
+                        if k not in ("fov_id", "source_uri", "scene_index"):
+                            row[str(k)] = v
+            new_rows.append(row)
+            next_fov_id += 1
+
+        # Persist skipped_fovs.csv atomically
+        skipped_df = (
+            pl.DataFrame(skipped_rows, schema=skipped_schema)
+            if skipped_rows
+            else pl.DataFrame(schema=skipped_schema)
+        )
+        _atomic_write_csv(skipped_df, skip_out)
+
+        # Sync channels & roles in manifest / store
+        manifest_dirty = False
+        if discovered_channels != list(self.channels):
+            self._manifest["channels"] = discovered_channels
+            manifest_dirty = True
+        if channel_roles:
+            roles = dict(self._manifest.get("channel_roles", {}))
+            for ch, role in channel_roles.items():
+                if role not in CHANNEL_ROLES:
+                    raise ValueError(
+                        f"invalid channel role {role!r}; expected one of {CHANNEL_ROLES}"
+                    )
+                roles[str(ch)] = str(role)
+            self._manifest["channel_roles"] = roles
+            manifest_dirty = True
+        if manifest_dirty:
+            self._save_manifest()
+
+        if new_rows:
+            # Explicit typed overrides for nullable float/int placeholder columns
+            new_df = pl.from_dicts(
+                new_rows,
+                schema_overrides={
+                    "plate_id": pl.Utf8,
+                    "plate_dir": pl.Utf8,
+                    "plate_format": pl.Utf8,
+                    "scan_block": pl.Utf8,
+                    "local_well": pl.Utf8,
+                    "well_id": pl.Utf8,
+                    "well_row": pl.Utf8,
+                    "well_col": pl.Int32,
+                    "site_id": pl.Int32,
+                    "fov_in_well": pl.Int32,
+                    "channel_uris": pl.Utf8,
+                    "cellsift_mean_score": pl.Float32,
+                    "cellsift_high_frac": pl.Float32,
+                    "cellsift_pass_frac": pl.Float32,
+                    "cellsift_n_cells_raw": pl.Int32,
+                    "cellsift_n_cells_kept": pl.Int32,
+                    "qc_status": pl.Utf8,
+                },
+                infer_schema_length=len(new_rows),
+            )
+            if existing.height > 0:
+                merged = pl.concat([existing, new_df], how="diagonal_relaxed")
+            else:
+                merged = new_df
+            _tables.write_fovs(merged, self.fovs_path)
+
+        return self.fovs, skipped_df
+
+    def update_fov_metrics(
+        self,
+        updates: pl.DataFrame | Sequence[Mapping[str, Any]],
+    ) -> pl.DataFrame:
+        """Atomically merge per-``fov_id`` QC / summary metrics into ``tables/fovs.parquet``."""
+        self._ensure_writable()
+        if isinstance(updates, pl.DataFrame):
+            upd_df = updates
+        else:
+            rows = list(updates)
+            if not rows:
+                return self.fovs
+            upd_df = pl.from_dicts(rows, infer_schema_length=len(rows))
+        if upd_df.height == 0:
+            return self.fovs
+        if "fov_id" not in upd_df.columns:
+            raise ValueError("update_fov_metrics requires a 'fov_id' column")
+
+        current = self.fovs
+        if current.height == 0:
+            return current
+
+        upd_df = upd_df.with_columns(pl.col("fov_id").cast(current.schema["fov_id"]))
+        # Keep last update if duplicate fov_id entries exist
+        upd_df = upd_df.unique(subset=["fov_id"], keep="last")
+        metric_cols = [c for c in upd_df.columns if c != "fov_id"]
+        if not metric_cols:
+            return current
+
+        rename_map = {c: f"__upd_{c}" for c in metric_cols}
+        joined = current.join(upd_df.rename(rename_map), on="fov_id", how="left")
+        exprs = []
+        drop_tmp = []
+        for c in metric_cols:
+            tmp_c = f"__upd_{c}"
+            drop_tmp.append(tmp_c)
+            if c in current.columns:
+                cur_dt = current.schema[c]
+                upd_dt = upd_df.schema[c]
+                if cur_dt == pl.Null:
+                    exprs.append(pl.col(tmp_c).alias(c))
+                elif upd_dt == pl.Null:
+                    exprs.append(pl.col(c))
+                else:
+                    exprs.append(
+                        pl.coalesce([pl.col(tmp_c).cast(cur_dt), pl.col(c)]).alias(c)
+                    )
+            else:
+                exprs.append(pl.col(tmp_c).alias(c))
+
+        updated = joined.with_columns(exprs).drop(drop_tmp)
+        _tables.write_fovs(updated, self.fovs_path)
+        return self.fovs
+
+    def fovs_in_well(
+        self,
+        plate_id: str | None,
+        well_id: str,
+    ) -> pl.DataFrame:
+        """Return all registered FOV rows belonging to ``(plate_id, well_id)`` (Task C API)."""
+        from momia3.analytics.plate_map import normalize_well_id
+
+        df = self.fovs
+        if df.height == 0:
+            return df
+        norm_w = normalize_well_id(well_id) or str(well_id).strip().upper()
+
+        well_col_name = "well_id" if "well_id" in df.columns else "well"
+        if well_col_name not in df.columns:
+            return df.head(0)
+
+        cond = pl.col(well_col_name).cast(pl.Utf8).str.to_uppercase() == norm_w
+        if well_col_name == "well_id" and "well" in df.columns:
+            cond = cond | (pl.col("well").cast(pl.Utf8).str.to_uppercase() == norm_w)
+
+        if plate_id is not None:
+            pid = str(plate_id)
+            p_cond = None
+            for col_name in ("plate_id", "plate_dir", "plate"):
+                if col_name in df.columns:
+                    c = pl.col(col_name).cast(pl.Utf8) == pid
+                    p_cond = c if p_cond is None else (p_cond | c)
+            if p_cond is not None:
+                cond = cond & p_cond
+
+        out = df.filter(cond)
+        sort_cols = [c for c in ("fov_in_well", "site_id", "fov_id") if c in out.columns]
+        if sort_cols:
+            out = out.sort(sort_cols)
+        return out
+
+    def well_summary(self, plate_id: str | None = None) -> pl.DataFrame:
+        """Aggregate FOV-level QC and CellSift metrics per well for plate-viewer rendering (Task C API)."""
+        from momia3.analytics.plate_map import normalize_well_id
+
+        empty_schema = {
+            "plate_id": pl.Utf8,
+            "well_id": pl.Utf8,
+            "well_row": pl.Utf8,
+            "well_col": pl.Int32,
+            "n_fovs": pl.Int32,
+            "n_fovs_done": pl.Int32,
+            "n_fovs_failed": pl.Int32,
+            "n_fovs_pending": pl.Int32,
+            "cellsift_mean_score": pl.Float32,
+            "cellsift_high_frac": pl.Float32,
+            "cellsift_pass_frac": pl.Float32,
+            "cellsift_n_cells_raw": pl.Int64,
+            "cellsift_n_cells_kept": pl.Int64,
+            "cell_keep_frac": pl.Float32,
+            "qc_status": pl.Utf8,
+            "qc_tier": pl.Utf8,
+        }
+        df = self.fovs
+        if df.height == 0:
+            return pl.DataFrame(schema=empty_schema)
+
+        if plate_id is not None:
+            pid = str(plate_id)
+            p_cond = None
+            for col_name in ("plate_id", "plate_dir", "plate"):
+                if col_name in df.columns:
+                    c = pl.col(col_name).cast(pl.Utf8) == pid
+                    p_cond = c if p_cond is None else (p_cond | c)
+            if p_cond is not None:
+                df = df.filter(p_cond)
+        if df.height == 0:
+            return pl.DataFrame(schema=empty_schema)
+
+        # Normalize grouping columns cleanly
+        rows_norm: list[dict[str, Any]] = []
+        for rec in df.iter_rows(named=True):
+            raw_w = rec.get("well_id") or rec.get("well")
+            w_id = normalize_well_id(raw_w) if raw_w is not None else None
+            if w_id is None:
+                continue
+            p_id = rec.get("plate_id") or rec.get("plate_dir") or rec.get("plate") or ""
+            w_row = rec.get("well_row") or w_id[0]
+            w_col = rec.get("well_col")
+            if w_col is None and w_id[1:].isdigit():
+                w_col = int(w_id[1:])
+            rows_norm.append(
+                {
+                    "plate_id": str(p_id),
+                    "well_id": w_id,
+                    "well_row": str(w_row),
+                    "well_col": int(w_col) if w_col is not None else 0,
+                    "qc_status": str(rec.get("qc_status") or "pending").lower(),
+                    "cellsift_mean_score": rec.get("cellsift_mean_score"),
+                    "cellsift_high_frac": rec.get("cellsift_high_frac"),
+                    "cellsift_pass_frac": rec.get("cellsift_pass_frac"),
+                    "cellsift_n_cells_raw": rec.get("cellsift_n_cells_raw"),
+                    "cellsift_n_cells_kept": rec.get("cellsift_n_cells_kept"),
+                }
+            )
+
+        if not rows_norm:
+            return pl.DataFrame(schema=empty_schema)
+
+        grouped: dict[tuple[str, str, str, int], list[dict[str, Any]]] = {}
+        for r in rows_norm:
+            key = (r["plate_id"], r["well_id"], r["well_row"], r["well_col"])
+            grouped.setdefault(key, []).append(r)
+
+        out_rows: list[dict[str, Any]] = []
+        for (pid, wid, wrow, wcol), items in sorted(
+            grouped.items(), key=lambda kv: (kv[0][0], kv[0][2], kv[0][3])
+        ):
+            n_fovs = len(items)
+            n_done = sum(1 for x in items if x["qc_status"] == "done")
+            n_failed = sum(1 for x in items if x["qc_status"] == "failed")
+            n_pending = n_fovs - n_done - n_failed
+
+            scores = [float(x["cellsift_mean_score"]) for x in items if x["cellsift_mean_score"] is not None and np.isfinite(float(x["cellsift_mean_score"]))]
+            highs = [float(x["cellsift_high_frac"]) for x in items if x["cellsift_high_frac"] is not None and np.isfinite(float(x["cellsift_high_frac"]))]
+            passes = [float(x["cellsift_pass_frac"]) for x in items if x["cellsift_pass_frac"] is not None and np.isfinite(float(x["cellsift_pass_frac"]))]
+            raws = [int(x["cellsift_n_cells_raw"]) for x in items if x["cellsift_n_cells_raw"] is not None]
+            kepts = [int(x["cellsift_n_cells_kept"]) for x in items if x["cellsift_n_cells_kept"] is not None]
+
+            mean_sc = float(np.mean(scores)) if scores else None
+            mean_hi = float(np.mean(highs)) if highs else None
+            mean_pa = float(np.mean(passes)) if passes else None
+            tot_raw = int(sum(raws)) if raws else None
+            tot_kept = int(sum(kepts)) if kepts else None
+            keep_frac = (
+                float(tot_kept / tot_raw)
+                if (tot_raw is not None and tot_kept is not None and tot_raw > 0)
+                else None
+            )
+
+            if n_done == n_fovs:
+                w_status = "done"
+            elif n_failed == n_fovs:
+                w_status = "failed"
+            elif n_pending == n_fovs:
+                w_status = "pending"
+            else:
+                w_status = "partial"
+
+            if mean_sc is None:
+                tier = "UNKNOWN"
+            elif mean_sc < 0.30:
+                tier = "HIGH"
+            elif mean_sc < 0.60:
+                tier = "MID"
+            else:
+                tier = "LOW"
+
+            out_rows.append(
+                {
+                    "plate_id": pid,
+                    "well_id": wid,
+                    "well_row": wrow,
+                    "well_col": wcol,
+                    "n_fovs": n_fovs,
+                    "n_fovs_done": n_done,
+                    "n_fovs_failed": n_failed,
+                    "n_fovs_pending": n_pending,
+                    "cellsift_mean_score": mean_sc,
+                    "cellsift_high_frac": mean_hi,
+                    "cellsift_pass_frac": mean_pa,
+                    "cellsift_n_cells_raw": tot_raw,
+                    "cellsift_n_cells_kept": tot_kept,
+                    "cell_keep_frac": keep_frac,
+                    "qc_status": w_status,
+                    "qc_tier": tier,
+                }
+            )
+
+        return pl.DataFrame(out_rows, schema=empty_schema)
+
     def attach_metadata(
         self,
         metadata: pl.DataFrame | str | Path,
@@ -800,33 +1473,48 @@ class Project:
         return self.fovs, report
 
     def verify_raw_sources(self) -> dict[str, Any]:
-        """Verify that every registered FOV's raw source exists and matches file size."""
+        """Verify that every registered FOV's raw source(s) exist and match file size."""
         df = self.fovs
         missing: list[dict[str, Any]] = []
         size_mismatch: list[dict[str, Any]] = []
         ok = 0
-        for row in df.select(["fov_id", "source_uri", "file_size"]).iter_rows(named=True):
-            try:
-                resolved = self.resolve_source_uri(row["source_uri"])
-            except ProjectError as exc:
-                missing.append({"fov_id": int(row["fov_id"]), "uri": row["source_uri"], "error": str(exc)})
-                continue
-            if not resolved.exists():
-                missing.append({"fov_id": int(row["fov_id"]), "uri": row["source_uri"], "path": str(resolved)})
+        cols = ["fov_id", "source_uri", "file_size"]
+        if "channel_uris" in df.columns:
+            cols.append("channel_uris")
+        for row in df.select(cols).iter_rows(named=True):
+            ch_uris = _parse_channel_uris(row.get("channel_uris"))
+            uris_to_check = list(ch_uris.values()) if ch_uris else [row["source_uri"]]
+            row_missing = False
+            actual_total = 0
+            all_files = True
+            for uri in uris_to_check:
+                try:
+                    resolved = self.resolve_source_uri(uri)
+                except ProjectError as exc:
+                    missing.append({"fov_id": int(row["fov_id"]), "uri": uri, "error": str(exc)})
+                    row_missing = True
+                    break
+                if not resolved.exists():
+                    missing.append({"fov_id": int(row["fov_id"]), "uri": uri, "path": str(resolved)})
+                    row_missing = True
+                    break
+                if resolved.is_file():
+                    actual_total += int(resolved.stat().st_size)
+                else:
+                    all_files = False
+            if row_missing:
                 continue
             expected_size = row["file_size"]
-            if expected_size is not None and resolved.is_file():
-                actual_size = resolved.stat().st_size
-                if int(actual_size) != int(expected_size):
-                    size_mismatch.append(
-                        {
-                            "fov_id": int(row["fov_id"]),
-                            "uri": row["source_uri"],
-                            "expected": int(expected_size),
-                            "actual": int(actual_size),
-                        }
-                    )
-                    continue
+            if expected_size is not None and all_files and int(actual_total) != int(expected_size):
+                size_mismatch.append(
+                    {
+                        "fov_id": int(row["fov_id"]),
+                        "uri": row["source_uri"],
+                        "expected": int(expected_size),
+                        "actual": int(actual_total),
+                    }
+                )
+                continue
             ok += 1
         return {
             "total": int(df.height),
@@ -845,10 +1533,133 @@ class Project:
         return df.row(0, named=True)
 
     def open_raw_fov(self, fov_id: int) -> _io.LoadedImage:
-        """Lazily open the untouched raw image container for ``fov_id``."""
+        """Lazily open the untouched raw image container (or virtual multi-file FOV) for ``fov_id``."""
         row = self._fov_row(fov_id)
-        path = self.resolve_source_uri(row["source_uri"])
-        return _io.open_image(path, scene=int(row["scene_index"]))
+        return self._open_raw_fov_row(row)
+
+    def _open_raw_fov_row(self, row: Mapping[str, Any]) -> _io.LoadedImage:
+        scene_idx = int(row.get("scene_index", 0) or 0)
+        ch_uris = _parse_channel_uris(row.get("channel_uris"))
+        if ch_uris:
+            channels: list[_io.ChannelData] = []
+            keepalives: list[Any] = []
+            primary_path: Path | None = None
+            sample_axes: Any = ("Y", "X")
+            for idx, (ch_name, uri) in enumerate(ch_uris.items()):
+                ch_path = self.resolve_source_uri(uri)
+                if primary_path is None:
+                    primary_path = ch_path
+                sub = _io.open_image(ch_path, scene=scene_idx)
+                if sub.keepalive is not None:
+                    keepalives.append(sub.keepalive)
+                if not sub.channels:
+                    raise ProjectError(f"channel {ch_name!r} at {ch_path} contains no image planes")
+                ch_data = sub.channels[0]
+                if idx == 0:
+                    sample_axes = sub.axes
+                lut = _io.DEFAULT_LUTS[idx % len(_io.DEFAULT_LUTS)]
+                channels.append(
+                    _io.ChannelData(
+                        data=ch_data.data,
+                        name=str(ch_name),
+                        lut=ch_data.lut or lut,
+                        contrast_limits=ch_data.contrast_limits,
+                    )
+                )
+            axes_str = _axes_str(sample_axes)
+            if "C" not in axes_str:
+                axes_str = "C" + axes_str
+            return _io.LoadedImage(
+                path=primary_path or self.resolve_source_uri(str(row["source_uri"])),
+                axes=axes_str,
+                channels=channels,
+                source="virtual_multichannel",
+                keepalive=keepalives,
+                metadata={"channel_uris": ch_uris, "scene_name": row.get("scene_name")},
+                pixel_microns=(
+                    float(row["pixel_microns"]) if row.get("pixel_microns") is not None else self.pixel_microns
+                ),
+                time_interval_s=(
+                    float(row["time_interval_s"]) if row.get("time_interval_s") is not None else self.time_interval_s
+                ),
+                scenes=(str(row.get("scene_name") or f"fov_{row.get('fov_id', 0)}"),),
+                scene_index=0,
+                backend="native",
+            )
+        path = self.resolve_source_uri(str(row["source_uri"]))
+        return _io.open_image(path, scene=scene_idx)
+
+    def read_fov_frame_dict(
+        self,
+        fov_id: int,
+        *,
+        row: Mapping[str, Any] | None = None,
+        t: int = 0,
+        apply_basic: bool = False,
+        apply_drift: bool = False,
+        apply_picasso: bool = False,
+    ) -> tuple[dict[str, np.ndarray], int]:
+        """Materialize all 2D channel planes for ``(fov_id, t)`` and immediately close file handles.
+
+        Optimized fast path for multi-file 2D TIFF FOVs (avoids Zarr-wrapper overhead
+        and guarantees zero leaked OS file descriptors during large batch runs).
+        Returns ``(sources_dict, n_frames)``.
+        """
+        r = row if row is not None else self._fov_row(fov_id)
+        ch_uris = _parse_channel_uris(r.get("channel_uris"))
+        scene_idx = int(r.get("scene_index", 0) or 0)
+        n_frames_meta = int(r.get("n_frames", 1) or 1)
+
+        if (
+            ch_uris
+            and not (apply_basic or apply_drift or apply_picasso)
+            and n_frames_meta <= 1
+            and int(t) == 0
+        ):
+            import tifffile
+
+            sources: dict[str, np.ndarray] = {}
+            all_tiff = True
+            paths_resolved: list[tuple[str, Path]] = []
+            for ch_name, uri in ch_uris.items():
+                p = self.resolve_source_uri(uri)
+                if not p.name.lower().endswith((".tif", ".tiff")):
+                    all_tiff = False
+                    break
+                paths_resolved.append((ch_name, p))
+            if all_tiff:
+                for ch_name, p in paths_resolved:
+                    with tifffile.TiffFile(str(p)) as tf:
+                        ser = tf.series[scene_idx]
+                        arr = ser.asarray()
+                        ser_axes = ser.axes or ""
+                    if arr.ndim > 2:
+                        arr = _extract_2d_frame(arr, ser_axes, t=0)
+                    sources[ch_name] = np.asarray(arr)
+                return sources, 1
+
+        loaded = self._open_raw_fov_row(r)
+        try:
+            if not loaded.channels:
+                return {}, 0
+            n_frames = _infer_frame_count(loaded.channels[0].data, loaded.axes)
+            sources = {}
+            if apply_basic or apply_drift or apply_picasso:
+                for ch in loaded.channels:
+                    sources[ch.name] = self.get_calibrated_frame(
+                        int(fov_id),
+                        ch.name,
+                        t=t,
+                        apply_basic=apply_basic,
+                        apply_drift=apply_drift,
+                        apply_picasso=apply_picasso,
+                    )
+            else:
+                for ch in loaded.channels:
+                    sources[ch.name] = _extract_2d_frame(ch.data, loaded.axes, t=t)
+            return sources, int(n_frames)
+        finally:
+            _close_keepalive(loaded.keepalive)
 
     def _resolve_channel_index(
         self, loaded: _io.LoadedImage, channel: str | int

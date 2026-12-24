@@ -58,7 +58,31 @@ def robust_normalize(
     upper_percentile: float = 99.5,
 ) -> np.ndarray:
     """Percentile-clip and linearly stretch a 2D channel array into ``uint8 [0, 255]``."""
-    img_float = np.asarray(img, dtype=np.float64)
+    arr = np.asarray(img)
+    if arr.size == 0:
+        return np.zeros(arr.shape, dtype=np.uint8)
+    # Bit-exact fast path for uint8/uint16 microscopy frames via histogram + float64 LUT
+    if arr.dtype == np.uint16 or arr.dtype == np.uint8:
+        max_v = 65536 if arr.dtype == np.uint16 else 256
+        hist = np.bincount(arr.ravel(), minlength=max_v)
+        cdf = np.cumsum(hist)
+        n = int(cdf[-1])
+        qs: list[float] = []
+        for q in (lower_percentile, upper_percentile):
+            pos = (float(q) / 100.0) * (n - 1)
+            i0 = int(np.floor(pos))
+            i1 = int(np.ceil(pos))
+            v0 = int(np.searchsorted(cdf, i0 + 1))
+            v1 = int(np.searchsorted(cdf, i1 + 1))
+            qs.append(v0 + (pos - i0) * (v1 - v0))
+        p_low, p_high = qs[0], qs[1]
+        if p_high - p_low < 1e-6:
+            return np.zeros(arr.shape, dtype=np.uint8)
+        x = np.arange(max_v, dtype=np.float64)
+        lut = ((np.clip(x, p_low, p_high) - p_low) / (p_high - p_low) * 255.0).astype(np.uint8)
+        return lut[arr]
+
+    img_float = np.asarray(arr, dtype=np.float64)
     p_low, p_high = np.percentile(img_float, (lower_percentile, upper_percentile))
     if p_high - p_low < 1e-6:
         return np.zeros(img_float.shape, dtype=np.uint8)
@@ -87,11 +111,15 @@ def add_edge_channel(rgb_image: np.ndarray) -> np.ndarray:
     ``np.uint8(np.absolute(laplacian))`` pixel-for-pixel.
     """
     rgb = np.asarray(rgb_image, dtype=np.uint8)
-    gray = rgb_to_gray_u8(rgb).astype(np.float64)
-    laplacian = ndimage.convolve(gray, _LAPLACIAN_KERNEL, mode="mirror")
-    # Preserve exact CellSift v5 uint8 cast semantics used during model training
-    laplacian_8u = np.uint8(np.abs(laplacian))
-    return np.dstack((rgb, laplacian_8u)).astype(np.uint8, copy=False)
+    gray = rgb_to_gray_u8(rgb).astype(np.int32)
+    # numpy mode='reflect' matches scipy.ndimage mode='mirror' / cv2 BORDER_REFLECT_101
+    pad = np.pad(gray, 1, mode="reflect")
+    lap = pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:] - (gray << 2)
+    laplacian_8u = np.abs(lap).astype(np.uint8)
+    out = np.empty((rgb.shape[0], rgb.shape[1], 4), dtype=np.uint8)
+    out[..., :3] = rgb
+    out[..., 3] = laplacian_8u
+    return out
 
 
 def _otsu_threshold_u8(img_u8: np.ndarray) -> int:
