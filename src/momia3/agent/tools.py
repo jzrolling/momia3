@@ -488,133 +488,12 @@ def _tool_inspect_node(controller: AgentController, params: InspectNodeParams) -
     return ToolOutcome(ok=True, data=l0, attachments=attachments)
 
 
-# Bilingual (English + Chinese) domain synonym map so models searching by
-# generic CV terms or Chinese microbiology terms reliably discover specialized
-# momia3 operators (e.g. "skeleton"/"中轴" -> midline.extract_midlines).
-_DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "centerline": ("midline", "extract_midlines"),
-    "skeleton": ("midline", "extract_midlines", "skeletonize"),
-    "skeletonize": ("midline", "extract_midlines"),
-    "axis": ("midline", "extract_midlines", "rod"),
-    "length": ("midline", "extract_midlines", "length_binned"),
-    "width": ("midline", "extract_midlines"),
-    "pole": ("midline", "assign_pole_age"),
-    "中轴": ("midline", "extract_midlines"),
-    "中线": ("midline", "extract_midlines"),
-    "骨架": ("midline", "extract_midlines", "skeletonize"),
-    "长度": ("midline", "extract_midlines", "length_binned"),
-    "宽度": ("midline", "extract_midlines"),
-    "contour": ("outline", "extract_outlines", "curvature"),
-    "boundary": ("outline", "find_boundaries", "extract_outlines"),
-    "轮廓": ("outline", "extract_outlines"),
-    "边界": ("outline", "find_boundaries"),
-    "clump": ("declump", "watershed"),
-    "touching": ("declump", "watershed"),
-    "split": ("declump", "watershed"),
-    "粘连": ("declump", "watershed"),
-    "拆分": ("declump", "watershed"),
-    "spot": ("puncta", "find_puncta", "spot_vs_donut"),
-    "spots": ("puncta", "find_puncta", "spot_vs_donut"),
-    "foci": ("puncta", "find_puncta", "spot_vs_donut"),
-    "blob": ("find_puncta", "blob_log", "blob_dog"),
-    "fish": ("spot_vs_donut", "decode_barcodes", "find_puncta"),
-    "donut": ("spot_vs_donut",),
-    "photometry": ("spot_vs_donut", "intensity_stats"),
-    "斑点": ("find_puncta", "spot_vs_donut"),
-    "荧光点": ("find_puncta", "spot_vs_donut"),
-    "测光": ("spot_vs_donut", "intensity_stats"),
-    "inshade": ("curvature_shape_space", "curvature_shape_descriptors"),
-    "shape": ("curvature_shape_space", "efd_shape_space", "outline"),
-    "曲率": ("curvature_shape_space", "curvature_shape_descriptors", "curvature_propagation"),
-    "形状": ("curvature_shape_space", "efd_shape_space"),
-    "intrinsic": ("intrinsic_fields", "w4_repaired", "geometry"),
-    "geodesic": ("mask_position_fields", "intrinsic_fields", "geoecc_sqrt2", "w4_repaired"),
-    "eccentricity": ("mask_position_fields", "geoecc_sqrt2"),
-    "geoecc": ("mask_position_fields", "geoecc_sqrt2"),
-    "reldepth": ("mask_position_fields",),
-    "fill": ("mask_position_fields",),
-    "midarc": ("mask_position_fields", "canonical_coordinates"),
-    "canonical": ("canonical_coordinates", "mask_position_fields"),
-    "divergence": ("intrinsic_fields",),
-    "w4": ("intrinsic_fields",),
-    "w1": ("intrinsic_fields",),
-    "内禀": ("intrinsic_fields", "geometry"),
-    "内禀几何": ("intrinsic_fields", "mask_position_fields"),
-    "几何场": ("intrinsic_fields", "mask_position_fields"),
-    "测地": ("mask_position_fields", "intrinsic_fields", "geoecc_sqrt2"),
-    "偏心率": ("mask_position_fields", "geoecc_sqrt2"),
-    "相对深度": ("mask_position_fields",),
-    "填充率": ("mask_position_fields",),
-    "曲率传播": ("curvature_propagation", "intrinsic_fields"),
-    "规范坐标": ("canonical_coordinates", "mask_position_fields"),
-    "弧长中点": ("canonical_coordinates", "mask_position_fields"),
-    "几何特征": ("extract_geometry_table", "intrinsic_fields", "mask_position_fields"),
-    "deconv": ("deconvolve", "richardson_lucy", "deconwolf"),
-    "deconvolution": ("deconvolve",),
-    "psf": ("deconvolve",),
-    "反卷积": ("deconvolve",),
-    "去卷积": ("deconvolve",),
-    "flatfield": ("apply_basic", "vignetting_correct", "background"),
-    "平场": ("apply_basic", "vignetting_correct"),
-    "去背景": ("background_correct", "rolling_ball_background_fft", "wavelet_background"),
-    "背景": ("background_correct", "rolling_ball_background_fft"),
-    "unmix": ("picasso",),
-    "bleedthrough": ("picasso",),
-    "解混": ("picasso",),
-    "串色": ("picasso",),
-    "drift": ("drift_corr_global", "drift_correct"),
-    "align": ("drift_corr_global", "drift_correct"),
-    "漂移": ("drift_corr_global", "drift_correct"),
-    "配准": ("drift_corr_global", "drift_correct"),
-    "binarize": ("threshold_segment",),
-    "阈值": ("threshold_segment",),
-    "二值化": ("threshold_segment",),
-    "分割": ("threshold_segment", "ai_segment", "omnipose", "declump"),
-    "去噪": ("denoise", "gaussian_blur", "median_filter"),
-    "滤波": ("denoise", "gaussian_blur", "ridge_filter", "edge_filter"),
-    "反色": ("invert_intensity", "invert_mask"),
-    "连通域": ("mask_to_labels",),
-    "掩膜": ("labels_to_mask", "mask_to_labels", "binary_morphology"),
-    "质控": ("image_qc", "mask_qc"),
-    "清晰度": ("image_qc",),
-    "离焦": ("image_qc",),
-    "模型": ("ai_segment", "omnipose_frame"),
-    "降维": ("embed_pca_umap",),
-    "聚类": ("embed_pca_umap",),
-}
-
-
-def _expand_query_terms(query: str) -> tuple[list[str], list[str]]:
-    """Split a query into direct tokens and expanded domain synonym tokens."""
-    import re
-
-    q = query.strip().lower()
-    if not q:
-        return [], []
-    # Split on whitespace/punctuation while preserving CJK phrases and ASCII words
-    raw_tokens = [t for t in re.split(r"[\s,;/|+]+", q) if t]
-    direct: list[str] = []
-    expanded: list[str] = []
-    for tok in raw_tokens:
-        direct.append(tok)
-        if tok in _DOMAIN_SYNONYMS:
-            expanded.extend(_DOMAIN_SYNONYMS[tok])
-        # Also match CJK substrings inside longer Chinese queries (e.g. "提取细胞中轴")
-        for key, syns in _DOMAIN_SYNONYMS.items():
-            if not key.isascii() and key in tok and key != tok:
-                expanded.extend(syns)
-    # Deduplicate preserving order
-    direct = list(dict.fromkeys(direct))
-    expanded = [t for t in dict.fromkeys(expanded) if t not in direct]
-    return direct, expanded
-
-
 class SearchOpsParams(BaseModel):
     """Parameters for ``search_ops``."""
 
     query: str = Field(
         "",
-        description="English or Chinese keywords matching op name, subgroup, synonyms, or description",
+        description="English/Chinese keywords, synonyms, or scenarios (e.g. FISH, BCP, GEMATRIA, 中轴, declump)",
     )
     category: str = Field("", description="Optional category filter (enhance, segment, geometry, measure, characterize)")
     tier: Literal["all", "core", "advanced"] = Field(
@@ -626,67 +505,33 @@ class SearchOpsParams(BaseModel):
 @register_tool(
     "search_ops",
     toolset="image_dag",
-    description="Search registered DAG operators by English/Chinese keywords, domain synonyms, category, or tier (L1 lookup).",
+    description="Search registered DAG operators by English/Chinese keywords, scenarios (FISH, BCP, GEMATRIA, QC), synonyms, category, or tier (L1 lookup).",
     params_model=SearchOpsParams,
 )
 def _tool_search_ops(controller: AgentController, params: SearchOpsParams) -> ToolOutcome:
+    from momia3.pipeline.op_search import search_dag_catalog
+
     catalog = controller.get_catalog()
-    direct_tokens, syn_tokens = _expand_query_terms(params.query)
-    cat = params.category.strip().lower()
-
-    scored: list[tuple[float, int, str, Any]] = []
-    for desc in catalog.values():
-        if not desc.available:
-            continue
-        if params.tier != "all" and desc.tier != params.tier:
-            continue
-        if cat and str(desc.category).lower() != cat:
-            continue
-
-        op_low = desc.op.lower()
-        short_low = desc.short_name.lower()
-        hay = f"{op_low} {short_low} {desc.group} {desc.subgroup} {desc.origin} {desc.tier} {desc.description}".lower()
-
-        if direct_tokens or syn_tokens:
-            score = 0.0
-            for tok in direct_tokens:
-                if tok == op_low or tok == short_low:
-                    score += 8.0
-                elif tok in op_low or tok in short_low:
-                    score += 5.0
-                elif tok in hay:
-                    score += 3.0
-            for syn in syn_tokens:
-                if syn in op_low or syn in short_low:
-                    score += 4.5
-                elif syn in hay:
-                    score += 2.0
-            if score <= 0.0:
-                continue
-            # Prefer specialized core & momia3 ops over generic approximations
-            if desc.tier == "core":
-                score += 1.5
-            if "momia3" in desc.origin.lower():
-                score += 0.5
-        else:
-            score = 1.5 if desc.tier == "core" else 0.0
-
-        scored.append((score, 0 if desc.tier == "core" else 1, desc.op, desc))
-
-    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-    matches: list[dict[str, Any]] = []
-    for _score, _t, _op, desc in scored[: params.limit]:
-        matches.append(
-            {
-                "op": desc.op,
-                "category": desc.category,
-                "tier": desc.tier,
-                "inputs": [f"{p.name}:{p.kind}{'' if p.required else '?'}" for p in desc.inputs],
-                "outputs": [f"{p.name}:{p.kind}" for p in desc.outputs],
-                "description": desc.description[:120],
-                "params": compact_param_hints(desc.params_model, desc.default_params),
-            }
-        )
+    ranked = search_dag_catalog(
+        catalog,
+        params.query,
+        category=params.category,
+        tier=params.tier,
+        include_unavailable=False,
+        limit=params.limit,
+    )
+    matches: list[dict[str, Any]] = [
+        {
+            "op": desc.op,
+            "category": desc.category,
+            "tier": desc.tier,
+            "inputs": [f"{p.name}:{p.kind}{'' if p.required else '?'}" for p in desc.inputs],
+            "outputs": [f"{p.name}:{p.kind}" for p in desc.outputs],
+            "description": desc.description[:120],
+            "params": compact_param_hints(desc.params_model, desc.default_params),
+        }
+        for desc in ranked
+    ]
     return ToolOutcome(
         ok=True,
         data={"count": len(matches), "ops": matches},

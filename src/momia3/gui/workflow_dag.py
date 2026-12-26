@@ -504,7 +504,7 @@ class OperatorSearchDialog(QDialog):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(self.tokens.space(0.6))
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search all core + advanced operators (deconvolve, tv, otsu, cv2, skimage)…")
+        self.search.setPlaceholderText("Search ops or scenarios (FISH, BCP, GEMATRIA, 中轴, deconvolve, skimage)…")
         self.search.textChanged.connect(self._on_search_changed)
         top_bar.addWidget(self.search, 1)
 
@@ -636,20 +636,30 @@ class OperatorSearchDialog(QDialog):
                 break
 
     def _populate_tree(self) -> None:
-        q = self.search.text().strip().lower()
+        from momia3.pipeline.op_search import search_dag_catalog
+
+        q = self.search.text().strip()
         grp_filter = self._selected_group()
         self.tree_widget.clear()
 
         subgroups: dict[tuple[str, str], list[DagOpDescriptor]] = {}
-        for desc in self.catalog.values():
-            if not self._visible_in_browse(desc, q):
-                continue
-            if grp_filter != "__all__" and desc.group != grp_filter:
-                continue
-            hay = f"{desc.op} {desc.short_name} {desc.group} {desc.subgroup} {desc.origin} {desc.tier} {desc.description}".lower()
-            if q and q not in hay:
-                continue
-            subgroups.setdefault((desc.group, desc.subgroup), []).append(desc)
+        if q:
+            candidates = search_dag_catalog(
+                self.catalog,
+                q,
+                include_unavailable=True,
+            )
+            for desc in candidates:
+                if grp_filter != "__all__" and desc.group != grp_filter:
+                    continue
+                subgroups.setdefault((desc.group, desc.subgroup), []).append(desc)
+        else:
+            for desc in self.catalog.values():
+                if not self._visible_in_browse(desc, ""):
+                    continue
+                if grp_filter != "__all__" and desc.group != grp_filter:
+                    continue
+                subgroups.setdefault((desc.group, desc.subgroup), []).append(desc)
 
         first_leaf: QTreeWidgetItem | None = None
         for (grp, subgrp), ops in subgroups.items():

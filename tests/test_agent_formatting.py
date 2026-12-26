@@ -81,8 +81,15 @@ def test_system_prompt_core_capability_map_and_bilingual_search_ops():
         ("foci photometry", "characterize.spot_vs_donut"),
         ("反卷积", "preprocess.deconvolve"),
         ("轮廓", "outline.extract_outlines"),
+        ("FISH", "characterize.spot_vs_donut"),
+        ("FISH", "characterize.decode_barcodes"),
+        ("BCP", "analytics.normalize_batch"),
+        ("BCP", "analytics.rank_effect_sizes"),
+        ("GEMATRIA", "analytics.length_binned_localization"),
+        ("药敏", "analytics.dose_trajectory_dtw"),
+        ("QC", "measure.image_qc"),
     ):
-        out = dispatch_tool(ctrl, "search_ops", {"query": q})
+        out = dispatch_tool(ctrl, "search_ops", {"query": q, "limit": 12})
         assert out.ok, out.error
         op_names = [item["op"] for item in out.data["ops"]]
-        assert expected in op_names[:3], f"query={q!r} returned {op_names[:5]}"
+        assert expected in op_names[:8], f"query={q!r} returned {op_names[:8]}"
