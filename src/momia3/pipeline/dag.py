@@ -229,6 +229,10 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "segment.compute_dist": ("Segmentation & Geometry", "Distance & Instance Splitting", "scipy"),
     "outline.extract_outlines": ("Segmentation & Geometry", "Outlines & Midlines", "momia3"),
     "midline.extract_midlines": ("Segmentation & Geometry", "Outlines & Midlines", "momia3"),
+    "geometry.intrinsic_fields": ("Segmentation & Geometry", "Intrinsic Geometry Fields", "momia3"),
+    "geometry.mask_position_fields": ("Segmentation & Geometry", "Intrinsic Geometry Fields", "momia3"),
+    "geometry.curvature_propagation": ("Segmentation & Geometry", "Intrinsic Geometry Fields", "momia3"),
+    "geometry.canonical_coordinates": ("Segmentation & Geometry", "Intrinsic Geometry Fields", "momia3"),
     # Measure & Characterize
     "gui.multi_measure": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
     "measure.labels_to_cells": ("Measure & Characterize", "Cell Tables & Multi-Channel", "momia3"),
@@ -251,6 +255,7 @@ _OP_TAXONOMY: dict[str, tuple[str, str, str]] = {
     "localization.rod_profile": ("Measure & Characterize", "Subcellular Spots & Profiles", "momia3"),
     "outline.fill_cells_geometry": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "midline.fill_cells_midline": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
+    "geometry.extract_geometry_table": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.contact_metrics": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
     "characterize.curvature_shape_space": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3 / InShaDe-alt"),
     "characterize.efd_shape_space": ("Measure & Characterize", "Morphology, Neighbor & Lineage", "momia3"),
@@ -293,6 +298,7 @@ def ensure_ops_loaded(project_dir: str | Path | None = None) -> None:
             "momia3.pipeline.io_ops",
             "momia3.pipeline.localization_steps",
             "momia3.pipeline.features",
+            "momia3.pipeline.geometry_steps",
         ):
             importlib.import_module(mod)
     from momia3.pipeline.plugins import load_external_plugins
@@ -476,7 +482,7 @@ def _classify_category(spec: OpSpec, output_port: PortType) -> CategoryId:
         return "measure"
     if name.startswith("segment."):
         return "segment"
-    if name in ("outline.extract_outlines", "midline.extract_midlines"):
+    if name in ("outline.extract_outlines", "midline.extract_midlines") or name.startswith("geometry."):
         return "geometry"
     if name.startswith("measure."):
         return "measure"

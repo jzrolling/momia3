@@ -71,6 +71,12 @@ class Palette:
     card_bg: str = "#2b2b2b"
     slider_track: str = "#3c3c3c"
     slider_fill: str = "#4c7896"
+    # High-contrast canvas overlay tokens (visible on both dark fluorescence & brightfield/print)
+    overlay_roi: str = "#22d3ee"
+    overlay_selection: str = "#ff9f1c"
+    overlay_hover: str = "#ff2d95"
+    overlay_draft: str = "#ff2e63"
+    overlay_handle_edge: str = "#0b0f17"
 
 
 CLASSIC = Palette(
@@ -105,6 +111,11 @@ CLASSIC = Palette(
     card_bg="#2b2b2b",
     slider_track="#3c3c3c",
     slider_fill="#4c7896",
+    overlay_roi="#2dd4bf",
+    overlay_selection="#ff9f1c",
+    overlay_hover="#ff2d95",
+    overlay_draft="#ef233c",
+    overlay_handle_edge="#0b0f17",
 )
 
 OBSIDIAN = Palette(
@@ -139,6 +150,11 @@ OBSIDIAN = Palette(
     card_bg="#1a202c",
     slider_track="#252c3b",
     slider_fill="#256389",
+    overlay_roi="#22d3ee",
+    overlay_selection="#ff9f1c",
+    overlay_hover="#ff2d95",
+    overlay_draft="#ff2e63",
+    overlay_handle_edge="#090b0f",
 )
 
 GRAPHITE = Palette(
@@ -173,6 +189,11 @@ GRAPHITE = Palette(
     card_bg="#232323",
     slider_track="#303030",
     slider_fill="#36557e",
+    overlay_roi="#38bdf8",
+    overlay_selection="#f59e0b",
+    overlay_hover="#ec4899",
+    overlay_draft="#f43f5e",
+    overlay_handle_edge="#0a0a0a",
 )
 
 DARK = CLASSIC
