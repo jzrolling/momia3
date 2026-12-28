@@ -497,11 +497,19 @@ class ScatterCanvas(QWidget):
     def mousePressEvent(self, event: Any) -> None:
         pos = self._event_pos(event)
         rect = self.plot_rect()
-        if not rect.contains(pos):
-            super().mousePressEvent(event)
-            return
-
         btn = event.button()
+
+        # Allow starting Box/Lasso brush drags slightly outside the plot frame to catch edge points
+        if not rect.contains(pos):
+            if btn == Qt.LeftButton and self._mode in ("box", "lasso") and rect.adjusted(-18.0, -18.0, 18.0, 18.0).contains(pos):
+                pos = QPointF(
+                    max(rect.left(), min(rect.right(), pos.x())),
+                    max(rect.top(), min(rect.bottom(), pos.y())),
+                )
+            else:
+                super().mousePressEvent(event)
+                return
+
         if btn == Qt.MiddleButton or (btn == Qt.LeftButton and self._mode == "pan"):
             self._drag_kind = "pan"
             self._drag_start_px = pos

@@ -526,3 +526,324 @@ def test_scatter_plot_widget_axis_priority_brushing_cache_and_themes():
             w.canvas.repaint()
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Stage B: CellGalleryWidget async/sync paging, sorting, channels & badges
+# ---------------------------------------------------------------------------
+
+
+def test_cell_gallery_widget_async_paging_sorting_channels_and_qc_badges():
+    _app()
+    from momia3.gui.cell_gallery import CellGalleryWidget
+
+    h, w = 220, 220
+    phase = np.full((h, w), 1000.0, dtype=np.float32)
+    gfp = np.zeros((h, w), dtype=np.float32)
+    labels = np.zeros((h, w), dtype=np.int32)
+
+    rows = []
+    for idx in range(25):
+        r0 = 8 + (idx // 5) * 40
+        c0 = 8 + (idx % 5) * 40
+        size = 10 + (idx % 7) * 2
+        lbl = idx + 1
+        labels[r0 : r0 + size, c0 : c0 + size] = lbl
+        phase[r0 : r0 + size, c0 : c0 + size] = 350.0
+        gfp[r0 + 2 : r0 + size - 2, c0 + 2 : c0 + size - 2] = float((idx + 1) * 200)
+        rows.append(
+            {
+                "fov_id": 0,
+                "frame": 0,
+                "label": lbl,
+                "area": float(size * size),
+                "eccentricity": float(0.1 + 0.03 * idx),
+                "bbox": {"x0": c0, "y0": r0, "x1": c0 + size, "y1": r0 + size},
+            }
+        )
+
+    df = ensure_cell_gallery_table(pl.DataFrame(rows))
+    provider = GalleryFrameProvider()
+    provider.set_memory_frame({"Phase": phase, "GFP": gfp}, labels, fov_id=0, frame=0)
+
+    gal = CellGalleryWidget(tokens=get_theme_tokens("obsidian"), sync_crop=False)
+    try:
+        gal.resize(480, 440)
+        gal.show()
+        gal.set_frame_provider(provider)
+        gal.set_page_size(16)
+        gal.set_dataframe(df)
+        gal.wait_for_crops(5000)
+        _APP.processEvents()
+
+        # Page 1 of 2 (16 / 25)
+        tiles = gal.current_tiles()
+        assert len(tiles) == 16
+        assert "Page 1 / 2" in gal.page_label.text()
+        # Sorted descending by area by default -> first tile area >= last tile area
+        assert float(tiles[0].crop.sort_value) >= float(tiles[-1].crop.sort_value)
+
+        # Next page shows remaining 9 cells
+        gal.next_page()
+        gal.wait_for_crops(5000)
+        _APP.processEvents()
+        assert len(gal.current_tiles()) == 9
+        assert "Page 2 / 2" in gal.page_label.text()
+
+        # Switch to Composite channel & toggle outline cleanly
+        comp_idx = gal.channel_combo.findText("Composite")
+        assert comp_idx >= 0
+        gal.channel_combo.setCurrentIndex(comp_idx)
+        gal.wait_for_crops(5000)
+        _APP.processEvents()
+        assert len(gal.current_tiles()) == 9
+        gal.outline_check.setChecked(False)
+        gal.outline_check.setChecked(True)
+        for t in gal.current_tiles():
+            t.repaint()
+
+        # In-place QC badge update without re-cropping
+        first_uid = gal.current_tiles()[0].cell_uid
+        df_art = apply_qc_flag(df, [first_uid], "artifact")
+        gal.update_dataframe_qc(df_art)
+        assert gal._tiles[first_uid].qc_flag == "artifact"
+        gal._tiles[first_uid].repaint()
+    finally:
+        gal.dispose()
+        gal.close()
+        gal.wait_for_crops(5000)
+
+
+# ---------------------------------------------------------------------------
+# 9. Bidirectional ResultsPanel <-> Scatter/Gallery sync (incl. >500 rows)
+# ---------------------------------------------------------------------------
+
+
+def test_results_panel_bidirectional_sync_beyond_500_rows():
+    _app()
+    from momia3.gui.gallery_explorer import CellGalleryWindow
+    from momia3.gui.results import ResultsPanel
+
+    n = 620
+    df = ensure_cell_gallery_table(
+        pl.DataFrame(
+            {
+                "fov_id": [0] * n,
+                "frame": [0] * n,
+                "label": list(range(1, n + 1)),
+                "umap_1": [float(i) for i in range(n)],
+                "umap_2": [float((i % 20) * 0.5) for i in range(n)],
+                "area": [float(50 + i) for i in range(n)],
+            }
+        )
+    )
+
+    panel = ResultsPanel(tokens=get_theme_tokens("obsidian"))
+    win = CellGalleryWindow(tokens=get_theme_tokens("obsidian"), sync_crop=True)
+    try:
+        panel.update_from_run(cells_df=df, metrics=[], scope="Full", source_name="test")
+        win.explorer.set_cells_dataframe(df)
+
+        # Wire bidirectional selection just as MainShell does
+        win.selection_changed.connect(panel.set_selected_cell_uids)
+        panel.cells_selection_changed.connect(win.set_selected_uids)
+
+        # Initially capped at MAX_DISPLAY_ROWS = 500
+        assert panel.cells_table.rowCount() == 500
+
+        # Brush cells beyond row 500 (labels 580..589) -> ResultsPanel auto-reveals them via Selected-only!
+        tail_uids = df.filter(pl.col("label").is_between(580, 589))["cell_uid"].to_list()
+        win.selection_changed.emit(tail_uids)
+        assert panel.selected_only_check.isChecked() is True
+        assert panel.cells_table.rowCount() == 10
+        assert set(panel.selected_cell_uids()) == set(tail_uids)
+
+        # Turn Selected-only off, sort by area descending, and select visual row 0 in table ->
+        # cell_uid mapping must still select the highest-area cell (label=620) in Scatter!
+        panel.selected_only_check.setChecked(False)
+        area_col = [panel.cells_table.horizontalHeaderItem(c).text() for c in range(panel.cells_table.columnCount())].index("area")
+        panel.cells_table.sortItems(area_col, Qt.DescendingOrder)
+        panel.cells_table.selectRow(0)
+        _APP.processEvents()
+        assert len(win.scatter.selected_uids()) == 1
+        # Visual row 0 after descending sort of first 500 rows is label 500
+        chosen_uid = win.scatter.selected_uids()[0]
+        chosen_lbl = int(df.filter(pl.col("cell_uid") == chosen_uid)["label"][0])
+        assert chosen_lbl == 500
+    finally:
+        win.close()
+        panel.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Full E2E MainShell closed loop:
+#     Scatter Brush -> Table Sync -> Gallery Refresh -> Cross-FOV / Cross-Frame
+#     Click Focus + Zoom + PR #1 VisPy Highlight -> Batch QC + Undo + Save QC
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_shell_linked_brushing_cross_fov_focus_vispy_highlight_and_qc_writeback(tmp_path: Path):
+    _app()
+    from types import SimpleNamespace
+
+    from momia3.gui.shell import MainShell
+    from tests.test_cell_preview import Labels as MockLabels, _FakeOverlay, _FakeViewer
+
+    # Build a real 2-FOV momia3.Project on disk with untouched raw TIFFs & Zarr labels
+    raw_dir = tmp_path / "raw_e2e"
+    raw_dir.mkdir()
+    raw_bytes_orig: dict[Path, bytes] = {}
+    labels_by_fov: dict[int, np.ndarray] = {}
+
+    for fid in (0, 1):
+        phase = np.full((120, 140), 1500, dtype=np.uint16)
+        gfp = np.full((120, 140), 100, dtype=np.uint16)
+        lbl = np.zeros((120, 140), dtype=np.uint16)
+        # Distinct positions per FOV so camera center checks prove exact FOV switch
+        if fid == 0:
+            lbl[12:28, 14:34] = 1
+            lbl[40:58, 20:42] = 2
+        else:
+            lbl[70:92, 84:112] = 1
+            lbl[20:36, 90:114] = 2
+        phase[lbl > 0] = 450
+        gfp[lbl == 1] = 4500
+        tif_path = raw_dir / f"fov_{fid}.tif"
+        tifffile.imwrite(str(tif_path), np.stack([phase, gfp], axis=0), metadata={"axes": "CYX"})
+        raw_bytes_orig[tif_path] = tif_path.read_bytes()
+        labels_by_fov[fid] = lbl
+
+    proj = Project.create(tmp_path / "e2e.momia3", name="e2e_screen", raw_roots={"RAW_ROOT": raw_dir})
+    proj.register_fovs(raw_dir)
+    for fid in (0, 1):
+        proj.write_labels(fid, labels_by_fov[fid])
+        ch0 = proj.get_raw_frame(fid, 0, t=0)
+        ch1 = proj.get_raw_frame(fid, 1, t=0)
+        tbl = pl.from_arrow(
+            labels_to_cells(labels_by_fov[fid], fov_id=fid, frame=0, intensity={"Phase": ch0, "GFP": ch1})
+        ).with_columns(
+            pl.Series("umap_1", [float(fid * 10 + i) for i in range(2)], dtype=pl.Float32),
+            pl.Series("umap_2", [float(fid * 10 + i * 2) for i in range(2)], dtype=pl.Float32),
+        )
+        proj.write_cells(tbl, partition_key=f"fov_{fid:03d}")
+
+    shell = MainShell()
+    try:
+        # Attach fake HyperView/Viewer + VisPy overlay (avoiding GL context in offscreen CI)
+        lyr0 = MockLabels(labels_by_fov[0].copy(), name="Labels (Project)")
+        viewer = _FakeViewer(layers=[lyr0], step=(0, 0, 0), zoom=1.0)
+        viewer.camera.center = (0.0, 0.0)
+        fake_ov = _FakeOverlay(tokens=shell.tokens)
+        shell._viewer_panel._hyperview = SimpleNamespace(
+            viewer=viewer,
+            layers=viewer.layers,
+            width=lambda: 640,
+            height=lambda: 480,
+        )
+        shell._cell_overlay = fake_ov
+        viewer.dims.events.current_step.connect(shell._on_dims_step_changed)
+
+        # Bind active project starting at FOV 0
+        shell._dataset_panel.project.active_project = proj
+        shell._dataset_panel.project.active_fov_id = 0
+        shell._inspector.results_panel.set_project(proj)
+
+        # Intercept _load_project_fov to update mock viewer's Labels layer deterministically
+        loaded_fov_calls: list[int] = []
+
+        def _mock_load_fov(p, fov_id: int, calibrated: bool = False):
+            loaded_fov_calls.append(int(fov_id))
+            shell._clear_cell_interaction_state(clear_history=True)
+            viewer.layers["Labels (Project)"].data = p.get_labels(int(fov_id), t=0).copy()
+
+        shell._load_project_fov = _mock_load_fov  # type: ignore[method-assign]
+
+        # 1. Open CellGalleryWindow via ResultsPanel button -> auto-loads all 4 Project cells!
+        win = shell.open_cell_gallery(sync_crop=True)
+        win.resize(980, 620)
+        _APP.processEvents()
+        assert win.explorer.dataframe is not None
+        assert win.explorer.dataframe.height == 4
+        assert len(win.gallery.current_tiles()) == 4
+
+        # 2. Box brush FOV 1 cluster around umap=(10..11, 10..12)
+        win.scatter.set_interaction_mode("box")
+        p0 = QPointF(*win.scatter.canvas.data_to_pixel(9.2, 13.0))
+        p1 = QPointF(*win.scatter.canvas.data_to_pixel(12.0, 9.2))
+        win.scatter.canvas.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, p0))
+        win.scatter.canvas.mouseMoveEvent(_mouse_event(QEvent.MouseMove, p1))
+        win.scatter.canvas.mouseReleaseEvent(_mouse_event(QEvent.MouseButtonRelease, p1))
+        _APP.processEvents()
+
+        # Scatter -> ResultsPanel table & CellGallery synced to the 2 FOV-1 cells!
+        assert len(win.scatter.selected_uids()) == 2
+        assert set(shell._inspector.results_panel.selected_cell_uids()) == set(win.scatter.selected_uids())
+        assert len(win.gallery.current_tiles()) == 2
+        assert all(t.crop.fov_id == 1 for t in win.gallery.current_tiles())
+
+        # 3. Click thumbnail for FOV 1, label #1 (located at y=70..92, x=84..112)
+        tile_f1_c1 = next(t for t in win.gallery.current_tiles() if t.crop.label == 1)
+        tile_f1_c1.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(20.0, 20.0)))
+        _APP.processEvents()
+
+        # Verify cross-FOV jump + exact camera center/zoom + PR #1 VisPy selection contour!
+        assert loaded_fov_calls == [1]
+        assert shell._dataset_panel.project.active_fov_id == 1
+        assert viewer.camera.center[0] == pytest.approx(81.0, abs=1.5)
+        assert viewer.camera.center[1] == pytest.approx(98.0, abs=1.5)
+        assert viewer.camera.zoom > 1.5
+        assert shell._selected_cell_ids == [1]
+        assert fake_ov.selection.visible is True
+        assert len(fake_ov.selection_segments) > 10
+
+        # 4. One-click Mark Artifact on selected tile -> real-time refresh across Scatter, Gallery, ResultsPanel!
+        win.gallery.mark_artifact_btn.click()
+        _APP.processEvents()
+        assert tile_f1_c1.qc_flag == "artifact"
+        assert "1 art" in shell._inspector.results_panel.qc_badge.text()
+        assert win.gallery.undo_qc_btn.isEnabled() is True
+
+        # Save QC to Project -> persists cleanly & leaves raw TIFFs byte-identical!
+        written = win.explorer.save_qc_to_project()
+        assert len(written) >= 2
+        reloaded = proj.scan_cells().collect()
+        row_art = reloaded.filter((pl.col("fov_id") == 1) & (pl.col("label") == 1))
+        assert row_art["qc_flag"][0] == "artifact"
+        assert row_art["is_artifact"][0] is True
+        assert row_art["include"][0] is False
+        for tif_path, orig in raw_bytes_orig.items():
+            assert tif_path.read_bytes() == orig
+
+        # Undo QC restores valid state across all views
+        win.gallery.undo_qc_btn.click()
+        _APP.processEvents()
+        assert tile_f1_c1.qc_flag == "valid"
+        assert "QC OK" in shell._inspector.results_panel.qc_badge.text()
+
+        # Export CSV from ResultsPanel contains qc_flag column
+        csv_out = tmp_path / "exported_cells.csv"
+        shell._inspector.results_panel.export_csv(csv_out)
+        csv_df = pl.read_csv(csv_out)
+        assert "qc_flag" in csv_df.columns
+
+        # 5. Cross-frame jump on 3D (T=3, H, W) volume advances dims BEFORE selecting (no ghost wipe!)
+        vol3 = np.zeros((3, 120, 140), dtype=np.int32)
+        vol3[2, 30:50, 40:70] = 9
+        viewer.layers["Labels (Project)"].data = vol3
+        viewer.layers["Labels (Project)"].ndim = 3
+        viewer.dims.current_step = (0, 0, 0)
+        ok = shell.focus_cell_on_canvas(fov_id=1, frame=2, label=9)
+        assert ok is True
+        assert viewer.dims.current_step[0] == 2
+        assert shell._selected_cell_ids == [9]
+        assert fake_ov.selection.visible is True
+        assert viewer.camera.center[0] == pytest.approx(40.0, abs=1.5)
+        assert viewer.camera.center[1] == pytest.approx(55.0, abs=1.5)
+
+        # 6. Live theme switch propagates cleanly to CellGalleryWindow
+        for tid in ("graphite", "classic", "obsidian"):
+            shell.apply_theme(tid)
+            assert win.tokens.theme_id == tid
+            win.scatter.canvas.repaint()
+    finally:
+        shell.close()

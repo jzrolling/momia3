@@ -453,6 +453,10 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: t
 QAbstractScrollArea::corner { background: transparent; border: none; }
 QStatusBar { background: $surface; color: $dim; border-top: 1px solid $border; }
 QSplitter::handle:hover { background-color: $border; }
+QDialog#CellGalleryWindow, QWidget#CellGalleryExplorer, QWidget#ScatterPlotWidget, QWidget#CellGalleryWidget { background-color: $bg; color: $text; }
+QFrame#CellTileCard { background-color: $card_bg; border: 1px solid $border; border-radius: ${radius}px; }
+QFrame#CellTileCard:hover { border-color: $accent; }
+QFrame#CellTileCard[selected="true"] { border: 2px solid $accent; background-color: ${accent_soft}; }
 """
 )
 
