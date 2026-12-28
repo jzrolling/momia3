@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -10,11 +11,16 @@ from qtpy.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from qtpy.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from qtpy.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -30,6 +36,7 @@ __all__ = [
     "CellSiftPatchInspector",
     "crop_patch_quad",
     "hit_test_patch",
+    "reclassify_patches_df",
     "render_patch_heatmap_rgb",
 ]
 
@@ -69,22 +76,92 @@ def _patch_tier_from_record(
     rec: Mapping[str, Any],
     threshold_high: float = 0.30,
     threshold_low: float = 0.60,
+    *,
+    use_cached_tier: bool = False,
 ) -> str:
-    tier = rec.get("cellsift_tier")
-    if isinstance(tier, str) and tier.upper() in _TIER_RGB:
-        return tier.upper()
+    if use_cached_tier:
+        tier = rec.get("cellsift_tier")
+        if isinstance(tier, str) and tier.upper() in _TIER_RGB:
+            return tier.upper()
     g1 = str(rec.get("gate1_status", "Pass"))
     if g1 == "Fail":
         return "LOW"
     sc = rec.get("cellsift_score")
-    if sc is None or not np.isfinite(float(sc)):
+    if sc is not None and np.isfinite(float(sc)):
+        val = float(sc)
+        if val < threshold_high:
+            return "HIGH"
+        if val < threshold_low:
+            return "MID"
         return "LOW"
-    val = float(sc)
-    if val < threshold_high:
-        return "HIGH"
-    if val < threshold_low:
-        return "MID"
+    tier = rec.get("cellsift_tier")
+    if isinstance(tier, str) and tier.upper() in _TIER_RGB:
+        return tier.upper()
     return "LOW"
+
+
+def reclassify_patches_df(
+    patches_df: pl.DataFrame,
+    threshold_high: float,
+    threshold_low: float,
+    *,
+    filter_mode: str = "keep_high_mid",
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Recompute patch quality tiers & acceptance purely in-memory from continuous scores."""
+    if patches_df is None or patches_df.height == 0:
+        return patches_df, {
+            "n_patches": 0,
+            "n_high": 0,
+            "n_mid": 0,
+            "n_low": 0,
+            "n_accepted": 0,
+            "frac_high": 0.0,
+            "frac_pass": 0.0,
+            "mean_score": float("nan"),
+        }
+    th_hi = float(threshold_high)
+    th_lo = float(threshold_low)
+    tiers: list[str] = []
+    accepted: list[bool] = []
+    scores: list[float] = []
+    for rec in patches_df.iter_rows(named=True):
+        tier = _patch_tier_from_record(rec, th_hi, th_lo, use_cached_tier=False)
+        tiers.append(tier)
+        sc = rec.get("cellsift_score")
+        g1 = str(rec.get("gate1_status", "Skip"))
+        sc_f = float(sc) if (sc is not None and np.isfinite(float(sc))) else float("nan")
+        if np.isfinite(sc_f):
+            scores.append(sc_f)
+        if filter_mode == "score_only":
+            acc = True
+        elif g1 == "Fail" or not np.isfinite(sc_f):
+            acc = False
+        elif filter_mode == "keep_high":
+            acc = sc_f < th_hi
+        else:
+            acc = sc_f < th_lo
+        accepted.append(acc)
+
+    updated = patches_df.with_columns(
+        pl.Series("cellsift_tier", tiers, dtype=pl.Utf8),
+        pl.Series("cellsift_accepted", accepted, dtype=pl.Boolean),
+    )
+    n_p = int(updated.height)
+    n_hi = tiers.count("HIGH")
+    n_mid = tiers.count("MID")
+    n_lo = tiers.count("LOW")
+    n_acc = sum(1 for a in accepted if a)
+    stats = {
+        "n_patches": n_p,
+        "n_high": n_hi,
+        "n_mid": n_mid,
+        "n_low": n_lo,
+        "n_accepted": n_acc,
+        "frac_high": float(n_hi / max(1, n_p)),
+        "frac_pass": float(n_acc / max(1, n_p)),
+        "mean_score": float(np.mean(scores)) if scores else float("nan"),
+    }
+    return updated, stats
 
 
 def render_patch_heatmap_rgb(
@@ -504,6 +581,9 @@ class CellSiftPatchInspector(QDialog):
 
     locate_patch_requested = Signal(int, int, int, int)  # (y0, y1, x0, x1)
     patch_selected = Signal(dict)
+    thresholds_changed = Signal(float, float)
+    apply_thresholds_requested = Signal(float, float)
+    channel_mapping_rescore_requested = Signal(dict)  # {"bright": str, "nilered": str|None, "dapi": str|None}
 
     def __init__(
         self,
@@ -520,7 +600,7 @@ class CellSiftPatchInspector(QDialog):
             | Qt.WindowMinMaxButtonsHint
             | Qt.WindowCloseButtonHint
         )
-        self.resize(self.tokens.px(1160), self.tokens.px(720))
+        self.resize(self.tokens.px(1220), self.tokens.px(780))
         self.setStyleSheet(build_stylesheet(self.tokens))
 
         self._bright: np.ndarray | None = None
@@ -534,18 +614,23 @@ class CellSiftPatchInspector(QDialog):
         self._summary: dict[str, Any] = {}
         self._threshold_high: float = 0.30
         self._threshold_low: float = 0.60
+        self._filter_mode: str = "keep_high_mid"
+        self._title_prefix: str = ""
+        self._available_channels: list[str] = []
+        self._channel_map: dict[str, str | None] = {"bright": None, "nilered": None, "dapi": None}
         self._selected_patch: dict[str, Any] | None = None
         self._hovered_patch_id: int | None = None
         self._last_quad: dict[str, np.ndarray] = {}
+        self._syncing_thresholds: bool = False
 
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
-        root.setSpacing(8)
+        root.setSpacing(6)
 
-        # Top control strip
+        # Top summary & display control strip
         top = QFrame()
         top.setProperty("role", "strip")
         tl = QHBoxLayout(top)
@@ -561,12 +646,12 @@ class CellSiftPatchInspector(QDialog):
         self.opacity_slider.setObjectName("HeatmapOpacitySlider")
         self.opacity_slider.setRange(0, 90)
         self.opacity_slider.setValue(45)
-        self.opacity_slider.setFixedWidth(110)
+        self.opacity_slider.setFixedWidth(96)
         self.opacity_slider.valueChanged.connect(self._on_display_controls_changed)
         tl.addWidget(self.opacity_slider)
 
         self.opacity_value_label = QLabel("45%")
-        self.opacity_value_label.setFixedWidth(34)
+        self.opacity_value_label.setFixedWidth(32)
         tl.addWidget(self.opacity_value_label)
 
         self.show_scores_check = QCheckBox("Scores")
@@ -582,6 +667,131 @@ class CellSiftPatchInspector(QDialog):
         tl.addWidget(self.show_grid_check)
 
         root.addWidget(top)
+
+        # Live threshold tuning + workflow apply + explicit patch export strip
+        thresh_bar = QFrame()
+        thresh_bar.setProperty("role", "strip")
+        th_l = QHBoxLayout(thresh_bar)
+        th_l.setContentsMargins(10, 5, 10, 5)
+        th_l.setSpacing(8)
+
+        lbl_hi = QLabel("HIGH <")
+        lbl_hi.setStyleSheet(f"color: {_TIER_HEX['HIGH']}; font-weight: 600;")
+        th_l.addWidget(lbl_hi)
+
+        self.threshold_high_slider = QSlider(Qt.Horizontal)
+        self.threshold_high_slider.setObjectName("ThresholdHighSlider")
+        self.threshold_high_slider.setRange(0, 100)
+        self.threshold_high_slider.setValue(30)
+        self.threshold_high_slider.setFixedWidth(95)
+        self.threshold_high_slider.valueChanged.connect(self._on_threshold_high_slider)
+        th_l.addWidget(self.threshold_high_slider)
+
+        self.threshold_high_spin = QDoubleSpinBox()
+        self.threshold_high_spin.setObjectName("ThresholdHighSpin")
+        self.threshold_high_spin.setRange(0.0, 1.0)
+        self.threshold_high_spin.setSingleStep(0.02)
+        self.threshold_high_spin.setDecimals(2)
+        self.threshold_high_spin.setValue(0.30)
+        self.threshold_high_spin.setFixedWidth(64)
+        self.threshold_high_spin.valueChanged.connect(self._on_threshold_high_spin)
+        th_l.addWidget(self.threshold_high_spin)
+
+        lbl_lo = QLabel("LOW ≥")
+        lbl_lo.setStyleSheet(f"color: {_TIER_HEX['LOW']}; font-weight: 600;")
+        th_l.addWidget(lbl_lo)
+
+        self.threshold_low_slider = QSlider(Qt.Horizontal)
+        self.threshold_low_slider.setObjectName("ThresholdLowSlider")
+        self.threshold_low_slider.setRange(0, 100)
+        self.threshold_low_slider.setValue(60)
+        self.threshold_low_slider.setFixedWidth(95)
+        self.threshold_low_slider.valueChanged.connect(self._on_threshold_low_slider)
+        th_l.addWidget(self.threshold_low_slider)
+
+        self.threshold_low_spin = QDoubleSpinBox()
+        self.threshold_low_spin.setObjectName("ThresholdLowSpin")
+        self.threshold_low_spin.setRange(0.0, 1.0)
+        self.threshold_low_spin.setSingleStep(0.02)
+        self.threshold_low_spin.setDecimals(2)
+        self.threshold_low_spin.setValue(0.60)
+        self.threshold_low_spin.setFixedWidth(64)
+        self.threshold_low_spin.valueChanged.connect(self._on_threshold_low_spin)
+        th_l.addWidget(self.threshold_low_spin)
+
+        self.pass_rate_badge = QLabel("Pass —")
+        self.pass_rate_badge.setObjectName("PassRateBadge")
+        self.pass_rate_badge.setProperty("role", "chip")
+        th_l.addWidget(self.pass_rate_badge)
+
+        th_l.addStretch(1)
+
+        self.apply_thresholds_button = QPushButton("Apply Thresholds to Workflow")
+        self.apply_thresholds_button.setObjectName("ApplyThresholdsButton")
+        self.apply_thresholds_button.setProperty("variant", "primary")
+        self.apply_thresholds_button.setToolTip(
+            "Write current threshold_high and threshold_low into the Workflow DAG's segment.cellsift_filter node"
+        )
+        self.apply_thresholds_button.clicked.connect(self._on_apply_thresholds_clicked)
+        th_l.addWidget(self.apply_thresholds_button)
+
+        self.export_patches_button = QPushButton("Export Patches…")
+        self.export_patches_button.setObjectName("ExportPatchesButton")
+        self.export_patches_button.setToolTip(
+            "Explicitly export selected or filtered 224×224 patch PNGs + CSV manifest to a chosen folder"
+        )
+        self.export_patches_button.clicked.connect(self._on_export_patches_clicked)
+        th_l.addWidget(self.export_patches_button)
+
+        root.addWidget(thresh_bar)
+
+        # Channel semantic mapping strip (<3 zero-fill / >3 selective mapping)
+        self.channel_map_bar = QFrame()
+        self.channel_map_bar.setObjectName("ChannelMapStrip")
+        self.channel_map_bar.setProperty("role", "strip")
+        cm_l = QHBoxLayout(self.channel_map_bar)
+        cm_l.setContentsMargins(10, 5, 10, 5)
+        cm_l.setSpacing(8)
+
+        cm_l.addWidget(QLabel("Bright/Phase:"))
+        self.bright_channel_combo = QComboBox()
+        self.bright_channel_combo.setObjectName("ChannelMapBrightCombo")
+        self.bright_channel_combo.setMinimumWidth(110)
+        cm_l.addWidget(self.bright_channel_combo)
+
+        cm_l.addWidget(QLabel("Membrane/AF594:"))
+        self.nilered_channel_combo = QComboBox()
+        self.nilered_channel_combo.setObjectName("ChannelMapNileredCombo")
+        self.nilered_channel_combo.setMinimumWidth(120)
+        cm_l.addWidget(self.nilered_channel_combo)
+
+        cm_l.addWidget(QLabel("DNA/DAPI:"))
+        self.dapi_channel_combo = QComboBox()
+        self.dapi_channel_combo.setObjectName("ChannelMapDapiCombo")
+        self.dapi_channel_combo.setMinimumWidth(120)
+        cm_l.addWidget(self.dapi_channel_combo)
+
+        for _cb in (
+            self.bright_channel_combo,
+            self.nilered_channel_combo,
+            self.dapi_channel_combo,
+        ):
+            _cb.currentIndexChanged.connect(lambda _i=0: self._update_channel_status_banner())
+
+        self.rescore_channels_button = QPushButton("Re-score")
+        self.rescore_channels_button.setObjectName("RescoreChannelsButton")
+        self.rescore_channels_button.setToolTip(
+            "Re-run CellSift v5 scoring using the selected channel mapping"
+        )
+        self.rescore_channels_button.clicked.connect(self._on_rescore_channels_clicked)
+        cm_l.addWidget(self.rescore_channels_button)
+
+        self.channel_status_banner = QLabel("")
+        self.channel_status_banner.setObjectName("ChannelStatusBanner")
+        self.channel_status_banner.setWordWrap(False)
+        cm_l.addWidget(self.channel_status_banner, 1)
+
+        root.addWidget(self.channel_map_bar)
 
         # Main splitter: Left = full-frame heatmap, Right = selected patch quad + details
         splitter = QSplitter(Qt.Horizontal)
@@ -600,6 +810,7 @@ class CellSiftPatchInspector(QDialog):
 
         legend_row = QHBoxLayout()
         legend_row.setSpacing(12)
+        self._legend_labels: dict[str, QLabel] = {}
         for tier, txt in (
             ("HIGH", "● HIGH (< 0.30)"),
             ("MID", "● MID (0.30–0.60)"),
@@ -608,6 +819,7 @@ class CellSiftPatchInspector(QDialog):
             lbl = QLabel(txt)
             lbl.setStyleSheet(f"color: {_TIER_HEX[tier]}; font-weight: 600; font-size: 11px;")
             legend_row.addWidget(lbl)
+            self._legend_labels[tier] = lbl
         legend_row.addStretch(1)
         self.hover_label = QLabel("Hover or click any patch tile to inspect")
         self.hover_label.setProperty("role", "dim")
@@ -708,17 +920,41 @@ class CellSiftPatchInspector(QDialog):
         summary: Mapping[str, Any] | None = None,
         threshold_high: float = 0.30,
         threshold_low: float = 0.60,
+        filter_mode: str = "keep_high_mid",
         title: str = "",
+        available_channels: Sequence[str] | None = None,
+        channel_map: Mapping[str, str | None] | None = None,
     ) -> None:
         """Load a scored frame + patch table into the inspector and select the first patch."""
         self._bright = np.asarray(bright)
         self._nilered = None if nilered is None else np.asarray(nilered)
         self._dapi = None if dapi is None else np.asarray(dapi)
-        self._patches_df = patches_df
         self._summary = dict(summary or {})
         self._threshold_high = float(threshold_high)
-        self._threshold_low = float(threshold_low)
+        self._threshold_low = max(self._threshold_high, float(threshold_low))
+        self._filter_mode = str(filter_mode or "keep_high_mid")
+        self._title_prefix = str(title or "")
         self._hovered_patch_id = None
+
+        # Sync threshold sliders & spinboxes without triggering redundant redraws
+        self._sync_threshold_widgets(self._threshold_high, self._threshold_low)
+
+        # Populate channel mapping dropdowns & <3 / >3 channel status banner
+        avail = [str(c) for c in (available_channels or ())]
+        if not avail:
+            avail = ["Bright"]
+            if self._nilered is not None:
+                avail.append("AF594")
+            if self._dapi is not None:
+                avail.append("DAPI")
+        self._available_channels = avail
+        resolved_map = {
+            "bright": (channel_map or {}).get("bright") or avail[0],
+            "nilered": (channel_map or {}).get("nilered") if channel_map is not None else ("AF594" if self._nilered is not None else None),
+            "dapi": (channel_map or {}).get("dapi") if channel_map is not None else ("DAPI" if self._dapi is not None else None),
+        }
+        self._channel_map = resolved_map
+        self._populate_channel_combos(avail, resolved_map)
 
         # Precompute display base & CellSift normalized channels once per frame
         g_disp = _display_u8(self._bright)
@@ -738,40 +974,378 @@ class CellSiftPatchInspector(QDialog):
             shown = ["Bright"] + (["AF594"] if has_r else []) + (["DAPI"] if has_b else []) + ["Edge(Laplacian)"]
             self.channel_mode_label.setText(" · ".join(shown))
 
-        # Summary header
-        n_p = int(patches_df.height)
+        # Reclassify tiers consistently with active thresholds
+        reclassified, stats = reclassify_patches_df(
+            patches_df,
+            self._threshold_high,
+            self._threshold_low,
+            filter_mode=self._filter_mode,
+        )
+        self._patches_df = reclassified
+        self._summary.update(stats)
+        self._refresh_summary_and_legend()
+
+        if self._title_prefix:
+            self.setWindowTitle(f"momia3 · CellSift Patch Heatmap — {self._title_prefix}")
+
+        # Auto-select first HIGH patch if any, else patch 0
+        first_rec: dict[str, Any] | None = None
+        n_p = int(self._patches_df.height) if self._patches_df is not None else 0
+        if n_p > 0:
+            hi_rows = self._patches_df.filter(pl.col("cellsift_tier") == "HIGH")
+            first_rec = hi_rows.row(0, named=True) if hi_rows.height > 0 else self._patches_df.row(0, named=True)
+        self._selected_patch = first_rec
+        self._redraw_heatmap()
+        if first_rec is not None:
+            self.select_patch_record(first_rec)
+
+    def _populate_channel_combos(
+        self, available: Sequence[str], cmap: Mapping[str, str | None]
+    ) -> None:
+        for combo in (self.bright_channel_combo, self.nilered_channel_combo, self.dapi_channel_combo):
+            combo.blockSignals(True)
+            combo.clear()
+
+        for ch in available:
+            self.bright_channel_combo.addItem(ch, ch)
+        b_target = cmap.get("bright")
+        if b_target:
+            idx = self.bright_channel_combo.findData(b_target)
+            if idx >= 0:
+                self.bright_channel_combo.setCurrentIndex(idx)
+
+        for combo, key in (
+            (self.nilered_channel_combo, "nilered"),
+            (self.dapi_channel_combo, "dapi"),
+        ):
+            combo.addItem("None (Zero-fill)", None)
+            for ch in available:
+                combo.addItem(ch, ch)
+            target = cmap.get(key)
+            idx = combo.findData(target) if target is not None else 0
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+        for combo in (self.bright_channel_combo, self.nilered_channel_combo, self.dapi_channel_combo):
+            combo.blockSignals(False)
+
+        self._update_channel_status_banner()
+
+    def current_channel_mapping(self) -> dict[str, str | None]:
+        """Return currently selected semantic channel mapping from the top dropdowns."""
+        return {
+            "bright": self.bright_channel_combo.currentData(),
+            "nilered": self.nilered_channel_combo.currentData(),
+            "dapi": self.dapi_channel_combo.currentData(),
+        }
+
+    def _update_channel_status_banner(self) -> None:
+        cmap = self.current_channel_mapping()
+        missing: list[str] = []
+        if cmap.get("nilered") is None:
+            missing.append("Membrane/AF594")
+        if cmap.get("dapi") is None:
+            missing.append("DNA/DAPI")
+        used = {v for v in cmap.values() if v is not None}
+        extras = [ch for ch in self._available_channels if ch not in used]
+
+        parts: list[str] = []
+        if missing:
+            parts.append(f"⚠ Missing {', '.join(missing)} → zero-filled")
+        if extras:
+            parts.append(f"ℹ {len(extras)} extra ch ({', '.join(extras)}) preserved for measurement")
+        if not parts:
+            self.channel_status_banner.setText("✓ 3-channel RGB + Laplacian active")
+            self.channel_status_banner.setStyleSheet("color: #34d399; font-size: 11px;")
+        elif missing:
+            self.channel_status_banner.setText(" · ".join(parts))
+            self.channel_status_banner.setStyleSheet("color: #fbbf24; font-weight: 600; font-size: 11px;")
+        else:
+            self.channel_status_banner.setText(" · ".join(parts))
+            self.channel_status_banner.setStyleSheet("color: #38bdf8; font-size: 11px;")
+
+    def _sync_threshold_widgets(self, th_high: float, th_low: float) -> None:
+        self._syncing_thresholds = True
+        try:
+            self.threshold_high_spin.setValue(float(th_high))
+            self.threshold_high_slider.setValue(int(round(float(th_high) * 100)))
+            self.threshold_low_spin.setValue(float(th_low))
+            self.threshold_low_slider.setValue(int(round(float(th_low) * 100)))
+        finally:
+            self._syncing_thresholds = False
+
+    def set_thresholds(self, threshold_high: float, threshold_low: float) -> None:
+        """Update HIGH/LOW cutoffs and re-render heatmap + stats in-memory (no inference)."""
+        th_hi = float(np.clip(threshold_high, 0.0, 1.0))
+        th_lo = float(np.clip(threshold_low, th_hi, 1.0))
+        self._threshold_high = th_hi
+        self._threshold_low = th_lo
+        self._sync_threshold_widgets(th_hi, th_lo)
+
+        if self._patches_df is not None and self._patches_df.height > 0:
+            reclassified, stats = reclassify_patches_df(
+                self._patches_df,
+                th_hi,
+                th_lo,
+                filter_mode=self._filter_mode,
+            )
+            self._patches_df = reclassified
+            self._summary.update(stats)
+            self._refresh_summary_and_legend()
+            if self._selected_patch is not None:
+                sel_pid = int(self._selected_patch["patch_id"])
+                hit = self._patches_df.filter(pl.col("patch_id") == sel_pid)
+                if hit.height > 0:
+                    rec = hit.row(0, named=True)
+                    self._selected_patch = dict(rec)
+                    self._update_selected_tier_labels(rec)
+            self._redraw_heatmap()
+        else:
+            self._refresh_summary_and_legend()
+        self.thresholds_changed.emit(th_hi, th_lo)
+
+    def _refresh_summary_and_legend(self) -> None:
+        self._legend_labels["HIGH"].setText(f"● HIGH (< {self._threshold_high:.2f})")
+        self._legend_labels["MID"].setText(f"● MID ({self._threshold_high:.2f}–{self._threshold_low:.2f})")
+        self._legend_labels["LOW"].setText(f"● LOW (≥ {self._threshold_low:.2f})")
+
+        n_p = int(self._patches_df.height) if self._patches_df is not None else 0
+        if n_p == 0:
+            self.pass_rate_badge.setText("Pass —")
+            return
         n_hi = int(self._summary.get("n_high", 0))
         n_mid = int(self._summary.get("n_mid", 0))
         n_lo = int(self._summary.get("n_low", 0))
-        if n_p > 0 and (n_hi + n_mid + n_lo) == 0:
-            tiers = [_patch_tier_from_record(r, self._threshold_high, self._threshold_low) for r in patches_df.iter_rows(named=True)]
-            n_hi = tiers.count("HIGH")
-            n_mid = tiers.count("MID")
-            n_lo = tiers.count("LOW")
+        n_acc = int(self._summary.get("n_accepted", n_hi + n_mid))
         mean_sc = self._summary.get("mean_score")
-        if mean_sc is None and n_p > 0 and "cellsift_score" in patches_df.columns:
-            mean_sc = float(patches_df["cellsift_score"].mean())
-        prefix = f"{title} · " if title else ""
+        prefix = f"{self._title_prefix} · " if self._title_prefix else ""
         sc_txt = f"Mean {float(mean_sc):.3f}" if (mean_sc is not None and np.isfinite(float(mean_sc))) else "Mean —"
         self.summary_label.setText(
             f"{prefix}{n_p} patches · HIGH {n_hi} ({n_hi/max(1,n_p)*100:.0f}%) · "
             f"MID {n_mid} ({n_mid/max(1,n_p)*100:.0f}%) · LOW {n_lo} ({n_lo/max(1,n_p)*100:.0f}%) · {sc_txt}"
         )
-        if title:
-            self.setWindowTitle(f"momia3 · CellSift Patch Heatmap — {title}")
+        self.pass_rate_badge.setText(f"Pass {n_acc}/{n_p} ({n_acc/max(1,n_p)*100:.1f}%)")
 
-        # Auto-select first HIGH patch if any, else patch 0
-        first_rec: dict[str, Any] | None = None
-        if n_p > 0:
-            if "cellsift_tier" in patches_df.columns:
-                hi_rows = patches_df.filter(pl.col("cellsift_tier") == "HIGH")
-                first_rec = hi_rows.row(0, named=True) if hi_rows.height > 0 else patches_df.row(0, named=True)
-            else:
-                first_rec = patches_df.row(0, named=True)
-        self._selected_patch = first_rec
-        self._redraw_heatmap()
-        if first_rec is not None:
-            self.select_patch_record(first_rec)
+    def _on_threshold_high_slider(self, val: int) -> None:
+        if self._syncing_thresholds:
+            return
+        th_hi = val / 100.0
+        th_lo = max(th_hi, self._threshold_low)
+        self.set_thresholds(th_hi, th_lo)
+
+    def _on_threshold_high_spin(self, val: float) -> None:
+        if self._syncing_thresholds:
+            return
+        th_hi = float(val)
+        th_lo = max(th_hi, self._threshold_low)
+        self.set_thresholds(th_hi, th_lo)
+
+    def _on_threshold_low_slider(self, val: int) -> None:
+        if self._syncing_thresholds:
+            return
+        th_lo = val / 100.0
+        th_hi = min(self._threshold_high, th_lo)
+        self.set_thresholds(th_hi, th_lo)
+
+    def _on_threshold_low_spin(self, val: float) -> None:
+        if self._syncing_thresholds:
+            return
+        th_lo = float(val)
+        th_hi = min(self._threshold_high, th_lo)
+        self.set_thresholds(th_hi, th_lo)
+
+    def _on_apply_thresholds_clicked(self) -> None:
+        self.apply_thresholds_requested.emit(self._threshold_high, self._threshold_low)
+
+    def _on_rescore_channels_clicked(self) -> None:
+        self._update_channel_status_banner()
+        self.channel_mapping_rescore_requested.emit(self.current_channel_mapping())
+
+    def export_patches(
+        self,
+        output_dir: str | Path,
+        *,
+        tiers: Sequence[str] = ("HIGH", "MID", "LOW"),
+        selected_only: bool = False,
+    ) -> dict[str, Any]:
+        """Explicitly export selected or tier-filtered ``224×224`` patch PNGs + CSV manifest."""
+        from PIL import Image
+
+        if self._bright is None or self._patches_df is None or self._patches_df.height == 0:
+            raise ValueError("No scored patches loaded to export.")
+
+        out_path = Path(output_dir).expanduser().resolve()
+        out_path.mkdir(parents=True, exist_ok=True)
+        want_tiers = {str(t).upper() for t in tiers}
+
+        if selected_only:
+            if self._selected_patch is None:
+                raise ValueError("No patch is currently selected.")
+            targets = [dict(self._selected_patch)]
+        else:
+            targets = [
+                dict(r)
+                for r in self._patches_df.iter_rows(named=True)
+                if _patch_tier_from_record(r, self._threshold_high, self._threshold_low) in want_tiers
+            ]
+
+        manifest_rows: list[dict[str, Any]] = []
+        for rec in targets:
+            pid = int(rec["patch_id"])
+            row_i = int(rec.get("row", 0))
+            col_i = int(rec.get("col", 0))
+            x0 = int(rec["x"])
+            y0 = int(rec["y"])
+            ps = int(rec.get("patch_size", 224))
+            tier = _patch_tier_from_record(rec, self._threshold_high, self._threshold_low)
+
+            quad = crop_patch_quad(
+                self._bright,
+                x=x0,
+                y=y0,
+                patch_size=ps,
+                nilered=self._nilered,
+                dapi=self._dapi,
+                norm_r=self._norm_r,
+                norm_g=self._norm_g,
+                norm_b=self._norm_b,
+            )
+            stem = f"patch_{pid:04d}_r{row_i:02d}_c{col_i:02d}_{tier}"
+            saved_files: dict[str, str] = {}
+            for ch_key, arr in quad.items():
+                fname = f"{stem}_{ch_key}.png"
+                Image.fromarray(arr).save(out_path / fname)
+                saved_files[ch_key] = fname
+
+            # Also save merged 3-channel RGB preview matching CellSift input channels
+            zeros = np.zeros((ps, ps), dtype=np.uint8)
+            rgb_arr = np.stack(
+                [quad.get("AF594", zeros), quad["Bright"], quad.get("DAPI", zeros)],
+                axis=-1,
+            )
+            rgb_name = f"{stem}_RGB.png"
+            Image.fromarray(rgb_arr).save(out_path / rgb_name)
+
+            manifest_rows.append(
+                {
+                    "patch_id": pid,
+                    "row": row_i,
+                    "col": col_i,
+                    "x": x0,
+                    "y": y0,
+                    "patch_size": ps,
+                    "gate1_status": str(rec.get("gate1_status", "")),
+                    "cellsift_score": float(rec.get("cellsift_score", float("nan"))),
+                    "cellsift_tier": tier,
+                    "cellsift_accepted": bool(rec.get("cellsift_accepted", False)),
+                    "threshold_high": float(self._threshold_high),
+                    "threshold_low": float(self._threshold_low),
+                    "bright_file": saved_files.get("Bright", ""),
+                    "af594_file": saved_files.get("AF594", ""),
+                    "dapi_file": saved_files.get("DAPI", ""),
+                    "edge_file": saved_files.get("Edge", ""),
+                    "rgb_file": rgb_name,
+                }
+            )
+
+        csv_path = out_path / "patches_export.csv"
+        pl.DataFrame(manifest_rows).write_csv(csv_path) if manifest_rows else pl.DataFrame(
+            schema={
+                "patch_id": pl.Int32,
+                "row": pl.Int32,
+                "col": pl.Int32,
+                "x": pl.Int32,
+                "y": pl.Int32,
+                "patch_size": pl.Int32,
+                "gate1_status": pl.Utf8,
+                "cellsift_score": pl.Float32,
+                "cellsift_tier": pl.Utf8,
+                "cellsift_accepted": pl.Boolean,
+                "threshold_high": pl.Float32,
+                "threshold_low": pl.Float32,
+                "bright_file": pl.Utf8,
+                "af594_file": pl.Utf8,
+                "dapi_file": pl.Utf8,
+                "edge_file": pl.Utf8,
+                "rgb_file": pl.Utf8,
+            }
+        ).write_csv(csv_path)
+        return {
+            "output_dir": str(out_path),
+            "csv_path": str(csv_path),
+            "n_exported": len(manifest_rows),
+        }
+
+    def _on_export_patches_clicked(self) -> None:
+        if self._bright is None or self._patches_df is None or self._patches_df.height == 0:
+            QMessageBox.information(self, "Export Patches", "No scored patches available to export.")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export CellSift Patches")
+        dlg.setStyleSheet(build_stylesheet(self.tokens))
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(8)
+
+        cb_sel = QCheckBox("Export currently selected patch only")
+        cb_sel.setChecked(False)
+        lay.addWidget(cb_sel)
+
+        tier_row = QHBoxLayout()
+        cb_hi = QCheckBox("HIGH")
+        cb_hi.setChecked(True)
+        cb_mid = QCheckBox("MID")
+        cb_mid.setChecked(True)
+        cb_lo = QCheckBox("LOW")
+        cb_lo.setChecked(False)
+        for cb in (cb_hi, cb_mid, cb_lo):
+            tier_row.addWidget(cb)
+        lay.addLayout(tier_row)
+
+        cb_sel.toggled.connect(
+            lambda checked: [cb.setEnabled(not checked) for cb in (cb_hi, cb_mid, cb_lo)]
+        )
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+
+        if dlg.exec() != QDialog.Accepted:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Choose Patch Export Folder")
+        if not folder:
+            return
+
+        tiers = [
+            name
+            for name, cb in (("HIGH", cb_hi), ("MID", cb_mid), ("LOW", cb_lo))
+            if cb.isChecked()
+        ]
+        try:
+            res = self.export_patches(
+                folder,
+                tiers=tiers,
+                selected_only=cb_sel.isChecked(),
+            )
+            QMessageBox.information(
+                self,
+                "Patches Exported",
+                f"Exported {res['n_exported']} patch(es) and manifest to:\n{res['csv_path']}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+
+    def _update_selected_tier_labels(self, rec: Mapping[str, Any]) -> None:
+        tier = _patch_tier_from_record(rec, self._threshold_high, self._threshold_low)
+        self.tier_badge.setText(tier)
+        fg_col = "#090d12" if tier == "MID" else "#ffffff"
+        self.tier_badge.setStyleSheet(
+            f"padding: 2px 10px; border-radius: 10px; font-weight: 700; "
+            f"background: {_TIER_HEX[tier]}; color: {fg_col};"
+        )
+        self._meta_vals["tier"].setText(
+            f"{tier}  (H < {self._threshold_high:.2f} · M < {self._threshold_low:.2f})"
+        )
 
     def select_patch_by_id(self, patch_id: int) -> dict[str, Any] | None:
         """Programmatically select a patch by ``patch_id`` and refresh quad crops."""

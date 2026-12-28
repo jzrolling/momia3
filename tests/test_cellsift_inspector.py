@@ -356,3 +356,80 @@ def test_mainshell_multichannel_fov_loading_and_open_patch_heatmap(
     finally:
         shell.close()
         qapp.processEvents()
+
+
+def test_live_thresholds_channel_mapping_and_explicit_patch_export(
+    tmp_path: Path, qapp
+):
+    rng = np.random.default_rng(99)
+    h, w = 224, 672
+    bright = rng.integers(1000, 15000, size=(h, w), dtype=np.uint16)
+    af594 = rng.integers(200, 4500, size=(h, w), dtype=np.uint16)
+    dapi = rng.integers(200, 3500, size=(h, w), dtype=np.uint16)
+
+    # 3 patches with continuous scores: 0.25, 0.45, 0.75
+    patches = pl.DataFrame(
+        [
+            {"patch_id": 0, "row": 0, "col": 0, "x": 0, "y": 0, "patch_size": 224, "gate1_status": "Skip", "gate1_dog_edge": 0.0, "cellsift_score": 0.25, "cellsift_tier": "HIGH", "cellsift_accepted": True},
+            {"patch_id": 1, "row": 0, "col": 1, "x": 224, "y": 0, "patch_size": 224, "gate1_status": "Skip", "gate1_dog_edge": 0.0, "cellsift_score": 0.45, "cellsift_tier": "MID", "cellsift_accepted": True},
+            {"patch_id": 2, "row": 0, "col": 2, "x": 448, "y": 0, "patch_size": 224, "gate1_status": "Skip", "gate1_dog_edge": 0.0, "cellsift_score": 0.75, "cellsift_tier": "LOW", "cellsift_accepted": False},
+        ]
+    )
+
+    dlg = CellSiftPatchInspector()
+    try:
+        # >3 channels (5 channels) mapped to 3 semantic roles -> preserves 2 extra channels
+        dlg.set_data(
+            bright=bright,
+            patches_df=patches,
+            nilered=af594,
+            dapi=dapi,
+            threshold_high=0.30,
+            threshold_low=0.60,
+            available_channels=["Phase", "FM464", "Hoechst", "GFP", "Cy5"],
+            channel_map={"bright": "Phase", "nilered": "FM464", "dapi": "Hoechst"},
+            title="5ch-FOV",
+        )
+        qapp.processEvents()
+        assert dlg._patches_df["cellsift_tier"].to_list() == ["HIGH", "MID", "LOW"]
+        assert "2 extra ch (GFP, Cy5)" in dlg.channel_status_banner.text()
+        assert "Pass 2/3" in dlg.pass_rate_badge.text()
+
+        # Live threshold adjustment (in-memory only!): raise HIGH to 0.20 & LOW to 0.40 -> [MID, LOW, LOW]
+        applied: list[tuple[float, float]] = []
+        dlg.apply_thresholds_requested.connect(lambda hi, lo: applied.append((hi, lo)))
+        dlg.set_thresholds(0.20, 0.40)
+        qapp.processEvents()
+        assert dlg._patches_df["cellsift_tier"].to_list() == ["MID", "LOW", "LOW"]
+        assert "Pass 1/3" in dlg.pass_rate_badge.text()
+        assert "0.20" in dlg._legend_labels["HIGH"].text()
+
+        # Apply Thresholds to Workflow button emits exact updated thresholds
+        dlg.apply_thresholds_button.click()
+        assert applied == [(pytest.approx(0.20), pytest.approx(0.40))]
+
+        # <3 channels mapping: set DAPI -> None triggers prominent zero-fill banner & rescore signal
+        rescored: list[dict] = []
+        dlg.channel_mapping_rescore_requested.connect(rescored.append)
+        dlg.dapi_channel_combo.setCurrentIndex(0)  # None (Zero-fill)
+        qapp.processEvents()
+        assert "Missing DNA/DAPI" in dlg.channel_status_banner.text()
+        dlg.rescore_channels_button.click()
+        assert rescored == [{"bright": "Phase", "nilered": "FM464", "dapi": None}]
+
+        # Explicit Patch Export (nothing written automatically before calling export_patches!)
+        export_dir = tmp_path / "exported_patches"
+        assert not export_dir.exists()
+        # Reset thresholds so patch 0 is HIGH (0.25 < 0.30)
+        dlg.set_thresholds(0.30, 0.60)
+        res_exp = dlg.export_patches(export_dir, tiers=("HIGH",), selected_only=False)
+        assert res_exp["n_exported"] == 1
+        csv_path = Path(res_exp["csv_path"])
+        assert csv_path.is_file()
+        exp_df = pl.read_csv(csv_path)
+        assert exp_df.height == 1 and int(exp_df["patch_id"][0]) == 0
+        for col in ("bright_file", "af594_file", "dapi_file", "edge_file", "rgb_file"):
+            assert (export_dir / str(exp_df[col][0])).is_file()
+    finally:
+        dlg.close()
+        qapp.processEvents()

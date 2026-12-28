@@ -1024,8 +1024,14 @@ class Project:
                 if not resolved_plate_dir:
                     resolved_plate_dir = parent_dir.name
 
+            dir_derived_plate = (
+                f"plate{str(resolved_plate_dir).lstrip('#')}"
+                if resolved_plate_dir and re.fullmatch(r"#\d+", str(resolved_plate_dir))
+                else None
+            )
             resolved_plate_id = (
                 plate_id
+                or dir_derived_plate
                 or pmeta.get("plate_id")
                 or pmeta.get("plate")
                 or resolved_plate_dir
@@ -1372,6 +1378,71 @@ class Project:
             )
 
         return pl.DataFrame(out_rows, schema=empty_schema)
+
+    def list_plates(self) -> list[dict[str, Any]]:
+        """List distinct plates in natural order with format, well count, and FOV count."""
+        from momia3.analytics.plate_map import normalize_well_id
+
+        df = self.fovs
+        if df.height == 0:
+            return []
+
+        def _natural_key(s: str) -> tuple[int, str]:
+            m = re.search(r"(\d+)$", s)
+            return (int(m.group(1)), s) if m else (10**9, s)
+
+        by_plate: dict[str, dict[str, Any]] = {}
+        for rec in df.iter_rows(named=True):
+            raw_w = rec.get("well_id") or rec.get("well")
+            w_id = normalize_well_id(raw_w) if raw_w is not None else None
+            if w_id is None:
+                continue
+            pid = str(rec.get("plate_id") or rec.get("plate_dir") or rec.get("plate") or "default")
+            pdir = str(rec.get("plate_dir") or "")
+            pfmt = str(rec.get("plate_format") or "")
+            entry = by_plate.setdefault(
+                pid,
+                {
+                    "plate_id": pid,
+                    "plate_dir": pdir,
+                    "plate_format": pfmt,
+                    "wells": set(),
+                    "n_fovs": 0,
+                    "max_row": "A",
+                    "max_col": 1,
+                },
+            )
+            if pdir and not entry["plate_dir"]:
+                entry["plate_dir"] = pdir
+            if pfmt and not entry["plate_format"]:
+                entry["plate_format"] = pfmt
+            entry["wells"].add(w_id)
+            entry["n_fovs"] += 1
+            if w_id[0] > entry["max_row"]:
+                entry["max_row"] = w_id[0]
+            if w_id[1:].isdigit():
+                col_i = int(w_id[1:])
+                if col_i > entry["max_col"]:
+                    entry["max_col"] = col_i
+
+        result: list[dict[str, Any]] = []
+        for pid in sorted(by_plate.keys(), key=_natural_key):
+            e = by_plate[pid]
+            fmt = e["plate_format"]
+            if e["max_row"] > "H" or e["max_col"] > 12 or "384" in fmt:
+                fmt = "384-well"
+            elif not fmt:
+                fmt = "96-well"
+            result.append(
+                {
+                    "plate_id": pid,
+                    "plate_dir": e["plate_dir"],
+                    "plate_format": fmt,
+                    "n_wells": len(e["wells"]),
+                    "n_fovs": int(e["n_fovs"]),
+                }
+            )
+        return result
 
     def attach_metadata(
         self,

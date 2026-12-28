@@ -8,7 +8,7 @@ Right: Analyze (Presets + Quick Tune + Edit steps popup) and Results tabs.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from qtpy.QtCore import QEvent, QSettings, QSize, QTimer, Qt, Signal
 from qtpy.QtGui import QCursor
@@ -788,6 +788,7 @@ class _AppToolBar(QFrame):
     cell_edit_toggled = Signal(bool)
     inspector_toggled = Signal(bool)
     roi_manager_requested = Signal()
+    plate_map_requested = Signal()
     plugins_requested = Signal()
     theme_settings_requested = Signal()
     theme_quick_selected = Signal(str)
@@ -842,6 +843,14 @@ class _AppToolBar(QFrame):
 
         self.roi_btn = self._tb_btn("image", "ROI", "Open ROI Manager", self.roi_manager_requested.emit)
         lay.addWidget(self.roi_btn)
+        self.plate_map_btn = self._tb_btn(
+            "layers",
+            "Plate Map",
+            "Open interactive 96/384-well Plate Map navigator",
+            self.plate_map_requested.emit,
+        )
+        self.plate_map_btn.setObjectName("PlateMapButton")
+        lay.addWidget(self.plate_map_btn)
         self.plugins_btn = self._tb_btn("plugin", "Plugins", "Open Plugin Manager", self.plugins_requested.emit)
         lay.addWidget(self.plugins_btn)
 
@@ -958,10 +967,12 @@ class MainShell(QWidget):
         self._node_inspector = None
         self._agent_controller = None
         self._cellsift_inspector = None
+        self._plate_viewer = None
         self._last_cellsift_patches = None
         self._last_cellsift_summary: dict[str, Any] = {}
         self._last_cellsift_thresholds: tuple[float, float] = (0.30, 0.60)
         self._last_cellsift_source_key: str | None = None
+        self._last_cellsift_channel_map: dict[str, str | None] | None = None
         self._current_image_path: str | None = None
         self._active_project = None
         self._active_fov_id: int | None = None
@@ -1016,6 +1027,7 @@ class MainShell(QWidget):
         toolbar.workflow_toggled.connect(self.set_workflow_mode)
         toolbar.cell_edit_toggled.connect(self.set_cell_edit_mode)
         toolbar.roi_manager_requested.connect(self.open_roi_manager)
+        toolbar.plate_map_requested.connect(self.open_plate_viewer)
         toolbar.plugins_requested.connect(self.open_plugins)
         toolbar.inspector_toggled.connect(self.set_inspector_visible)
         toolbar.theme_settings_requested.connect(self.open_theme_settings)
@@ -1090,6 +1102,7 @@ class MainShell(QWidget):
             self._plugin_dialog,
             self._roi_window,
             self._cellsift_inspector,
+            self._plate_viewer,
         ):
             if widget is not None:
                 try:
@@ -2601,6 +2614,8 @@ class MainShell(QWidget):
         if self._workflow_dag is not None:
             fov_id = self._dataset_panel.project.active_fov_id if hasattr(self, "_dataset_panel") else None
             self._workflow_dag.set_project_context(project, fov_id=fov_id)
+        if self._plate_viewer is not None and project is not None:
+            self._plate_viewer.set_project(project)
 
     def _on_project_calibration_updated(self, project: Any) -> None:
         self._active_project = project
@@ -2773,21 +2788,21 @@ class MainShell(QWidget):
 
     def _extract_active_cellsift_channels(
         self,
-    ) -> tuple[Any | None, Any | None, Any | None, str]:
-        """Extract current 2D (Bright, AF594, DAPI) planes & title from active HyperView layers."""
+        channel_map: Mapping[str, str | None] | None = None,
+    ) -> tuple[Any | None, Any | None, Any | None, str, list[str], dict[str, str | None]]:
+        """Extract current 2D (Bright, AF594, DAPI) planes, title, available channels & resolved mapping."""
         import numpy as np
 
         self._ensure_hyperview()
         hv = self._viewer_panel._hyperview
         if hv is None or not hv.layers:
-            return None, None, None, ""
+            return None, None, None, "", [], {"bright": None, "nilered": None, "dapi": None}
         step = tuple(hv.viewer.dims.current_step)
 
         def _plane_2d(layer: Any) -> np.ndarray:
             arr = layer.data
             if getattr(arr, "ndim", 2) <= 2:
                 return np.asarray(arr)
-            # Slice leading non-spatial dims using current viewer dims step
             n_lead = arr.ndim - 2
             idx = tuple(
                 int(step[i]) if i < len(step) and 0 <= int(step[i]) < arr.shape[i] else 0
@@ -2795,24 +2810,77 @@ class MainShell(QWidget):
             )
             return np.asarray(arr[idx])
 
-        bright = nilered = dapi = None
-        fallback = None
+        planes_by_name: dict[str, np.ndarray] = {}
+        available_channels: list[str] = []
         for layer in hv.layers:
-            lname = str(layer.name).lower()
-            plane = _plane_2d(layer)
-            if fallback is None:
-                fallback = plane
-            if bright is None and any(k in lname for k in ("bright", "phase", "bf", "trans", "dic", "c00")):
-                bright = plane
-            elif nilered is None and any(k in lname for k in ("af594", "nile", "red", "mcherry", "txred", "membrane", "c01")):
-                nilered = plane
-            elif dapi is None and any(k in lname for k in ("dapi", "blue", "hoechst", "nucleoid", "c02")):
-                dapi = plane
+            name = str(layer.name)
+            if name not in planes_by_name:
+                available_channels.append(name)
+                planes_by_name[name] = _plane_2d(layer)
 
-        if bright is None:
-            bright = fallback
+        # Auto-infer semantic channels first, then apply any explicit overrides
+        auto_b = auto_r = auto_d = None
+        for name in available_channels:
+            lname = name.lower()
+            if auto_b is None and any(k in lname for k in ("bright", "phase", "bf", "trans", "dic", "c00")):
+                auto_b = name
+            elif auto_r is None and any(k in lname for k in ("af594", "nile", "red", "mcherry", "txred", "membrane", "c01")):
+                auto_r = name
+            elif auto_d is None and any(k in lname for k in ("dapi", "blue", "hoechst", "nucleoid", "c02")):
+                auto_d = name
+        if auto_b is None and available_channels:
+            auto_b = available_channels[0]
+
+        if channel_map is not None:
+            sel_b = channel_map.get("bright") if "bright" in channel_map else auto_b
+            sel_r = channel_map.get("nilered") if "nilered" in channel_map else auto_r
+            sel_d = channel_map.get("dapi") if "dapi" in channel_map else auto_d
+            if sel_b not in planes_by_name:
+                sel_b = auto_b
+            if sel_r not in planes_by_name:
+                sel_r = None
+            if sel_d not in planes_by_name:
+                sel_d = None
+        else:
+            sel_b, sel_r, sel_d = auto_b, auto_r, auto_d
+
+        bright = planes_by_name.get(sel_b) if sel_b is not None else None
+        nilered = planes_by_name.get(sel_r) if sel_r is not None else None
+        dapi = planes_by_name.get(sel_d) if sel_d is not None else None
+        resolved_map = {"bright": sel_b, "nilered": sel_r, "dapi": sel_d}
         title = self._viewer_panel._source_label.text().split(" · ")[0]
-        return bright, nilered, dapi, title
+        return bright, nilered, dapi, title, available_channels, resolved_map
+
+    def _apply_cellsift_thresholds_to_workflow(
+        self, threshold_high: float, threshold_low: float
+    ) -> int:
+        """Write tuned CellSift thresholds back into DAG ``segment.cellsift_filter`` node(s)."""
+        th_hi = float(threshold_high)
+        th_lo = float(threshold_low)
+        self._last_cellsift_thresholds = (th_hi, th_lo)
+        updated = 0
+        if self._workflow_dag is not None:
+            for node in self._workflow_dag.workflow.nodes:
+                if node.op == "segment.cellsift_filter":
+                    node.params["threshold_high"] = round(th_hi, 4)
+                    node.params["threshold_low"] = round(th_lo, 4)
+                    updated += 1
+                    if (
+                        self._node_inspector is not None
+                        and getattr(self._node_inspector, "_node", None) is not None
+                        and self._node_inspector._node.id == node.id
+                    ):
+                        self._node_inspector.set_node(
+                            node,
+                            self._node_inspector._desc,
+                            channels=self._workflow_dag.available_channels(),
+                        )
+            if updated > 0:
+                if hasattr(self._workflow_dag, "cache"):
+                    self._workflow_dag.cache.clear()
+                if hasattr(self._workflow_dag, "schedule_roi_refresh"):
+                    self._workflow_dag.schedule_roi_refresh()
+        return updated
 
     def _locate_patch_on_canvas(self, y0: int, y1: int, x0: int, x1: int) -> bool:
         """Center & zoom the main Napari viewport onto the selected CellSift patch bounds."""
@@ -2868,6 +2936,8 @@ class MainShell(QWidget):
         auto_score: bool = True,
         params: Any = None,
         _infer_fn: Any = None,
+        channel_map: Mapping[str, str | None] | None = None,
+        force_rescore: bool = False,
     ) -> Any:
         """Open (or update) the non-modal CellSiftPatchInspector for the active frame.
 
@@ -2878,23 +2948,28 @@ class MainShell(QWidget):
         from ..ops.cellsift import CellSiftParams, cellsift_score
         from .cellsift_inspector import CellSiftPatchInspector
 
-        bright, nilered, dapi, title = self._extract_active_cellsift_channels()
+        bright, nilered, dapi, title, avail_chs, resolved_map = self._extract_active_cellsift_channels(
+            channel_map=channel_map
+        )
         if bright is None:
             QMessageBox.information(self, "CellSift Patch Heatmap", "Load an image or FOV first.")
             return None
 
-        patches = (
-            self._last_cellsift_patches
-            if self._last_cellsift_source_key == self._current_image_path
-            else None
+        same_cache = (
+            (not force_rescore)
+            and (self._last_cellsift_source_key == self._current_image_path)
+            and (
+                channel_map is None
+                or self._last_cellsift_channel_map == resolved_map
+            )
         )
+        patches = self._last_cellsift_patches if same_cache else None
         summary = dict(self._last_cellsift_summary) if patches is not None else {}
         th_hi, th_lo = self._last_cellsift_thresholds
 
         if patches is None and auto_score:
             cfg = params
             if cfg is None:
-                # Inherit parameters from any segment.cellsift_filter node in the active DAG
                 node_params: dict[str, Any] = {}
                 if self._workflow_dag is not None:
                     for n in self._workflow_dag.workflow.nodes:
@@ -2919,6 +2994,7 @@ class MainShell(QWidget):
                 self._last_cellsift_summary = summary
                 self._last_cellsift_thresholds = (th_hi, th_lo)
                 self._last_cellsift_source_key = self._current_image_path
+                self._last_cellsift_channel_map = dict(resolved_map)
             except Exception as exc:
                 QMessageBox.warning(
                     self,
@@ -2935,6 +3011,12 @@ class MainShell(QWidget):
         if self._cellsift_inspector is None:
             dlg = CellSiftPatchInspector(self.tokens, self)
             dlg.locate_patch_requested.connect(self._locate_patch_on_canvas)
+            dlg.apply_thresholds_requested.connect(self._apply_cellsift_thresholds_to_workflow)
+            dlg.channel_mapping_rescore_requested.connect(
+                lambda cmap: self.open_cellsift_patch_inspector(
+                    channel_map=cmap, force_rescore=True
+                )
+            )
             self._cellsift_inspector = dlg
 
         self._cellsift_inspector.set_data(
@@ -2946,11 +3028,60 @@ class MainShell(QWidget):
             threshold_high=th_hi,
             threshold_low=th_lo,
             title=title,
+            available_channels=avail_chs,
+            channel_map=resolved_map,
         )
         self._cellsift_inspector.show()
         self._cellsift_inspector.raise_()
         self._cellsift_inspector.activateWindow()
         return self._cellsift_inspector
+
+    def _on_plate_viewer_load_fov(self, fov_id: int) -> None:
+        proj = self._active_project or self._dataset_panel.project.active_project
+        if proj is None:
+            return
+        self._load_project_fov(proj, int(fov_id))
+
+    def _on_plate_viewer_inspect_patch(self, fov_id: int) -> None:
+        proj = self._active_project or self._dataset_panel.project.active_project
+        if proj is None:
+            return
+        if self._active_fov_id != int(fov_id):
+            self._load_project_fov(proj, int(fov_id))
+        self.open_cellsift_patch_inspector()
+
+    def open_plate_viewer(self) -> Any:
+        """Open (or raise) the non-modal 96/384-well ``PlateViewerDialog`` for the active Project."""
+        from .plate_viewer import PlateViewerDialog
+
+        proj = self._active_project or self._dataset_panel.project.active_project
+        if proj is None:
+            QMessageBox.information(
+                self,
+                "Plate Map",
+                "Open a .momia3 Project containing well metadata first.",
+            )
+            return None
+        if not proj.list_plates():
+            QMessageBox.information(
+                self,
+                "Plate Map",
+                f"Project {proj.name!r} has no parsed well metadata (well_id/well columns).",
+            )
+            return None
+
+        if self._plate_viewer is None:
+            dlg = PlateViewerDialog(proj, self.tokens, parent=self)
+            dlg.fov_load_requested.connect(self._on_plate_viewer_load_fov)
+            dlg.inspect_patch_heatmap_requested.connect(self._on_plate_viewer_inspect_patch)
+            self._plate_viewer = dlg
+        else:
+            self._plate_viewer.set_project(proj)
+
+        self._plate_viewer.show()
+        self._plate_viewer.raise_()
+        self._plate_viewer.activateWindow()
+        return self._plate_viewer
 
     def _on_scene_changed(self, scene_index: int) -> None:
         self._clear_cell_interaction_state(clear_history=True)
@@ -3021,6 +3152,9 @@ class MainShell(QWidget):
         if self._cellsift_inspector is not None:
             self._cellsift_inspector.close()
             self._cellsift_inspector = None
+        if self._plate_viewer is not None:
+            self._plate_viewer.close()
+            self._plate_viewer = None
         hyperview = self._viewer_panel._hyperview
         if hyperview is not None:
             try:

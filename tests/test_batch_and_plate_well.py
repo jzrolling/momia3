@@ -528,6 +528,117 @@ def test_cellsift_first_early_exit_roi_gating_and_cpu_pool(tmp_path: Path, monke
     assert call_idx["i"] == calls_before
 
 
+def test_plate5_misnamed_plate4_no_collision_and_custom_channel_map_batch(
+    tmp_path: Path, monkeypatch
+):
+    """Verify #5 containing plate4-named files maps to plate5, and >3/<3 channel_map works in batch."""
+    from momia3.pipeline.engine import parse_cellsift_channel_map
+
+    assert parse_cellsift_channel_map("bright=Phase,nilered=FM464,dapi=None") == {
+        "bright": "Phase",
+        "nilered": "FM464",
+        "dapi": None,
+    }
+    assert parse_cellsift_channel_map('{"phase": "C0", "membrane": null, "dna": "Hoechst"}') == {
+        "bright": "C0",
+        "nilered": None,
+        "dapi": "Hoechst",
+    }
+
+    # 1) #5 folder containing files whose filename says 'plate4' must resolve to plate_id='plate5'
+    raw_root = tmp_path / "raw_4ch"
+    p4_dir = raw_root / "#4" / "2024-01-22" / "20240118_HT_differetial_plate4_row1-4"
+    p5_dir = raw_root / "#5" / "2024-01-22" / "20240118_HT_differetial_plate4_row5-8"
+    for d, stem in (
+        (p4_dir, "20240118_HT_differetial_plate4_row1-4_S0001(P1-A1)"),
+        (p5_dir, "20240118_HT_differetial_plate4_row5-8_S0001(P1-A1)"),
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+        h, w = 224, 224
+        ph = np.full((h, w), 14000, dtype=np.uint16)
+        ph[70:110, 70:100] = 6000
+        fm = np.full((h, w), 600, dtype=np.uint16)
+        fm[70:110, 70:100] = 4200
+        gfp = np.full((h, w), 300, dtype=np.uint16)
+        gfp[70:110, 70:100] = 2800
+        cy5 = np.full((h, w), 250, dtype=np.uint16)
+        cy5[70:110, 70:100] = 1900
+        tifffile.imwrite(str(d / f"{stem}_C00(Phase)_M0000_ORG.tif"), ph)
+        tifffile.imwrite(str(d / f"{stem}_C01(FM464)_M0000_ORG.tif"), fm)
+        tifffile.imwrite(str(d / f"{stem}_C02(GFP)_M0000_ORG.tif"), gfp)
+        tifffile.imwrite(str(d / f"{stem}_C03(Cy5)_M0000_ORG.tif"), cy5)
+
+    proj = Project.create(tmp_path / "proj_4ch.momia3", pixel_microns=0.065, raw_roots={"RAW_ROOT": raw_root})
+    fovs, skipped = proj.register_multichannel_fovs(
+        raw_root,
+        required_channels=("Phase", "FM464", "GFP", "Cy5"),
+        channel_order=("Phase", "FM464", "GFP", "Cy5"),
+    )
+    assert skipped.height == 0 and fovs.height == 2
+    plates = {r["plate_dir"]: r["plate_id"] for r in fovs.iter_rows(named=True)}
+    assert plates == {"#4": "plate4", "#5": "plate5"}
+
+    # 2) Run batch with >3 channels (4 channels total) mapping only Phase + FM464 (DAPI=None) into CellSift,
+    #    while preserving extra GFP channel for downstream multi_measure!
+    seen_missing: list[list[str]] = []
+    orig_score = cs_scorer.CellSiftScorer.score_frame
+
+    def fake_predict(self, rgba_patches, *, batch_size=128, half=True):
+        del batch_size, half
+        return np.full(np.asarray(rgba_patches).shape[0], 0.12, dtype=np.float32)
+
+    def spy_score(self, *a, **kw):
+        out = orig_score(self, *a, **kw)
+        seen_missing.append(list(out["summary"]["missing_channels"]))
+        return out
+
+    monkeypatch.setattr(cs_scorer.CellSiftScorer, "predict_rgba_batches", fake_predict)
+    monkeypatch.setattr(cs_scorer.CellSiftScorer, "score_frame", spy_score)
+
+    wf = DagWorkflow(
+        name="custom_4ch_map",
+        nodes=[
+            DagNodeSpec("src_ph", "gui.channel_source", "Phase", {"channel": "Phase"}, 0, 0),
+            DagNodeSpec("src_fm", "gui.channel_source", "FM464", {"channel": "FM464"}, 0, 100),
+            DagNodeSpec("src_gfp", "gui.channel_source", "GFP", {"channel": "GFP"}, 0, 200),
+            DagNodeSpec("thr", "segment.threshold_segment", "Thr", {"method": "otsu", "dark_foreground": True, "min_size": 20}, 150, 0),
+            DagNodeSpec("m2l", "segment.mask_to_labels", "Labels", {"min_size": 20}, 300, 0),
+            DagNodeSpec("cs", "segment.cellsift_filter", "CellSift", {"patch_size": 224, "cover_edges": False}, 450, 0),
+            DagNodeSpec("meas", "gui.multi_measure", "Measure", {"pixel_microns": 0.065}, 600, 0),
+        ],
+        edges=[
+            DagEdgeSpec("src_ph", "image", "thr", "image"),
+            DagEdgeSpec("thr", "mask", "m2l", "mask"),
+            DagEdgeSpec("src_ph", "image", "cs", "image"),
+            DagEdgeSpec("m2l", "labels", "cs", "labels"),
+            DagEdgeSpec("cs", "labels", "meas", "labels"),
+            DagEdgeSpec("src_ph", "image", "meas", "ch_1"),
+            DagEdgeSpec("src_fm", "image", "meas", "ch_2"),
+            DagEdgeSpec("src_gfp", "image", "meas", "ch_3"),
+        ],
+        active_node="meas",
+    )
+    recipe = export_workflow_json(wf)
+
+    res = run_project_dag_batch(
+        recipe,
+        proj.root,
+        cellsift_first=True,
+        cpu_workers=1,
+        cellsift_channel_map="bright=Phase,nilered=FM464,dapi=None",
+        chunk_size=2,
+        resume=False,
+    )
+    assert res.outputs["dag_batch"]["n_fovs_failed"] == 0
+    assert res.outputs["dag_batch"]["n_fovs_computed"] == 2
+    # CellSift received Phase + FM464 with ONLY dapi missing (zero-filled)
+    assert seen_missing == [["dapi"], ["dapi"]]
+    # Extra GFP channel was preserved intact for downstream measurement!
+    cells = Project.open(proj.root, read_only=True).scan_cells().collect()
+    assert cells.height == 2
+    assert "GFP_mean" in cells.columns and float(cells["GFP_mean"].mean()) > 2000.0
+
+
 _REAL_PLATE7_DIR = Path(
     r"E:\Research\zxy\projects\OmniMOMIA\momia2-gui-main\stage0_cellsift\data\original\#7"
 )

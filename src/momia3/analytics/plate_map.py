@@ -325,11 +325,18 @@ def parse_filename_metadata(
             extracted["well_row"] = well_row
             extracted["well_col"] = well_col
             extracted["plate_format"] = "96-well"
-            if "plate" in extracted and "plate_id" not in extracted:
-                extracted["plate_id"] = str(extracted["plate"])
             m_pdir = _PLATE_DIR_RE.search(norm_rel)
             if m_pdir and "plate_dir" not in extracted:
                 extracted["plate_dir"] = m_pdir.group(1)
+            if "plate" in extracted:
+                extracted["filename_plate"] = str(extracted["plate"])
+            if "plate_id" not in extracted:
+                if "plate_dir" in extracted and re.fullmatch(r"#\d+", str(extracted["plate_dir"])):
+                    # Physical plate directory '#N' is authoritative over occasional filename typos
+                    # (e.g. '#5' containing sub-scans misnamed 'plate4').
+                    extracted["plate_id"] = f"plate{str(extracted['plate_dir']).lstrip('#')}"
+                elif "plate" in extracted:
+                    extracted["plate_id"] = str(extracted["plate"])
         elif "well" in extracted:
             well_norm = normalize_well_id(extracted["well"])
         elif "row" in extracted and "col" in extracted:

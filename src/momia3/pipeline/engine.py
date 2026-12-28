@@ -89,6 +89,7 @@ __all__ = [
     "StepRecord",
     "is_dag_pipeline",
     "load_pipeline",
+    "parse_cellsift_channel_map",
     "run",
     "run_project_dag_batch",
     "validate",
@@ -530,6 +531,138 @@ def _load_fov_frames(
 
 
 _WORKER_DAG_CACHE: dict[str, tuple[Any, Mapping[str, Any], list[str], str | None]] = {}
+
+
+def parse_cellsift_channel_map(
+    spec: Mapping[str, str | None] | str | None,
+) -> dict[str, str | None] | None:
+    """Parse explicit CellSift semantic channel mapping (dict, JSON, or ``'bright=Phase,nilered=FM464,dapi=None'``).
+
+    Returns normalized keys ``{'bright', 'nilered', 'dapi'}`` (subset of keys specified)
+    where ``None`` / ``'none'`` / ``''`` explicitly disables an optional channel (zero-filled).
+    """
+    if spec is None:
+        return None
+    raw_map: dict[str, Any]
+    if isinstance(spec, str):
+        text = spec.strip()
+        if not text:
+            return None
+        if text.startswith("{"):
+            parsed = json.loads(text)
+            if not isinstance(parsed, Mapping):
+                raise ValueError(f"cellsift channel map JSON must be an object, got {type(parsed).__name__}")
+            raw_map = dict(parsed)
+        else:
+            raw_map = {}
+            for item in text.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if "=" not in item:
+                    raise ValueError(
+                        f"Invalid cellsift channel entry {item!r}; expected 'role=ChannelName' (e.g. 'bright=Phase,nilered=AF594,dapi=None')"
+                    )
+                k, v = item.split("=", 1)
+                raw_map[k.strip()] = v.strip()
+    elif isinstance(spec, Mapping):
+        raw_map = dict(spec)
+    else:
+        raise TypeError(f"Unsupported cellsift_channel_map type: {type(spec).__name__}")
+
+    aliases = {
+        "bright": "bright",
+        "phase": "bright",
+        "bf": "bright",
+        "image": "bright",
+        "g": "bright",
+        "nilered": "nilered",
+        "membrane": "nilered",
+        "af594": "nilered",
+        "red": "nilered",
+        "r": "nilered",
+        "dapi": "dapi",
+        "dna": "dapi",
+        "nucleoid": "dapi",
+        "blue": "dapi",
+        "b": "dapi",
+    }
+    out: dict[str, str | None] = {}
+    for k, v in raw_map.items():
+        canon = aliases.get(str(k).strip().lower())
+        if canon is None:
+            raise ValueError(
+                f"Unknown CellSift channel role {k!r}; expected bright/phase, nilered/membrane/af594, or dapi/dna"
+            )
+        if v is None:
+            out[canon] = None
+        else:
+            sv = str(v).strip()
+            out[canon] = None if (not sv or sv.lower() in ("none", "null", "-")) else sv
+    return out or None
+
+
+def _apply_cellsift_channel_map_to_pipeline(
+    pipeline: Mapping[str, Any],
+    channel_map: Mapping[str, str | None] | None,
+) -> dict[str, Any]:
+    """Return a copy of ``pipeline`` with CellSift's 1..3 channel wires rebound to ``channel_map``.
+
+    Leaves all extra channels (e.g. >3 channels wired into downstream measurement) untouched.
+    """
+    if not channel_map:
+        return dict(pipeline)
+    steps_orig = pipeline.get("steps")
+    if not isinstance(steps_orig, list):
+        return dict(pipeline)
+
+    steps = [json.loads(json.dumps(s)) for s in steps_orig]
+    existing_ids = {str(s.get("id", "")) for s in steps if isinstance(s, Mapping)}
+    ch_to_src_id: dict[str, str] = {}
+    for s in steps:
+        if isinstance(s, Mapping) and s.get("op") == "gui.channel_source":
+            ch_val = str((s.get("params") or {}).get("channel") or "")
+            if ch_val and ch_val not in ch_to_src_id:
+                ch_to_src_id[ch_val] = str(s["id"])
+
+    def _ensure_source_node(ch_name: str) -> str:
+        if ch_name in ch_to_src_id:
+            return ch_to_src_id[ch_name]
+        safe = "".join(c if c.isalnum() else "_" for c in ch_name).strip("_") or "ch"
+        cand = f"cs_src_{safe}"
+        i = 1
+        while cand in existing_ids:
+            i += 1
+            cand = f"cs_src_{safe}_{i}"
+        existing_ids.add(cand)
+        steps.insert(
+            0,
+            {"id": cand, "op": "gui.channel_source", "params": {"channel": ch_name}},
+        )
+        ch_to_src_id[ch_name] = cand
+        return cand
+
+    port_for_role = {"bright": "image", "nilered": "nilered", "dapi": "dapi"}
+    for s in steps:
+        if not isinstance(s, Mapping) or s.get("op") != "segment.cellsift_filter":
+            continue
+        inputs = dict(s.get("inputs") or {})
+        for role, port in port_for_role.items():
+            if role not in channel_map:
+                continue
+            target_ch = channel_map[role]
+            if target_ch is None:
+                if port == "image":
+                    raise ValueError("CellSift 'bright' channel mapping cannot be None.")
+                inputs.pop(port, None)
+            else:
+                src_nid = _ensure_source_node(target_ch)
+                inputs[port] = f"{src_nid}.image"
+        s["inputs"] = inputs
+
+    out = dict(pipeline)
+    out["steps"] = steps
+    return out
 
 
 def _can_spawn_process_pool() -> bool:
@@ -1136,6 +1269,7 @@ def run_project_dag_batch(
     n_workers: int = 1,
     cpu_workers: int = 8,
     cellsift_first: bool = True,
+    cellsift_channel_map: Mapping[str, str | None] | str | None = None,
     prefetch_workers: int = 4,
     chunk_size: int = 32,
     resume: bool = True,
@@ -1162,6 +1296,10 @@ def run_project_dag_batch(
         pipeline_dict: dict[str, Any] = dict(load_pipeline(pipeline))
     else:
         pipeline_dict = dict(pipeline)
+
+    parsed_cmap = parse_cellsift_channel_map(cellsift_channel_map)
+    if parsed_cmap:
+        pipeline_dict = _apply_cellsift_channel_map_to_pipeline(pipeline_dict, parsed_cmap)
 
     proj_path = Path(project_dir).resolve()
     errors = _validate_dag_pipeline(pipeline_dict, project=proj_path)
@@ -1339,7 +1477,16 @@ def _run_dag_on_project(
                 if len(fids_sorted) == 1
                 else f"chunk_fov_{fids_sorted[0]:06d}_{fids_sorted[-1]:06d}"
             )
-            proj.write_cells(merged_chunk, partition_key=part_key, channels=proj.channels)
+            measured_cols = set(merged_chunk.columns)
+            measured_chs = [
+                ch
+                for ch in proj.channels
+                if all(
+                    f"{ch}_{st}" in measured_cols
+                    for st in ("mean", "max", "min", "std", "p25", "p75", "integrated")
+                )
+            ]
+            proj.write_cells(merged_chunk, partition_key=part_key, channels=measured_chs)
             n_tables += 1
 
         if chunk_fov_metrics_buf:
@@ -2317,6 +2464,7 @@ def run(
     prefetch_workers: int = 4,
     cpu_workers: int = 8,
     cellsift_first: bool = True,
+    cellsift_channel_map: Mapping[str, str | None] | str | None = None,
     fov_ids: Sequence[int] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
@@ -2359,6 +2507,10 @@ def run(
         project_dir = Path(str(pipeline["project"]))
         if not project_dir.is_absolute():
             project_dir = (base_dir / project_dir).resolve()
+
+    parsed_cmap = parse_cellsift_channel_map(cellsift_channel_map)
+    if parsed_cmap and is_dag_pipeline(pipeline):
+        pipeline = _apply_cellsift_channel_map_to_pipeline(pipeline, parsed_cmap)
 
     errors = validate(pipeline, project=project_dir)
     if errors:
