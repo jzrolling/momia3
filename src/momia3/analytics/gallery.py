@@ -28,9 +28,10 @@ from __future__ import annotations
 import math
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -182,7 +183,23 @@ def _to_polars(table: Any) -> pl.DataFrame:
     return pl.from_arrow(table)
 
 
-def ensure_cell_gallery_table(df: Any) -> pl.DataFrame:
+def _is_normalized_gallery_table(df: pl.DataFrame) -> bool:
+    """Fast O(1) schema check skipping redundant passes on already-normalized large tables."""
+    sch = df.schema
+    return (
+        sch.get("cell_uid") == pl.UInt64
+        and sch.get("fov_id") == pl.UInt32
+        and sch.get("frame") == pl.UInt32
+        and sch.get("label") == pl.UInt32
+        and sch.get("qc_flag") in (pl.Utf8, pl.String)
+        and sch.get("is_artifact") == pl.Boolean
+        and sch.get("include") == pl.Boolean
+        and df["cell_uid"].null_count() == 0
+        and df["qc_flag"].null_count() == 0
+    )
+
+
+def ensure_cell_gallery_table(df: Any, *, fast_check: bool = False) -> pl.DataFrame:
     """Normalize a cells table for scatter brushing, gallery browsing, and QC.
 
     Guarantees:
@@ -195,6 +212,8 @@ def ensure_cell_gallery_table(df: Any) -> pl.DataFrame:
       ``include`` (``Boolean`` == ``qc_flag == "valid"``).
     """
     work = _to_polars(df)
+    if fast_check and _is_normalized_gallery_table(work):
+        return work
     n = work.height
     if n == 0:
         exprs: list[pl.Series] = []
@@ -314,6 +333,37 @@ def ensure_cell_gallery_table(df: Any) -> pl.DataFrame:
     return work
 
 
+def _column_axis_health(df: pl.DataFrame, col: str) -> tuple[bool, bool]:
+    """Return ``(has_signal, has_extreme_outlier)`` via fast O(min(N, 20000)) sampling."""
+    if df.height < 2 or col not in df.columns:
+        return (False, False)
+    s = df[col]
+    step = max(1, df.height // 20_000)
+    sample = s.gather_every(step) if step > 1 else s
+    arr = sample.cast(pl.Float64, strict=False).to_numpy()
+    fin = arr[np.isfinite(arr)]
+    if fin.size < 2:
+        return (False, False)
+    p0_1, p1, p50, p99, p99_9 = np.percentile(fin, [0.1, 1.0, 50.0, 99.0, 99.9])
+    amin = float(fin.min())
+    amax = float(fin.max())
+    # Also check full-column min/max so a single sentinel outlier in 188k rows is never missed!
+    try:
+        full_min_v = s.min()
+        full_max_v = s.max()
+        if full_min_v is not None and math.isfinite(float(full_min_v)):
+            amin = min(amin, float(full_min_v))
+        if full_max_v is not None and math.isfinite(float(full_max_v)):
+            amax = max(amax, float(full_max_v))
+    except Exception:
+        pass
+    has_signal = (amax - amin) > 1e-9 and (float(p99_9) - float(p0_1)) > 1e-9
+    core_scale = max(abs(float(p99_9)), abs(float(p0_1)), abs(float(p50)), abs(float(p99) - float(p1)), 1.0)
+    max_abs = max(abs(amin), abs(amax))
+    has_extreme = bool(max_abs >= 1e5 and max_abs > 1000.0 * core_scale)
+    return (has_signal, has_extreme)
+
+
 def discover_scatter_columns(df: pl.DataFrame) -> dict[str, Any]:
     """Identify numeric axes, color columns, categorical columns, and smart defaults."""
     numeric_cols: list[str] = []
@@ -341,25 +391,53 @@ def discover_scatter_columns(df: pl.DataFrame) -> dict[str, Any]:
             if fb in df.columns and fb not in numeric_cols:
                 numeric_cols.append(fb)
 
-    # Axis priority: UMAP -> PCA -> morphology pairs -> first two numeric
-    default_x: str | None = None
-    default_y: str | None = None
-    for cx, cy in (
+    # Lazily evaluate column health to avoid sentinel-outlier columns (e.g. 1.5e+09) as default axes
+    health_cache: dict[str, tuple[bool, bool]] = {}
+
+    def _healthy(col: str) -> bool:
+        if col not in health_cache:
+            health_cache[col] = _column_axis_health(df, col)
+        sig, extreme = health_cache[col]
+        return sig and not extreme
+
+    def _has_sig(col: str) -> bool:
+        if col not in health_cache:
+            health_cache[col] = _column_axis_health(df, col)
+        return health_cache[col][0]
+
+    candidate_pairs = (
         ("umap_1", "umap_2"),
         ("pca_1", "pca_2"),
         ("length_um", "area"),
         ("area", "eccentricity"),
         ("major_axis_length", "minor_axis_length"),
+        ("area", "aspect_ratio"),
         ("area", "solidity"),
-    ):
-        if cx in numeric_cols and cy in numeric_cols:
+    )
+
+    # Pass 1: prefer clean, outlier-free pairs
+    default_x: str | None = None
+    default_y: str | None = None
+    for cx, cy in candidate_pairs:
+        if cx in numeric_cols and cy in numeric_cols and _healthy(cx) and _healthy(cy):
             default_x, default_y = cx, cy
             break
+    # Pass 2: any two healthy numeric columns
+    if default_x is None and numeric_cols:
+        healthy_cols = [c for c in numeric_cols if _healthy(c)]
+        if len(healthy_cols) >= 2:
+            default_x, default_y = healthy_cols[0], healthy_cols[1]
+    # Pass 3: fallback to preferred pairs with signal (robust bounds will still clip outliers)
+    if default_x is None:
+        for cx, cy in candidate_pairs:
+            if cx in numeric_cols and cy in numeric_cols and _has_sig(cx) and _has_sig(cy):
+                default_x, default_y = cx, cy
+                break
     if default_x is None and numeric_cols:
         default_x = numeric_cols[0]
         default_y = numeric_cols[1] if len(numeric_cols) > 1 else numeric_cols[0]
 
-    # Preferred default color column
+    # Preferred default color column (skip extreme sentinel columns as default color)
     default_color: str | None = None
     for cand in (
         "cluster",
@@ -374,8 +452,9 @@ def discover_scatter_columns(df: pl.DataFrame) -> dict[str, Any]:
         "eccentricity",
     ):
         if cand in color_cols:
-            # Skip single-value qc_flag if a richer feature is available
             if cand == "qc_flag" and df.height > 0 and df[cand].n_unique() <= 1:
+                continue
+            if cand in numeric_cols and cand not in categorical_cols and not _healthy(cand):
                 continue
             default_color = cand
             break
@@ -579,18 +658,32 @@ def resolve_cell_outline_local(
 
 
 def _robust_limits(arr: np.ndarray) -> tuple[float, float]:
-    """Fast percentile contrast range (p1..p99.5) via strided subsampling."""
+    """Fast contrast range (p1..p99.5) via >=8x8 strided subsampling (64x fewer px, <1 ms)."""
     a = np.asarray(arr)
     if a.size == 0:
         return (0.0, 1.0)
-    step = max(1, int(math.sqrt(a.size / 65536.0)))
-    sample = a[::step, ::step] if a.ndim == 2 else a.ravel()[::step]
-    sample_f = sample.astype(np.float32, copy=False)
-    fin = sample_f[np.isfinite(sample_f)]
-    if fin.size == 0:
+    if a.ndim == 2:
+        h, w = a.shape
+        if h >= 128 and w >= 128:
+            step = max(8, int(math.sqrt(a.size / 32768.0)))
+        else:
+            step = 1
+        sample = a[::step, ::step].ravel()
+    else:
+        step = max(1, a.size // 32768)
+        sample = a.ravel()[::step]
+    if np.issubdtype(sample.dtype, np.floating):
+        fin = sample[np.isfinite(sample)]
+    else:
+        fin = sample
+    n = fin.size
+    if n == 0:
         return (0.0, 1.0)
-    lo, hi = np.percentile(fin, [1.0, 99.5])
-    lo_f, hi_f = float(lo), float(hi)
+    k_lo = max(0, min(n - 1, int(0.01 * (n - 1))))
+    k_hi = max(0, min(n - 1, int(0.995 * (n - 1))))
+    part = np.partition(fin, (k_lo, k_hi))
+    lo_f = float(part[k_lo])
+    hi_f = float(part[k_hi])
     if hi_f - lo_f < 1e-6:
         lo_f = float(fin.min())
         hi_f = float(fin.max())
@@ -863,7 +956,19 @@ class CachedFrame:
 
 
 class GalleryFrameProvider:
-    """Thread-safe bounded LRU frame cache uniting active viewer frames and ``Project``."""
+    """Thread-safe bounded LRU frame cache uniting active viewer frames and ``Project``.
+
+    Optimized for large multi-FOV projects (e.g. 1,000+ FOVs of 2208x2752 images):
+    - Caches ``fovs.parquet`` metadata and calibration flags once on ``set_project``.
+    - Loads only the requested channel(s) on demand (never decodes unused channels).
+    - Fast path skips full-frame ``labels`` decompression and full-image
+      ``LabelBBoxCache`` builds whenever table rows carry ``bbox``/``centroid``;
+      when ``outline`` is missing in table rows and outline overlay is enabled,
+      reads only a tiny local Zarr chunk slice around the cell's bbox.
+    - Independently caches strided ``(fov_id, frame, channel) -> (lo, hi)``
+      contrast limits (capacity 512) to avoid recomputing percentiles.
+    - Supports multi-threaded per-FOV parallel prefetch + progressive batching.
+    """
 
     def __init__(
         self,
@@ -871,15 +976,24 @@ class GalleryFrameProvider:
         *,
         calibrated: bool = False,
         labels_layer: str | None = None,
-        max_frames: int = 8,
+        max_frames: int = 16,
+        max_limits_cache: int = 512,
     ) -> None:
         self._lock = threading.RLock()
-        self._project: Any | None = project
+        self._project: Any | None = None
         self._calibrated = bool(calibrated)
         self._labels_layer = labels_layer
         self._max_frames = max(1, int(max_frames))
+        self._max_limits_cache = max(256, int(max_limits_cache))
         self._memory_frames: dict[tuple[int, int], CachedFrame] = {}
         self._lru_cache: OrderedDict[tuple[int, int], CachedFrame] = OrderedDict()
+        self._limits_cache: OrderedDict[tuple[int, int, str], tuple[float, float]] = OrderedDict()
+        self._fov_meta_cache: dict[int, dict[str, Any]] = {}
+        self._cal_info: dict[str, set[str]] = {"basic": set(), "picasso": set(), "alignment": set()}
+        self._resolved_label_layers: dict[int, str | None] = {}
+        self.full_label_loads: int = 0
+        if project is not None:
+            self.set_project(project, calibrated=calibrated, labels_layer=labels_layer)
 
     @property
     def project(self) -> Any | None:
@@ -896,11 +1010,31 @@ class GalleryFrameProvider:
         calibrated: bool = False,
         labels_layer: str | None = None,
     ) -> None:
+        fov_meta: dict[int, dict[str, Any]] = {}
+        cal_info: dict[str, set[str]] = {"basic": set(), "picasso": set(), "alignment": set()}
+        if project is not None:
+            try:
+                fov_df = project.fovs
+                for row in fov_df.iter_rows(named=True):
+                    fid = int(row["fov_id"])
+                    fov_meta[fid] = dict(row)
+            except Exception:
+                fov_meta = {}
+            try:
+                cals = project.list_calibrations()
+                for k in ("basic", "picasso", "alignment"):
+                    cal_info[k] = set(str(x) for x in cals.get(k, ()))
+            except Exception:
+                pass
         with self._lock:
             self._project = project
             self._calibrated = bool(calibrated)
             self._labels_layer = labels_layer
             self._lru_cache.clear()
+            self._limits_cache.clear()
+            self._fov_meta_cache = fov_meta
+            self._cal_info = cal_info
+            self._resolved_label_layers.clear()
 
     def set_memory_frame(
         self,
@@ -939,7 +1073,28 @@ class GalleryFrameProvider:
         with self._lock:
             self._memory_frames[(int(fov_id), int(frame))] = entry
             self._lru_cache.pop((int(fov_id), int(frame)), None)
+            for cname, lim in limits.items():
+                self._store_limit_locked(int(fov_id), int(frame), cname, lim)
         return entry
+
+    def _store_limit_locked(self, fov_id: int, frame: int, channel: str, lim: tuple[float, float]) -> None:
+        key = (int(fov_id), int(frame), str(channel))
+        self._limits_cache[key] = lim
+        self._limits_cache.move_to_end(key)
+        while len(self._limits_cache) > self._max_limits_cache:
+            self._limits_cache.popitem(last=False)
+
+    def _get_or_compute_limit(self, fov_id: int, frame: int, channel: str, arr_2d: np.ndarray) -> tuple[float, float]:
+        key = (int(fov_id), int(frame), str(channel))
+        with self._lock:
+            cached = self._limits_cache.get(key)
+            if cached is not None:
+                self._limits_cache.move_to_end(key)
+                return cached
+        lim = _robust_limits(arr_2d)
+        with self._lock:
+            self._store_limit_locked(fov_id, frame, channel, lim)
+        return lim
 
     def clear_memory_frames(self) -> None:
         with self._lock:
@@ -948,10 +1103,16 @@ class GalleryFrameProvider:
     def clear_cache(self) -> None:
         with self._lock:
             self._lru_cache.clear()
+            self._limits_cache.clear()
+            self._resolved_label_layers.clear()
 
     def cached_frame_keys(self) -> list[tuple[int, int]]:
         with self._lock:
             return list(self._lru_cache.keys())
+
+    def limits_cache_size(self) -> int:
+        with self._lock:
+            return len(self._limits_cache)
 
     def available_channels(self) -> list[str]:
         with self._lock:
@@ -959,16 +1120,121 @@ class GalleryFrameProvider:
                 first = next(iter(self._memory_frames.values()))
                 if first.channel_order:
                     return list(first.channel_order)
+            if self._project is not None and getattr(self._project, "channels", ()):
+                return [str(c) for c in self._project.channels]
             if self._lru_cache:
                 first = next(iter(self._lru_cache.values()))
                 if first.channel_order:
                     return list(first.channel_order)
-            if self._project is not None and getattr(self._project, "channels", ()):
-                return [str(c) for c in self._project.channels]
             return []
 
-    def get_frame(self, fov_id: int, frame: int = 0) -> CachedFrame | None:
-        """Fetch ``(fov_id, frame)`` from memory or lazily from ``Project`` with LRU caching."""
+    def _open_project_raw_fast(self, project: Any, fov_id: int) -> Any:
+        """Open raw FOV image while bypassing repeated ``fovs.parquet`` disk reads."""
+        with self._lock:
+            row = self._fov_meta_cache.get(int(fov_id))
+        if row is not None and not row.get("channel_uris"):
+            try:
+                from momia3 import io as _io
+
+                path = project.resolve_source_uri(row["source_uri"])
+                return _io.open_image(path, scene=int(row.get("scene_index") or 0))
+            except Exception:
+                pass
+        return project.open_raw_fov(int(fov_id))
+
+    def _has_calibration_fast(self, fov_id: int) -> bool:
+        with self._lock:
+            if not self._calibrated:
+                return False
+            row = self._fov_meta_cache.get(int(fov_id))
+            batch_id = row.get("batch_id") if row else None
+            basic_key = str(batch_id) if batch_id else "default"
+            if basic_key in self._cal_info["basic"]:
+                return True
+            if batch_id and str(batch_id) in self._cal_info["picasso"]:
+                return True
+            if "channel_drift" in self._cal_info["alignment"]:
+                return True
+            return False
+
+    def _resolve_label_layer_cached(self, project: Any, fov_id: int, preferred: str | None) -> str | None:
+        fid = int(fov_id)
+        with self._lock:
+            if fid in self._resolved_label_layers:
+                return self._resolved_label_layers[fid]
+        resolved: str | None = None
+        try:
+            if project.has_labels(fid):
+                resolved = project.resolve_labels_layer(fid, preferred=preferred)
+        except Exception:
+            resolved = None
+        with self._lock:
+            self._resolved_label_layers[fid] = resolved
+        return resolved
+
+    def _extract_local_zarr_outline(
+        self,
+        project: Any,
+        fov_id: int,
+        frame: int,
+        label: int,
+        bbox_yx: tuple[int, int, int, int],
+        crop_origin_yx: tuple[int, int],
+    ) -> np.ndarray | None:
+        """Read ONLY a tiny local Zarr chunk slice around ``bbox_yx`` to extract cell contour."""
+        if label <= 0:
+            return None
+        resolved = self._resolve_label_layer_cached(project, fov_id, self._labels_layer)
+        if resolved is None:
+            return None
+        try:
+            z_arr = project.store.labels(int(fov_id), layer=resolved)
+            h, w = int(z_arr.shape[-2]), int(z_arr.shape[-1])
+            y0, y1, x0, x1 = bbox_yx
+            ly0 = max(0, int(y0) - 2)
+            ly1 = min(h, int(y1) + 2)
+            lx0 = max(0, int(x0) - 2)
+            lx1 = min(w, int(x1) + 2)
+            if ly1 <= ly0 or lx1 <= lx0:
+                return None
+            if z_arr.ndim == 3:
+                t_idx = max(0, min(int(frame), int(z_arr.shape[0]) - 1))
+                sub = np.asarray(z_arr[t_idx, ly0:ly1, lx0:lx1])
+            elif z_arr.ndim == 2:
+                sub = np.asarray(z_arr[ly0:ly1, lx0:lx1])
+            else:
+                return None
+            mask = (sub == int(label)).astype(np.float32)
+            if not np.any(mask):
+                return None
+            from skimage import measure as ski_measure
+
+            contours = ski_measure.find_contours(mask, level=0.5)
+            if not contours:
+                return None
+            longest = max(contours, key=len)
+            pts = np.asarray(longest, dtype=np.float32)
+            pts[:, 0] += float(ly0 - crop_origin_yx[0])
+            pts[:, 1] += float(lx0 - crop_origin_yx[1])
+            return pts
+        except Exception:
+            return None
+
+    def get_frame(
+        self,
+        fov_id: int,
+        frame: int = 0,
+        *,
+        display_mode: Literal["channel", "composite"] = "channel",
+        channel_name: str | None = None,
+        load_full_labels: bool = False,
+    ) -> CachedFrame | None:
+        """Fetch ``(fov_id, frame)`` from memory or lazily from ``Project`` with LRU caching.
+
+        By default, ``load_full_labels=False`` skips full-frame ``labels`` decompression
+        and full-image ``LabelBBoxCache`` construction on Project FOVs, and decodes only
+        the requested channel(s) on demand.
+        """
         key = (int(fov_id), int(frame))
         with self._lock:
             if key in self._memory_frames:
@@ -976,19 +1242,36 @@ class GalleryFrameProvider:
             cached = self._lru_cache.get(key)
             if cached is not None:
                 self._lru_cache.move_to_end(key)
-                return cached
+                need_more_channels = False
+                if display_mode == "composite":
+                    if len(cached.channels) < len(cached.channel_order):
+                        need_more_channels = True
+                elif channel_name and channel_name in cached.channel_order and channel_name not in cached.channels:
+                    need_more_channels = True
+                need_labels = load_full_labels and cached.labels_2d is None
+                if not need_more_channels and not need_labels:
+                    return cached
             proj = self._project
             use_cal = self._calibrated
             lbl_layer = self._labels_layer
 
         if proj is None:
-            # Fallback to single registered memory frame when fov_id in table is 0/unmatched
             with self._lock:
                 if len(self._memory_frames) == 1:
                     return next(iter(self._memory_frames.values()))
             return None
 
-        loaded = self._load_project_frame(proj, int(fov_id), int(frame), use_cal, lbl_layer)
+        loaded = self._load_project_frame(
+            proj,
+            int(fov_id),
+            int(frame),
+            use_cal,
+            lbl_layer,
+            existing=cached,
+            display_mode=display_mode,
+            channel_name=channel_name,
+            load_full_labels=load_full_labels,
+        )
         if loaded is None:
             return None
 
@@ -1000,63 +1283,198 @@ class GalleryFrameProvider:
         return loaded
 
     @staticmethod
+    def _close_loaded_handles(loaded: Any) -> None:
+        keep = getattr(loaded, "keepalive", None)
+        if keep is None:
+            return
+        items = keep if isinstance(keep, (tuple, list)) else (keep,)
+        for obj in items:
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _load_tiff_fast(
+        self,
+        path: Path,
+        scene_index: int,
+        frame: int,
+        *,
+        project_channels: tuple[str, ...],
+        display_mode: Literal["channel", "composite"],
+        channel_name: str | None,
+    ) -> tuple[dict[str, np.ndarray], tuple[str, ...]] | None:
+        """Fast direct ``tifffile.TiffFile`` read bypassing Zarr/OME-XML overhead & leaking handles."""
+        low = path.name.lower()
+        if not any(low.endswith(sfx) for sfx in (".tif", ".tiff")):
+            return None
+        try:
+            import tifffile
+
+            with tifffile.TiffFile(str(path)) as tif:
+                if not tif.series or scene_index >= len(tif.series):
+                    return None
+                series = tif.series[scene_index]
+                axes = str(series.axes or "").upper()
+                shape = tuple(int(s) for s in series.shape)
+                if len(shape) < 2:
+                    return None
+
+                if "C" in axes:
+                    c_pos = axes.index("C")
+                    n_ch = shape[c_pos]
+                else:
+                    c_pos = -1
+                    n_ch = 1
+
+                if project_channels and len(project_channels) == n_ch:
+                    all_names = tuple(project_channels)
+                elif n_ch == 1:
+                    all_names = (project_channels[0],) if project_channels else ("Channel 0",)
+                else:
+                    all_names = tuple(f"Channel {i}" for i in range(n_ch))
+
+                if display_mode == "composite":
+                    target_indices = list(range(n_ch))
+                elif channel_name and channel_name in all_names:
+                    target_indices = [all_names.index(channel_name)]
+                else:
+                    target_indices = [0]
+
+                out: dict[str, np.ndarray] = {}
+                # Single-plane 2D fast path (most common in high-throughput plate screens!)
+                if len(shape) == 2:
+                    arr2d = np.asarray(series.asarray())
+                    out[all_names[0]] = arr2d
+                    return out, all_names
+
+                # Multi-page CYX / TYX / TCYX fast path via direct series/page indexing
+                pages = getattr(series, "pages", None)
+                if pages is not None and len(axes) == 3 and axes == "CYX" and len(pages) == n_ch:
+                    for ci in target_indices:
+                        out[all_names[ci]] = np.asarray(pages[ci].asarray())
+                    return out, all_names
+
+                full = np.asarray(series.asarray())
+                for ci in target_indices:
+                    sub = np.take(full, ci, axis=c_pos) if c_pos >= 0 else full
+                    sub_axes = axes.replace("C", "") if c_pos >= 0 else axes
+                    arr2d = _slice_2d(sub, sub_axes, t=int(frame))
+                    if arr2d.ndim == 2:
+                        out[all_names[ci]] = arr2d
+                return out, all_names
+        except Exception:
+            return None
+
     def _load_project_frame(
+        self,
         project: Any,
         fov_id: int,
         frame: int,
         calibrated: bool,
         labels_layer: str | None,
+        *,
+        existing: CachedFrame | None = None,
+        display_mode: Literal["channel", "composite"] = "channel",
+        channel_name: str | None = None,
+        load_full_labels: bool = False,
     ) -> CachedFrame | None:
-        try:
-            raw_loaded = project.open_raw_fov(int(fov_id))
-        except Exception:
-            return None
+        channels: dict[str, np.ndarray] = dict(existing.channels) if existing is not None else {}
+        limits: dict[str, tuple[float, float]] = dict(existing.channel_limits) if existing is not None else {}
+        channel_order: tuple[str, ...] = existing.channel_order if existing is not None else ()
 
-        channels: dict[str, np.ndarray] = {}
-        limits: dict[str, tuple[float, float]] = {}
+        need_channels = (
+            existing is None
+            or (display_mode == "composite" and len(channels) < len(channel_order))
+            or (channel_name is not None and channel_name not in channels)
+        )
+        if need_channels:
+            has_any_cal = calibrated and self._has_calibration_fast(fov_id)
+            used_fast_tiff = False
+            if not has_any_cal:
+                with self._lock:
+                    row = self._fov_meta_cache.get(int(fov_id))
+                if row is not None and not row.get("channel_uris"):
+                    try:
+                        resolved_path = project.resolve_source_uri(row["source_uri"])
+                        proj_chs = tuple(str(c) for c in getattr(project, "channels", ()))
+                        fast_res = self._load_tiff_fast(
+                            resolved_path,
+                            int(row.get("scene_index") or 0),
+                            int(frame),
+                            project_channels=proj_chs,
+                            display_mode=display_mode,
+                            channel_name=channel_name,
+                        )
+                        if fast_res is not None:
+                            ch_loaded, all_names = fast_res
+                            channel_order = all_names
+                            for cname, arr_2d in ch_loaded.items():
+                                if cname not in channels:
+                                    channels[cname] = arr_2d
+                                    limits[cname] = self._get_or_compute_limit(fov_id, frame, cname, arr_2d)
+                            used_fast_tiff = True
+                    except Exception:
+                        used_fast_tiff = False
 
-        row = None
-        has_any_cal = False
-        if calibrated:
-            try:
-                row = project._fov_row(int(fov_id))
-                batch_id = row.get("batch_id")
-                basic_key = batch_id or "default"
-                has_basic = bool(project.has_calibration("basic", basic_key))
-                has_picasso = bool(batch_id and project.has_calibration("picasso", batch_id))
-                has_drift = bool(project.has_calibration("alignment", "channel_drift"))
-                has_any_cal = has_basic or has_picasso or has_drift
-            except Exception:
-                has_any_cal = False
+            if not used_fast_tiff:
+                try:
+                    raw_loaded = self._open_project_raw_fast(project, int(fov_id))
+                except Exception:
+                    return existing
+                try:
+                    all_names = tuple(str(ch.name) for ch in raw_loaded.channels)
+                    channel_order = all_names
+                    if display_mode == "composite":
+                        target_names = list(all_names)
+                    elif channel_name and channel_name in all_names:
+                        target_names = [channel_name]
+                    elif all_names:
+                        target_names = [all_names[0]]
+                    else:
+                        target_names = []
 
-        for ch in raw_loaded.channels:
-            cname = str(ch.name)
-            try:
-                if calibrated and has_any_cal:
-                    arr = project.get_calibrated_frame(int(fov_id), cname, t=int(frame))
-                else:
-                    arr = _slice_2d(ch.data, raw_loaded.axes, t=int(frame))
-            except Exception:
-                continue
-            arr_2d = np.asarray(arr)
-            if arr_2d.ndim == 2:
-                channels[cname] = arr_2d
-                limits[cname] = _robust_limits(arr_2d)
+                    name_to_ch = {str(ch.name): ch for ch in raw_loaded.channels}
+                    for cname in target_names:
+                        if cname in channels:
+                            continue
+                        ch = name_to_ch.get(cname)
+                        if ch is None:
+                            continue
+                        try:
+                            if has_any_cal:
+                                arr = project.get_calibrated_frame(int(fov_id), cname, t=int(frame))
+                            else:
+                                arr = _slice_2d(ch.data, raw_loaded.axes, t=int(frame))
+                        except Exception:
+                            continue
+                        arr_2d = np.asarray(arr)
+                        if arr_2d.ndim == 2:
+                            channels[cname] = arr_2d
+                            limits[cname] = self._get_or_compute_limit(fov_id, frame, cname, arr_2d)
+                finally:
+                    self._close_loaded_handles(raw_loaded)
 
-        labels_2d: np.ndarray | None = None
-        bbox_cache: LabelBBoxCache | None = None
-        try:
-            if project.has_labels(int(fov_id)):
-                lbl = project.get_labels(int(fov_id), t=int(frame), layer=labels_layer)
-                lbl_arr = np.asarray(lbl)
-                if lbl_arr.ndim == 2:
-                    from momia3.ops.label_edit import LabelBBoxCache
+        labels_2d: np.ndarray | None = existing.labels_2d if existing is not None else None
+        bbox_cache: LabelBBoxCache | None = existing.bbox_cache if existing is not None else None
+        if load_full_labels and labels_2d is None:
+            resolved = self._resolve_label_layer_cached(project, fov_id, labels_layer)
+            if resolved is not None:
+                try:
+                    lbl = project.get_labels(int(fov_id), t=int(frame), layer=resolved)
+                    lbl_arr = np.asarray(lbl)
+                    if lbl_arr.ndim == 2:
+                        from momia3.ops.label_edit import LabelBBoxCache
 
-                    labels_2d = lbl_arr
-                    bbox_cache = LabelBBoxCache(lbl_arr)
-        except Exception:
-            labels_2d = None
-            bbox_cache = None
+                        labels_2d = lbl_arr
+                        bbox_cache = LabelBBoxCache(lbl_arr)
+                        with self._lock:
+                            self.full_label_loads += 1
+                except Exception:
+                    labels_2d = None
+                    bbox_cache = None
 
         if not channels and labels_2d is None:
             return None
@@ -1068,7 +1486,7 @@ class GalleryFrameProvider:
             labels_2d=labels_2d,
             bbox_cache=bbox_cache,
             channel_limits=limits,
-            channel_order=tuple(channels.keys()),
+            channel_order=channel_order or tuple(channels.keys()),
         )
 
     def crop_cell_row(
@@ -1083,10 +1501,21 @@ class GalleryFrameProvider:
         sort_column: str | None = None,
         max_size: int = 256,
     ) -> CellCropResult | None:
-        """Lazily load frame (LRU cached) and extract one single-cell thumbnail."""
+        """Lazily load needed channel(s) and extract one single-cell thumbnail."""
         fov_id = int(row.get("fov_id") or 0)
         frame = int(row.get("frame") or 0)
-        bundle = self.get_frame(fov_id, frame)
+        label = int(row.get("label") or 0)
+
+        # Fast-path: check if row already has bbox/centroid so we NEVER decompress full labels!
+        row_bbox_hint = resolve_cell_bbox(row)
+        need_full_labels = row_bbox_hint is None
+        bundle = self.get_frame(
+            fov_id,
+            frame,
+            display_mode=display_mode,
+            channel_name=channel_name,
+            load_full_labels=need_full_labels,
+        )
         if bundle is None or not bundle.channels:
             return None
         bbox = resolve_cell_bbox(
@@ -1097,7 +1526,8 @@ class GalleryFrameProvider:
         )
         if bbox is None:
             return None
-        return extract_cell_crop(
+
+        crop = extract_cell_crop(
             bundle.channels,
             bbox,
             pad_px=pad_px,
@@ -1112,6 +1542,127 @@ class GalleryFrameProvider:
             sort_column=sort_column,
             max_size=max_size,
         )
+
+        # If outline overlay is requested, table row had no outline, and labels weren't in RAM,
+        # read ONLY the tiny local Zarr chunk around bbox instead of decompressing the full frame!
+        if (
+            include_outline
+            and crop.outline_local_yx is None
+            and bundle.labels_2d is None
+            and self._project is not None
+            and label > 0
+        ):
+            local_out = self._extract_local_zarr_outline(
+                self._project,
+                fov_id,
+                frame,
+                label,
+                bbox,
+                crop.crop_origin_yx,
+            )
+            if local_out is not None:
+                # Apply same stride scaling if crop was downsampled by max_size
+                raw_side = max(bbox[1] - bbox[0] + 2 * max(0, int(pad_px)), bbox[3] - bbox[2] + 2 * max(0, int(pad_px)), 1)
+                if max_size > 0 and raw_side > max_size:
+                    stride = max(2, int(math.ceil(raw_side / float(max_size))))
+                    local_out = local_out / float(stride)
+                crop = CellCropResult(
+                    cell_uid=crop.cell_uid,
+                    fov_id=crop.fov_id,
+                    frame=crop.frame,
+                    label=crop.label,
+                    bbox_yx=crop.bbox_yx,
+                    crop_origin_yx=crop.crop_origin_yx,
+                    image_rgb=crop.image_rgb,
+                    outline_local_yx=local_out,
+                    sort_column=crop.sort_column,
+                    sort_value=crop.sort_value,
+                    qc_flag=crop.qc_flag,
+                    caption=crop.caption,
+                )
+        return crop
+
+    def crop_page_progressive(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        pad_px: int = 8,
+        square: bool = True,
+        display_mode: Literal["channel", "composite"] = "channel",
+        channel_name: str | None = None,
+        include_outline: bool = True,
+        sort_column: str | None = None,
+        max_size: int = 256,
+        max_workers: int = 6,
+        batch_size: int = 6,
+        cancel_check: Callable[[], bool] | None = None,
+        on_batch: Callable[[list[tuple[int, CellCropResult]]], None] | None = None,
+    ) -> list[tuple[int, CellCropResult]]:
+        """Group page rows by ``(fov_id, frame)``, crop distinct FOVs in parallel, and stream batches."""
+        if not rows:
+            return []
+
+        groups: OrderedDict[tuple[int, int], list[tuple[int, Mapping[str, Any]]]] = OrderedDict()
+        for slot_idx, row in enumerate(rows):
+            key = (int(row.get("fov_id") or 0), int(row.get("frame") or 0))
+            groups.setdefault(key, []).append((slot_idx, row))
+
+        def _crop_group(items: list[tuple[int, Mapping[str, Any]]]) -> list[tuple[int, CellCropResult]]:
+            out: list[tuple[int, CellCropResult]] = []
+            for s_idx, r in items:
+                if cancel_check is not None and cancel_check():
+                    break
+                c = self.crop_cell_row(
+                    r,
+                    pad_px=pad_px,
+                    square=square,
+                    display_mode=display_mode,
+                    channel_name=channel_name,
+                    include_outline=include_outline,
+                    sort_column=sort_column,
+                    max_size=max_size,
+                )
+                if c is not None:
+                    out.append((s_idx, c))
+            return out
+
+        all_results: list[tuple[int, CellCropResult]] = []
+        pending_batch: list[tuple[int, CellCropResult]] = []
+        bsize = max(1, int(batch_size))
+
+        def _push(items: list[tuple[int, CellCropResult]]) -> None:
+            for item in items:
+                all_results.append(item)
+                pending_batch.append(item)
+                if on_batch is not None and len(pending_batch) >= bsize:
+                    on_batch(list(pending_batch))
+                    pending_batch.clear()
+
+        n_groups = len(groups)
+        n_workers = max(1, min(int(max_workers), n_groups))
+        if n_workers == 1:
+            for grp_items in groups.values():
+                if cancel_check is not None and cancel_check():
+                    break
+                _push(_crop_group(grp_items))
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                futures = [pool.submit(_crop_group, grp_items) for grp_items in groups.values()]
+                for fut in as_completed(futures):
+                    if cancel_check is not None and cancel_check():
+                        break
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        continue
+                    _push(res)
+
+        if on_batch is not None and pending_batch and not (cancel_check is not None and cancel_check()):
+            on_batch(list(pending_batch))
+            pending_batch.clear()
+
+        all_results.sort(key=lambda pair: pair[0])
+        return all_results
 
 
 def _slice_2d(arr: Any, axes: str | Sequence[str], t: int = 0) -> np.ndarray:
@@ -1159,7 +1710,7 @@ class GalleryPage:
 def query_gallery_page(df: pl.DataFrame, query: GalleryQuery | None = None) -> GalleryPage:
     """Filter, sort, and paginate ``df`` before touching any image pixels."""
     q = query or GalleryQuery()
-    work = ensure_cell_gallery_table(df)
+    work = ensure_cell_gallery_table(df, fast_check=True)
     total_cells = work.height
     page_size = max(1, int(q.page_size))
 
@@ -1222,7 +1773,7 @@ def apply_qc_flag(
     norm_flag = str(flag).strip().lower()
     if norm_flag not in VALID_QC_FLAGS:
         raise ValueError(f"invalid qc_flag {flag!r}; expected one of {VALID_QC_FLAGS}")
-    work = ensure_cell_gallery_table(df)
+    work = ensure_cell_gallery_table(df, fast_check=True)
     targets = [int(u) for u in cell_uids]
     if not targets or work.height == 0:
         return work
@@ -1242,8 +1793,8 @@ def apply_qc_flag(
 
 
 def _apply_qc_flag_map(df: pl.DataFrame, uid_to_flag: Mapping[int, str]) -> pl.DataFrame:
-    """Apply per-cell ``{cell_uid: qc_flag}`` overrides (used for differential Undo/Redo)."""
-    work = ensure_cell_gallery_table(df)
+    """Apply per-cell ``{cell_uid: qc_flag}`` overrides while strictly preserving row order."""
+    work = ensure_cell_gallery_table(df, fast_check=True)
     if not uid_to_flag or work.height == 0:
         return work
     override_df = pl.DataFrame(
@@ -1252,7 +1803,7 @@ def _apply_qc_flag_map(df: pl.DataFrame, uid_to_flag: Mapping[int, str]) -> pl.D
             "__new_qc_flag": pl.Series(list(uid_to_flag.values()), dtype=pl.Utf8),
         }
     )
-    joined = work.join(override_df, on="cell_uid", how="left")
+    joined = work.join(override_df, on="cell_uid", how="left", maintain_order="left")
     updated_flag = pl.coalesce([pl.col("__new_qc_flag"), pl.col("qc_flag")])
     return (
         joined.with_columns(
@@ -1266,7 +1817,7 @@ def _apply_qc_flag_map(df: pl.DataFrame, uid_to_flag: Mapping[int, str]) -> pl.D
 
 def qc_summary(df: pl.DataFrame) -> dict[str, int]:
     """Return counts of ``valid``, ``artifact``, ``exclude``, and ``total`` cells."""
-    work = ensure_cell_gallery_table(df)
+    work = ensure_cell_gallery_table(df, fast_check=True)
     total = work.height
     if total == 0:
         return {"total": 0, "valid": 0, "artifact": 0, "exclude": 0}
@@ -1318,7 +1869,7 @@ class QcStateController:
         norm_flag = str(flag).strip().lower()
         if norm_flag not in VALID_QC_FLAGS:
             raise ValueError(f"invalid qc_flag {flag!r}; expected one of {VALID_QC_FLAGS}")
-        work = ensure_cell_gallery_table(df)
+        work = ensure_cell_gallery_table(df, fast_check=True)
         targets = sorted({int(u) for u in cell_uids})
         if not targets or work.height == 0:
             return work, 0
@@ -1347,7 +1898,7 @@ class QcStateController:
     def undo(self, df: pl.DataFrame) -> tuple[pl.DataFrame, QcAction | None]:
         """Revert the most recent batch QC edit."""
         if not self._undo:
-            return ensure_cell_gallery_table(df), None
+            return ensure_cell_gallery_table(df, fast_check=True), None
         action = self._undo.pop()
         restored = _apply_qc_flag_map(df, action.previous_flags)
         self._redo.append(action)
@@ -1356,7 +1907,7 @@ class QcStateController:
     def redo(self, df: pl.DataFrame) -> tuple[pl.DataFrame, QcAction | None]:
         """Re-apply the most recently undone batch QC edit."""
         if not self._redo:
-            return ensure_cell_gallery_table(df), None
+            return ensure_cell_gallery_table(df, fast_check=True), None
         action = self._redo.pop()
         reapplied = apply_qc_flag(df, list(action.previous_flags.keys()), action.new_flag)  # type: ignore[arg-type]
         self._undo.append(action)
@@ -1666,34 +2217,67 @@ class ScatterSpatialIndex:
             self._xmax = float(fx.max())
             self._ymin = float(fy.min())
             self._ymax = float(fy.max())
+            if fx.size >= 20:
+                rx0, rx1 = np.percentile(fx, [0.1, 99.9])
+                ry0, ry1 = np.percentile(fy, [0.1, 99.9])
+                self._rxmin = float(rx0) if (rx1 - rx0) > 1e-9 else self._xmin
+                self._rxmax = float(rx1) if (rx1 - rx0) > 1e-9 else self._xmax
+                self._rymin = float(ry0) if (ry1 - ry0) > 1e-9 else self._ymin
+                self._rymax = float(ry1) if (ry1 - ry0) > 1e-9 else self._ymax
+            else:
+                self._rxmin, self._rxmax = self._xmin, self._xmax
+                self._rymin, self._rymax = self._ymin, self._ymax
         else:
             self._xmin, self._xmax, self._ymin, self._ymax = 0.0, 1.0, 0.0, 1.0
+            self._rxmin, self._rxmax, self._rymin, self._rymax = 0.0, 1.0, 0.0, 1.0
 
         self._xspan = max(self._xmax - self._xmin, 1e-9)
         self._yspan = max(self._ymax - self._ymin, 1e-9)
+        self._rxspan = max(self._rxmax - self._rxmin, 1e-9)
+        self._ryspan = max(self._rymax - self._rymin, 1e-9)
         self._tree: cKDTree | None = None
 
     @property
     def size(self) -> int:
         return int(self.cell_uids.shape[0])
 
-    def data_bounds(self, pad_frac: float = 0.05) -> tuple[float, float, float, float]:
-        """Return padded ``(xmin, xmax, ymin, ymax)`` enclosing all finite points."""
+    def data_bounds(
+        self,
+        pad_frac: float = 0.08,
+        *,
+        clip_outliers: bool = True,
+        q_low: float = 0.1,
+        q_high: float = 99.9,
+    ) -> tuple[float, float, float, float]:
+        """Return padded ``(xmin, xmax, ymin, ymax)`` (robust ``[p0.1, p99.9]`` by default)."""
         if self._finite_indices.size == 0:
             return (0.0, 1.0, 0.0, 1.0)
-        dx = max(self._xmax - self._xmin, 1e-6)
-        dy = max(self._ymax - self._ymin, 1e-6)
+        if clip_outliers and self._finite_indices.size >= 20:
+            if abs(float(q_low) - 0.1) < 1e-6 and abs(float(q_high) - 99.9) < 1e-6:
+                x0, x1, y0, y1 = self._rxmin, self._rxmax, self._rymin, self._rymax
+            else:
+                fx = self.x[self._finite_indices]
+                fy = self.y[self._finite_indices]
+                rx0, rx1 = np.percentile(fx, [q_low, q_high])
+                ry0, ry1 = np.percentile(fy, [q_low, q_high])
+                x0, x1 = (float(rx0), float(rx1)) if (rx1 - rx0) > 1e-9 else (self._xmin, self._xmax)
+                y0, y1 = (float(ry0), float(ry1)) if (ry1 - ry0) > 1e-9 else (self._ymin, self._ymax)
+        else:
+            x0, x1, y0, y1 = self._xmin, self._xmax, self._ymin, self._ymax
+        dx = max(x1 - x0, 1e-6)
+        dy = max(y1 - y0, 1e-6)
         px = dx * float(pad_frac)
         py = dy * float(pad_frac)
-        return (self._xmin - px, self._xmax + px, self._ymin - py, self._ymax + py)
+        return (x0 - px, x1 + px, y0 - py, y1 + py)
 
     def _ensure_tree(self) -> cKDTree | None:
         if self._tree is not None:
             return self._tree
         if self._finite_indices.size == 0:
             return None
-        nx = (self.x[self._finite_indices] - self._xmin) / self._xspan
-        ny = (self.y[self._finite_indices] - self._ymin) / self._yspan
+        # Normalize with robust [p0.1, p99.9] span so extreme sentinel outliers never squish the tree
+        nx = (self.x[self._finite_indices] - self._rxmin) / self._rxspan
+        ny = (self.y[self._finite_indices] - self._rymin) / self._ryspan
         self._tree = cKDTree(np.column_stack([nx, ny]))
         return self._tree
 
@@ -1712,17 +2296,17 @@ class ScatterSpatialIndex:
         if tree is None or not (math.isfinite(qx) and math.isfinite(qy)):
             return None
 
-        vx_span = max(float(view_x_span) if view_x_span is not None else self._xspan, 1e-9)
-        vy_span = max(float(view_y_span) if view_y_span is not None else self._yspan, 1e-9)
+        vx_span = max(float(view_x_span) if view_x_span is not None else self._rxspan, 1e-9)
+        vy_span = max(float(view_y_span) if view_y_span is not None else self._ryspan, 1e-9)
         rf = max(1e-5, float(radius_frac))
 
-        # Convert viewport search radii into global normalized tree coordinates
-        rx_global = (rf * vx_span) / self._xspan
-        ry_global = (rf * vy_span) / self._yspan
+        # Convert viewport search radii into robust normalized tree coordinates
+        rx_global = (rf * vx_span) / self._rxspan
+        ry_global = (rf * vy_span) / self._ryspan
         search_r = max(rx_global, ry_global)
 
-        nqx = (float(qx) - self._xmin) / self._xspan
-        nqy = (float(qy) - self._ymin) / self._yspan
+        nqx = (float(qx) - self._rxmin) / self._rxspan
+        nqy = (float(qy) - self._rymin) / self._ryspan
         cand_local = tree.query_ball_point([nqx, nqy], r=search_r)
         if not cand_local:
             return None
@@ -1835,7 +2419,7 @@ def map_scatter_colors(
     base_alpha: int = 225,
 ) -> ScatterColorResult:
     """Compute ``(N, 4) uint8`` RGBA colors for continuous/discrete columns + QC dimming."""
-    work = ensure_cell_gallery_table(df)
+    work = ensure_cell_gallery_table(df, fast_check=True)
     n = work.height
     rgba = np.empty((n, 4), dtype=np.uint8)
     if n == 0:

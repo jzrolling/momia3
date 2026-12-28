@@ -847,3 +847,405 @@ def test_e2e_shell_linked_brushing_cross_fov_focus_vispy_highlight_and_qc_writeb
             win.scatter.canvas.repaint()
     finally:
         shell.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Regression tests for 1,152-FOV / 188k-cell stress test findings (#1–#5)
+# ---------------------------------------------------------------------------
+
+
+def test_hide_excluded_removes_orange_selection_overlay_and_undo_valid_only_restores_21_tiles():
+    """Issue #1: Hide excluded must hide orange selected rings & un-dim valid cloud;
+    Undo while 'Valid only' is active must immediately restore all 21 gallery cards.
+    """
+    _app()
+    from momia3.gui.gallery_explorer import CellGalleryWindow
+
+    h, w = 160, 160
+    phase = np.full((h, w), 1200.0, dtype=np.float32)
+    labels = np.zeros((h, w), dtype=np.int32)
+    rows = []
+    for i in range(60):
+        r0 = 6 + (i // 8) * 18
+        c0 = 6 + (i % 8) * 18
+        lbl = i + 1
+        labels[r0 : r0 + 10, c0 : c0 + 10] = lbl
+        phase[r0 : r0 + 10, c0 : c0 + 10] = 400.0
+        rows.append(
+            {
+                "fov_id": 0,
+                "frame": 0,
+                "label": lbl,
+                "umap_1": float(i % 10),
+                "umap_2": float(i // 10),
+                "area": float(100 + i),
+                "bbox": {"x0": c0, "y0": r0, "x1": c0 + 10, "y1": r0 + 10},
+            }
+        )
+
+    df = ensure_cell_gallery_table(pl.DataFrame(rows))
+    win = CellGalleryWindow(tokens=get_theme_tokens("obsidian"), sync_crop=True)
+    try:
+        win.resize(960, 620)
+        win.show()
+        win.explorer.set_active_memory_frame({"Phase": phase}, labels, fov_id=0, frame=0)
+        win.explorer.set_cells_dataframe(df)
+        _APP.processEvents()
+
+        # Brush 21 cells
+        uids21 = win.explorer.dataframe["cell_uid"].to_list()[:21]
+        win.scatter.set_selected_uids(uids21)
+        win.scatter.selection_changed.emit(uids21)
+        _APP.processEvents()
+        assert len(win.gallery.current_tiles()) == 21
+
+        # Enable Hide excluded (syncs gallery to Valid only) & mark all 21 as artifact
+        win.scatter.hide_excluded_check.setChecked(True)
+        _APP.processEvents()
+        assert win.gallery._qc_filter == "valid_only"
+
+        win.gallery.mark_artifact_btn.click()
+        _APP.processEvents()
+        win.scatter.canvas.repaint()
+
+        # Effective selection mask MUST be empty (zero orange rings, valid cloud un-dimmed!)
+        assert int(win.scatter.canvas.effective_selected_mask().sum()) == 0
+        buf = win.scatter.canvas._cached_rgba
+        assert buf is not None
+        orange_rings = (
+            (buf[..., 0] > 230)
+            & (buf[..., 1] > 140)
+            & (buf[..., 1] < 180)
+            & (buf[..., 2] < 50)
+            & (buf[..., 3] > 0)
+        )
+        assert int(orange_rings.sum()) == 0
+        # Remaining valid points are NOT dimmed to 28% alpha (normal alpha is 225)
+        assert int(buf[..., 3].max()) >= 180
+        assert len(win.gallery.current_tiles()) == 0
+        assert "No cells match" in win.gallery.empty_label.text()
+
+        # Undo while Valid only is still active -> all 21 tiles MUST reappear immediately!
+        win.gallery.undo_qc_btn.click()
+        _APP.processEvents()
+        win.scatter.canvas.repaint()
+        assert win.gallery._qc_filter == "valid_only"
+        assert len(win.gallery.current_tiles()) == 21
+        assert int(win.scatter.canvas.effective_selected_mask().sum()) == 21
+
+        # Redo -> 0 valid -> switch to Artifact only -> 21 cards -> Undo -> switch Valid only -> 21 cards
+        win.gallery.redo_qc_btn.click()
+        _APP.processEvents()
+        assert len(win.gallery.current_tiles()) == 0
+        win.gallery.filter_combo.setCurrentIndex(win.gallery.filter_combo.findData("artifact_only"))
+        _APP.processEvents()
+        assert len(win.gallery.current_tiles()) == 21
+        win.gallery.undo_qc_btn.click()
+        _APP.processEvents()
+        assert len(win.gallery.current_tiles()) == 0
+        win.gallery.filter_combo.setCurrentIndex(win.gallery.filter_combo.findData("valid_only"))
+        _APP.processEvents()
+        assert len(win.gallery.current_tiles()) == 21
+    finally:
+        win.close()
+
+
+def test_cross_36_large_fovs_2208x2752_fast_crop_no_full_labels_and_progressive(tmp_path: Path):
+    """Issue #2: Cropping 36 cells across 36 distinct 2208x2752 FOVs skips full-frame
+    labels decompression, caches ::8 contrast limits, and streams batches in parallel.
+    """
+    _app()
+    from momia3.gui.cell_gallery import CellGalleryWidget
+
+    raw_dir = tmp_path / "raw_36"
+    raw_dir.mkdir()
+    h, w = 2208, 2752
+    # Build one reusable 2208x2752 uint16 template (tiny compressed TIFF on disk, real 6M px decode!)
+    base_img = np.full((h, w), 1000, dtype=np.uint16)
+    base_img[400:432, 500:544] = 320
+
+    n_fovs = 36
+    for fid in range(n_fovs):
+        tifffile.imwrite(
+            str(raw_dir / f"fov_{fid:03d}.tif"),
+            base_img,
+            compression="zlib",
+            photometric="minisblack",
+        )
+
+    proj = Project.create(tmp_path / "big36.momia3", name="big36", raw_roots={"RAW_ROOT": raw_dir})
+    proj.register_fovs(raw_dir)
+
+    rows = []
+    for fid in range(n_fovs):
+        # Include valid bbox & outline in table (standard Project cells parquet)
+        rows.append(
+            {
+                "cell_key": (fid << 40) | 1,
+                "fov_id": fid,
+                "frame": 0,
+                "label": 1,
+                "area": float(32 * 44 + fid),
+                "bbox": {"x0": 500, "y0": 400, "x1": 544, "y1": 432},
+                "outline": {
+                    "x": [500.0, 544.0, 544.0, 500.0],
+                    "y": [400.0, 400.0, 432.0, 432.0],
+                },
+            }
+        )
+    df = ensure_cell_gallery_table(pl.DataFrame(rows))
+    provider = GalleryFrameProvider(proj, max_frames=16, max_limits_cache=512)
+
+    batches: list[list[tuple[int, object]]] = []
+    t0 = time.perf_counter()
+    results = provider.crop_page_progressive(
+        df.to_dicts(),
+        pad_px=8,
+        display_mode="channel",
+        include_outline=True,
+        sort_column="area",
+        max_workers=6,
+        batch_size=6,
+        on_batch=lambda b: batches.append(list(b)),
+    )
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert len(results) == 36
+    # Strictly zero full-frame labels decompression / LabelBBoxCache scans!
+    assert provider.full_label_loads == 0
+    # Progressive streaming emitted multiple incremental batches
+    assert len(batches) == 6
+    assert all(r.outline_local_yx is not None for _, r in results)
+    # Independent strided contrast limits cached for all 36 FOVs (even though max_frames=16!)
+    assert provider.limits_cache_size() == 36
+    assert len(provider.cached_frame_keys()) <= 16
+    assert dt_ms < 5000.0, f"36x 2208x2752 cross-FOV crop unexpectedly slow: {dt_ms:.1f} ms"
+
+    # Also verify CellGalleryWidget progressive async streaming populates all 36 cards cleanly
+    gal = CellGalleryWidget(tokens=get_theme_tokens("obsidian"), sync_crop=False)
+    try:
+        gal.resize(620, 480)
+        gal.show()
+        gal.set_frame_provider(provider)
+        gal.set_page_size(36)
+        gal.set_dataframe(df)
+        gal.wait_for_crops(10000)
+        _APP.processEvents()
+        assert len(gal.current_tiles()) == 36
+    finally:
+        gal.dispose()
+        gal.close()
+        gal.wait_for_crops(5000)
+
+
+def test_extreme_1e9_outlier_axis_skip_robust_bounds_and_clip_toggle():
+    """Issue #3: Skip sentinel outlier columns (e.g. length_um=1.5e9) for default axes,
+    use [p0.1, p99.9]+8% robust bounds by default, and allow toggling full range.
+    """
+    _app()
+    rng = np.random.default_rng(99)
+    n = 2000
+    length = rng.normal(3.0, 0.5, size=n).astype(np.float64)
+    length[0] = 1.5e9  # extreme sentinel outlier as seen in plate7_b2_fast
+    area = rng.normal(180.0, 30.0, size=n).astype(np.float64)
+    ecc = rng.uniform(0.3, 0.95, size=n).astype(np.float64)
+
+    df = ensure_cell_gallery_table(
+        pl.DataFrame(
+            {
+                "fov_id": np.zeros(n, dtype=np.uint32),
+                "frame": np.zeros(n, dtype=np.uint32),
+                "label": np.arange(1, n + 1, dtype=np.uint32),
+                "length_um": length,
+                "area": area,
+                "eccentricity": ecc,
+            }
+        )
+    )
+
+    info = discover_scatter_columns(df)
+    # Must NOT pick polluted length_um as default axis!
+    assert info["default_x"] != "length_um"
+    assert info["default_y"] != "length_um"
+    assert (info["default_x"], info["default_y"]) == ("area", "eccentricity")
+
+    w = ScatterPlotWidget(tokens=get_theme_tokens("obsidian"))
+    try:
+        w.resize(520, 420)
+        w.show()
+        w.set_dataframe(df)
+        _APP.processEvents()
+
+        # Manually select length_um -> robust [p0.1, p99.9]+8% keeps normal cells nicely framed!
+        w.set_axes("length_um", "area")
+        w.canvas.repaint()
+        xmin, xmax, ymin, ymax = w.canvas.view_bounds
+        assert xmax < 50.0, f"Outlier 1.5e9 polluted robust viewport: xmax={xmax}"
+        assert xmin > -10.0
+
+        # Rendered cloud spans broadly across canvas width (not squished into <2 px!)
+        buf = w.canvas._cached_rgba
+        assert buf is not None
+        xs_drawn = np.where(buf[..., 3] > 0)[1]
+        assert int(xs_drawn.max() - xs_drawn.min()) > 200
+
+        # Pick nearest still works accurately in normal range despite 1.5e9 outlier in index
+        assert w._index is not None
+        picked = w._index.pick_nearest(float(length[10]), float(area[10]), view_x_span=xmax - xmin, view_y_span=ymax - ymin)
+        assert picked is not None
+
+        # Unchecking Clip outliers expands viewport to full range including 1.5e9
+        w.clip_outliers_check.setChecked(False)
+        assert w.canvas.view_bounds[1] > 1.0e9
+        # Re-checking snaps back to robust range
+        w.clip_outliers_check.setChecked(True)
+        assert w.canvas.view_bounds[1] < 50.0
+    finally:
+        w.close()
+
+
+def test_scatter_pan_right_middle_space_and_pan_mode():
+    """Issue #4: Right-drag, Middle-drag, Space+Left-drag, and Pan mode all pan smoothly."""
+    _app()
+    from qtpy.QtGui import QKeyEvent
+
+    df = pl.DataFrame(
+        {
+            "label": list(range(1, 51)),
+            "umap_1": np.linspace(0.0, 10.0, 50, dtype=np.float32),
+            "umap_2": np.linspace(0.0, 10.0, 50, dtype=np.float32),
+        }
+    )
+    w = ScatterPlotWidget(tokens=get_theme_tokens("obsidian"))
+    try:
+        w.resize(520, 420)
+        w.show()
+        w.set_dataframe(df)
+        w.set_interaction_mode("box")
+        _APP.processEvents()
+
+        assert "Right-drag" in w.pan_hint_label.text()
+        assert "Space+Drag" in w.pan_hint_label.text()
+
+        rect = w.canvas.plot_rect()
+        c0 = rect.center()
+        c1 = QPointF(c0.x() + 60.0, c0.y() - 40.0)
+
+        # 1. Right-drag pans even while in Box mode (and does NOT emit selection)
+        sel_events: list = []
+        w.selection_changed.connect(sel_events.append)
+        b_before = w.canvas.view_bounds
+        w.canvas.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, c0, button=Qt.RightButton, buttons=Qt.RightButton))
+        w.canvas.mouseMoveEvent(_mouse_event(QEvent.MouseMove, c1, button=Qt.NoButton, buttons=Qt.RightButton))
+        w.canvas.mouseReleaseEvent(_mouse_event(QEvent.MouseButtonRelease, c1, button=Qt.RightButton, buttons=Qt.NoButton))
+        b_after_right = w.canvas.view_bounds
+        assert b_after_right[0] < b_before[0]  # dragged right -> viewport shifted left in data coords
+        assert b_after_right[2] < b_before[2]  # dragged up -> viewport shifted down in data coords
+        assert not sel_events
+
+        # 2. Space + Left-drag pans temporarily in Box mode, then Space release restores Box
+        w.reset_view()
+        b_before = w.canvas.view_bounds
+        w.canvas.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier))
+        assert w.canvas._space_pan is True
+        w.canvas.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, c0, button=Qt.LeftButton, buttons=Qt.LeftButton))
+        w.canvas.mouseMoveEvent(_mouse_event(QEvent.MouseMove, c1, button=Qt.NoButton, buttons=Qt.LeftButton))
+        w.canvas.mouseReleaseEvent(_mouse_event(QEvent.MouseButtonRelease, c1, button=Qt.LeftButton, buttons=Qt.NoButton))
+        w.canvas.keyReleaseEvent(QKeyEvent(QEvent.KeyRelease, Qt.Key_Space, Qt.NoModifier))
+        assert w.canvas._space_pan is False
+        assert w.canvas.view_bounds[0] < b_before[0]
+        assert not sel_events
+
+        # 3. Dedicated Pan button mode with Left-drag
+        w.reset_view()
+        w.set_interaction_mode("pan")
+        b_before = w.canvas.view_bounds
+        w.canvas.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, c0, button=Qt.LeftButton, buttons=Qt.LeftButton))
+        w.canvas.mouseMoveEvent(_mouse_event(QEvent.MouseMove, c1, button=Qt.NoButton, buttons=Qt.LeftButton))
+        w.canvas.mouseReleaseEvent(_mouse_event(QEvent.MouseButtonRelease, c1, button=Qt.LeftButton, buttons=Qt.NoButton))
+        assert w.canvas.view_bounds[0] < b_before[0]
+    finally:
+        w.close()
+
+
+def test_qc_scope_buttons_single_vs_all_brushed_and_load_project_sync(tmp_path: Path):
+    """Issues #3B & #5: Dynamic QC button counts (1 vs N), All Brushed button, Esc/blank
+    clear, and Load Project Cells syncing ResultsPanel scope_badge + metrics_table + cells_table.
+    """
+    _app()
+    from qtpy.QtGui import QKeyEvent
+
+    from momia3.gui.shell import MainShell
+
+    raw_dir = tmp_path / "raw_scope"
+    raw_dir.mkdir()
+    for fid in (0, 1):
+        img = np.full((80, 80), 900, dtype=np.uint16)
+        img[10:25, 10:25] = 300
+        tifffile.imwrite(str(raw_dir / f"fov_{fid}.tif"), img, photometric="minisblack")
+
+    proj = Project.create(tmp_path / "scope.momia3", name="scope_proj", raw_roots={"RAW_ROOT": raw_dir})
+    proj.register_fovs(raw_dir)
+    for fid in (0, 1):
+        lbl = np.zeros((80, 80), dtype=np.uint16)
+        for k in range(6):
+            r0 = 6 + (k // 3) * 32
+            c0 = 6 + (k % 3) * 22
+            lbl[r0 : r0 + 14, c0 : c0 + 14] = k + 1
+        proj.write_labels(fid, lbl)
+        tbl = pl.from_arrow(labels_to_cells(lbl, fov_id=fid, frame=0))
+        proj.write_cells(tbl, partition_key=f"fov_{fid:03d}")
+
+    shell = MainShell()
+    try:
+        shell._dataset_panel.project.active_project = proj
+        shell._dataset_panel.project.active_fov_id = 0
+        shell._inspector.results_panel.set_project(proj)
+
+        # Open gallery -> auto-loads 12 Project cells AND populates ResultsPanel!
+        win = shell.open_cell_gallery(sync_crop=True)
+        _APP.processEvents()
+
+        rp = shell._inspector.results_panel
+        assert rp._df is not None and rp._df.height == 12
+        assert rp.cells_table.rowCount() == 12
+        assert "Project" in rp.scope_badge.text()
+        assert rp.metrics_table.rowCount() >= 4
+        assert "12 cells" in rp.summary_label.text()
+
+        # Brush 8 cells -> QC buttons display (8) & All Brushed button stays hidden
+        uids8 = win.explorer.dataframe["cell_uid"].to_list()[:8]
+        win.scatter.set_selected_uids(uids8)
+        win.scatter.selection_changed.emit(uids8)
+        _APP.processEvents()
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (8)"
+        assert win.gallery.mark_exclude_btn.text() == "Exclude (8)"
+        assert win.gallery.mark_valid_btn.text() == "Valid (8)"
+        assert win.gallery.all_brushed_btn.isVisible() is False
+
+        # Click 1 tile -> QC buttons dynamically show (1) & All Brushed (8) appears!
+        tile0 = win.gallery.current_tiles()[0]
+        tile0.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(12.0, 12.0)))
+        _APP.processEvents()
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (1)"
+        assert win.gallery.all_brushed_btn.isVisible() is True
+        assert win.gallery.all_brushed_btn.text() == "All Brushed (8)"
+
+        # Click All Brushed (8) -> reverts to (8)
+        win.gallery.all_brushed_btn.click()
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (8)"
+        assert win.gallery.all_brushed_btn.isVisible() is False
+
+        # Click 1 tile again -> press Esc -> reverts to (8)
+        tile0.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(12.0, 12.0)))
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (1)"
+        win.gallery.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (8)"
+
+        # Click 1 tile again -> click blank grid background -> reverts to (8)
+        tile0.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(12.0, 12.0)))
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (1)"
+        win.gallery._grid_container.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(2.0, 2.0)))
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (8)"
+    finally:
+        shell.close()

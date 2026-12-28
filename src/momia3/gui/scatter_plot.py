@@ -122,6 +122,8 @@ class ScatterCanvas(QWidget):
         self.tokens = tokens or Tokens()
         self.setObjectName("ScatterCanvas")
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setContextMenuPolicy(Qt.NoContextMenu)
         self.setMinimumSize(self.tokens.px(260), self.tokens.px(220))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -132,6 +134,7 @@ class ScatterCanvas(QWidget):
         self._selected_mask: np.ndarray = np.empty((0,), dtype=bool)
         self._x_label: str = ""
         self._y_label: str = ""
+        self._clip_outliers: bool = True
 
         self._data_bounds: tuple[float, float, float, float] = (0.0, 1.0, 0.0, 1.0)
         self._view_bounds: tuple[float, float, float, float] = (0.0, 1.0, 0.0, 1.0)
@@ -149,6 +152,8 @@ class ScatterCanvas(QWidget):
         self._drag_cur_px: QPointF | None = None
         self._lasso_pts_px: list[QPointF] = []
         self._pan_start_bounds: tuple[float, float, float, float] | None = None
+        self._pan_preview_offset: QPointF | None = None
+        self._space_pan: bool = False
 
     @property
     def raster_build_count(self) -> int:
@@ -167,12 +172,28 @@ class ScatterCanvas(QWidget):
         if mode not in ("point", "box", "lasso", "pan"):
             mode = "box"
         self._mode = mode
-        if mode == "pan":
+        if self._space_pan or mode == "pan":
             self.setCursor(Qt.OpenHandCursor)
         elif mode in ("box", "lasso"):
             self.setCursor(Qt.CrossCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
+
+    def set_clip_outliers(self, clip: bool) -> None:
+        self._clip_outliers = bool(clip)
+        if self._index is not None:
+            self._data_bounds = self._index.data_bounds(pad_frac=0.08, clip_outliers=self._clip_outliers)
+            self._view_bounds = self._data_bounds
+            self._cache_dirty = True
+            self.update()
+
+    def effective_selected_mask(self) -> np.ndarray:
+        """Selection mask strictly intersected with ``visible_mask`` (no ghost rings on hidden points)."""
+        if self._selected_mask.size == 0 or self._visible_mask.size == 0:
+            return np.empty((0,), dtype=bool)
+        if self._selected_mask.shape != self._visible_mask.shape:
+            return self._selected_mask
+        return self._selected_mask & self._visible_mask
 
     def set_data(
         self,
@@ -202,12 +223,13 @@ class ScatterCanvas(QWidget):
         self._x_label = x_label
         self._y_label = y_label
         if index is not None:
-            self._data_bounds = index.data_bounds(pad_frac=0.06)
+            self._data_bounds = index.data_bounds(pad_frac=0.08, clip_outliers=self._clip_outliers)
             if reset_bounds:
                 self._view_bounds = self._data_bounds
         else:
             self._data_bounds = (0.0, 1.0, 0.0, 1.0)
             self._view_bounds = (0.0, 1.0, 0.0, 1.0)
+        self._pan_preview_offset = None
         self._cache_dirty = True
         self.update()
 
@@ -228,7 +250,10 @@ class ScatterCanvas(QWidget):
         self.update()
 
     def reset_view(self) -> None:
+        if self._index is not None:
+            self._data_bounds = self._index.data_bounds(pad_frac=0.08, clip_outliers=self._clip_outliers)
         self._view_bounds = self._data_bounds
+        self._pan_preview_offset = None
         self._cache_dirty = True
         self.update()
 
@@ -276,7 +301,8 @@ class ScatterCanvas(QWidget):
 
         n = self._index.size
         radius = 3 if n <= 1500 else (2 if n <= 12000 else 1)
-        has_sel = bool(np.any(self._selected_mask))
+        effective_sel = self.effective_selected_mask()
+        has_sel = bool(np.any(effective_sel))
         ring_rgb = _hex_to_rgb(getattr(self.tokens.palette, "overlay_selection", "#ff9f1c"), (255, 159, 28))
 
         buf = rasterize_scatter_rgba(
@@ -288,7 +314,7 @@ class ScatterCanvas(QWidget):
             h,
             radius=radius,
             visible_mask=self._visible_mask,
-            selected_mask=self._selected_mask,
+            selected_mask=effective_sel,
             dim_unselected=has_sel,
             selected_ring_rgba=(ring_rgb[0], ring_rgb[1], ring_rgb[2], 255),
         )
@@ -372,12 +398,15 @@ class ScatterCanvas(QWidget):
             painter.drawText(QRectF(-rect.height() * 0.5, -8, rect.height(), 16), Qt.AlignCenter, self._y_label)
             painter.restore()
 
-        # Layer 1: Blit cached rasterized point cloud
+        # Layer 1: Blit cached rasterized point cloud (shifted live during >40k pan drags)
         qimg = self._ensure_raster_cache(rect)
         if qimg is not None and not qimg.isNull():
             painter.save()
             painter.setClipRect(rect)
-            painter.drawImage(rect.topLeft(), qimg)
+            origin = rect.topLeft()
+            if self._pan_preview_offset is not None:
+                origin = origin + self._pan_preview_offset
+            painter.drawImage(origin, qimg)
             painter.restore()
         elif self._index is None or self._index.size == 0:
             painter.setPen(QColor(p.text_dim))
@@ -494,10 +523,53 @@ class ScatterCanvas(QWidget):
             return "toggle"
         return default_op
 
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self._space_pan = True
+            if self._drag_kind is None:
+                self.setCursor(Qt.OpenHandCursor)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self._space_pan = False
+            if self._drag_kind is None:
+                self.set_mode(self._mode)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event: Any) -> None:
+        if self._space_pan:
+            self._space_pan = False
+            if self._drag_kind is None:
+                self.set_mode(self._mode)
+        super().focusOutEvent(event)
+
     def mousePressEvent(self, event: Any) -> None:
         pos = self._event_pos(event)
         rect = self.plot_rect()
         btn = event.button()
+        self.setFocus(Qt.MouseFocusReason)
+
+        # Right-drag, Middle-drag, Pan mode, or Space+Left-drag always pans smoothly
+        wants_pan = (
+            btn in (Qt.RightButton, Qt.MiddleButton)
+            or (btn == Qt.LeftButton and (self._mode == "pan" or self._space_pan))
+        )
+        if wants_pan:
+            if not rect.contains(pos):
+                super().mousePressEvent(event)
+                return
+            self._drag_kind = "pan"
+            self._drag_start_px = pos
+            self._pan_start_bounds = self._view_bounds
+            self._pan_preview_offset = None
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
 
         # Allow starting Box/Lasso brush drags slightly outside the plot frame to catch edge points
         if not rect.contains(pos):
@@ -509,14 +581,6 @@ class ScatterCanvas(QWidget):
             else:
                 super().mousePressEvent(event)
                 return
-
-        if btn == Qt.MiddleButton or (btn == Qt.LeftButton and self._mode == "pan"):
-            self._drag_kind = "pan"
-            self._drag_start_px = pos
-            self._pan_start_bounds = self._view_bounds
-            self.setCursor(Qt.ClosedHandCursor)
-            event.accept()
-            return
 
         if btn != Qt.LeftButton:
             super().mousePressEvent(event)
@@ -553,10 +617,16 @@ class ScatterCanvas(QWidget):
 
         if self._drag_kind == "pan" and self._drag_start_px is not None and self._pan_start_bounds is not None:
             xmin, xmax, ymin, ymax = self._pan_start_bounds
-            ddx = (pos.x() - self._drag_start_px.x()) / max(1.0, rect.width()) * (xmax - xmin)
-            ddy = (pos.y() - self._drag_start_px.y()) / max(1.0, rect.height()) * (ymax - ymin)
+            dx_px = pos.x() - self._drag_start_px.x()
+            dy_px = pos.y() - self._drag_start_px.y()
+            ddx = dx_px / max(1.0, rect.width()) * (xmax - xmin)
+            ddy = dy_px / max(1.0, rect.height()) * (ymax - ymin)
             self._view_bounds = (xmin - ddx, xmax - ddx, ymin + ddy, ymax + ddy)
-            self._cache_dirty = True
+            if self._index is not None and self._index.size > 40_000 and self._cached_qimage is not None:
+                self._pan_preview_offset = QPointF(dx_px, dy_px)
+            else:
+                self._pan_preview_offset = None
+                self._cache_dirty = True
             self.update()
             event.accept()
             return
@@ -586,7 +656,10 @@ class ScatterCanvas(QWidget):
 
         if kind == "pan":
             self._pan_start_bounds = None
+            self._pan_preview_offset = None
+            self._cache_dirty = True
             self.set_mode(self._mode)
+            self.update()
             event.accept()
             return
 
@@ -713,6 +786,7 @@ class ScatterPlotWidget(QWidget):
         self._uid_to_row: dict[int, int] = {}
         self._selected_uids: list[int] = []
         self._hide_excluded: bool = False
+        self._clip_outliers: bool = True
         self._updating_controls: bool = False
 
         self._build_ui()
@@ -791,6 +865,13 @@ class ScatterPlotWidget(QWidget):
         self.hide_excluded_check.toggled.connect(self.set_hide_excluded)
         tool_row.addWidget(self.hide_excluded_check)
 
+        self.clip_outliers_check = QCheckBox("Clip outliers")
+        self.clip_outliers_check.setObjectName("ScatterClipOutliersCheck")
+        self.clip_outliers_check.setChecked(True)
+        self.clip_outliers_check.setToolTip("Use robust [p0.1, p99.9] + 8% viewport bounds (uncheck to view full range)")
+        self.clip_outliers_check.toggled.connect(self.set_clip_outliers)
+        tool_row.addWidget(self.clip_outliers_check)
+
         tool_row.addStretch(1)
 
         self.clear_btn = QPushButton("Clear")
@@ -825,6 +906,9 @@ class ScatterPlotWidget(QWidget):
         self.selection_label.setProperty("role", "dim")
         foot.addWidget(self.selection_label)
         foot.addStretch(1)
+        self.pan_hint_label = QLabel("Wheel: Zoom · Right-drag / Space+Drag: Pan")
+        self.pan_hint_label.setProperty("role", "dim")
+        foot.addWidget(self.pan_hint_label)
         self.coords_label = QLabel("")
         self.coords_label.setProperty("role", "dim")
         foot.addWidget(self.coords_label)
@@ -856,6 +940,15 @@ class ScatterPlotWidget(QWidget):
             self.canvas.set_visible_mask(self._compute_visible_mask())
             self._refresh_counts()
         self.hide_excluded_changed.emit(target)
+
+    def set_clip_outliers(self, clip: bool) -> None:
+        target = bool(clip)
+        if self.clip_outliers_check.isChecked() != target:
+            self.clip_outliers_check.blockSignals(True)
+            self.clip_outliers_check.setChecked(target)
+            self.clip_outliers_check.blockSignals(False)
+        self._clip_outliers = target
+        self.canvas.set_clip_outliers(target)
 
     def reset_view(self) -> None:
         self.canvas.reset_view()
@@ -971,9 +1064,11 @@ class ScatterPlotWidget(QWidget):
         if self._df is None or df.height != self._df.height:
             self.set_dataframe(df, preserve_axes=True, preserve_selection=True)
             return
-        self._df = ensure_cell_gallery_table(df)
+        self._df = ensure_cell_gallery_table(df, fast_check=True)
         self._refresh_colors()
-        self.canvas.set_visible_mask(self._compute_visible_mask())
+        vis = self._compute_visible_mask()
+        self.canvas.set_visible_mask(vis)
+        self.canvas.set_selected_mask(self._compute_selected_mask())
         self._refresh_counts()
 
     # ------------------------------------------------------------------
@@ -1047,12 +1142,19 @@ class ScatterPlotWidget(QWidget):
             self.selection_label.setText("0 selected")
             return
         total = self._df.height
-        vis = int(np.count_nonzero(self._compute_visible_mask()))
+        vis_mask = self._compute_visible_mask()
+        vis = int(np.count_nonzero(vis_mask))
         if vis < total:
             self.count_label.setText(f"{vis:,} / {total:,} cells")
         else:
             self.count_label.setText(f"{total:,} cells")
-        self.selection_label.setText(f"{len(self._selected_uids):,} selected")
+        sel_mask = self._compute_selected_mask()
+        vis_sel = int(np.count_nonzero(sel_mask & vis_mask))
+        hidden_sel = len(self._selected_uids) - vis_sel
+        if hidden_sel > 0:
+            self.selection_label.setText(f"{vis_sel:,} selected ({hidden_sel:,} hidden)")
+        else:
+            self.selection_label.setText(f"{vis_sel:,} selected")
 
     def _on_axes_ui_changed(self, _text: str) -> None:
         if self._updating_controls:

@@ -60,11 +60,12 @@ def _rgb_to_qimage(rgb: np.ndarray) -> QImage:
 
 
 class _CropSignals(QObject):
-    finished = Signal(int, list)  # (gen_id, list[CellCropResult])
+    batch_ready = Signal(int, list)  # (gen_id, list[tuple[int, CellCropResult]])
+    finished = Signal(int, int)  # (gen_id, total_crops)
 
 
 class _PageCropWorker(QRunnable):
-    """Background worker cropping one gallery page lazily with generation cancellation."""
+    """Background worker cropping one gallery page in parallel across FOVs with progressive streaming."""
 
     def __init__(
         self,
@@ -77,6 +78,9 @@ class _PageCropWorker(QRunnable):
         channel_name: str | None,
         include_outline: bool,
         sort_column: str | None,
+        cancel_check: Any = None,
+        max_workers: int = 6,
+        batch_size: int = 6,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -88,23 +92,52 @@ class _PageCropWorker(QRunnable):
         self.channel_name = channel_name
         self.include_outline = bool(include_outline)
         self.sort_column = sort_column
+        self.cancel_check = cancel_check
+        self.max_workers = int(max_workers)
+        self.batch_size = int(batch_size)
         self.signals = _CropSignals()
 
     def run(self) -> None:
-        results: list[CellCropResult] = []
-        for row in self.rows:
-            crop = self.provider.crop_cell_row(
-                row,
+        total = 0
+
+        def _emit_batch(batch: list[tuple[int, CellCropResult]]) -> None:
+            nonlocal total
+            total += len(batch)
+            try:
+                self.signals.batch_ready.emit(self.gen_id, batch)
+            except RuntimeError:
+                pass
+
+        try:
+            self.provider.crop_page_progressive(
+                self.rows,
                 pad_px=self.pad_px,
                 square=True,
                 display_mode=self.display_mode,
                 channel_name=self.channel_name,
                 include_outline=self.include_outline,
                 sort_column=self.sort_column,
+                max_workers=self.max_workers,
+                batch_size=self.batch_size,
+                cancel_check=self.cancel_check,
+                on_batch=_emit_batch,
             )
-            if crop is not None:
-                results.append(crop)
-        self.signals.finished.emit(self.gen_id, results)
+        finally:
+            try:
+                self.signals.finished.emit(self.gen_id, total)
+            except RuntimeError:
+                pass
+
+
+class _GalleryGridHost(QWidget):
+    """Grid viewport container emitting ``blank_clicked`` on empty-area clicks."""
+
+    blank_clicked = Signal()
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.LeftButton:
+            self.blank_clicked.emit()
+        super().mousePressEvent(event)
 
 
 class CellTileCard(QFrame):
@@ -341,6 +374,7 @@ class CellGalleryWidget(QWidget):
         self._descending: bool = True
         self._qc_filter: QcFilter = "all"
         self._last_page: GalleryPage | None = None
+        self._slot_crops: dict[int, CellCropResult] = {}
         self._crops: list[CellCropResult] = []
         self._tiles: dict[int, CellTileCard] = {}
         self._grid_cols: int = 4
@@ -351,6 +385,7 @@ class CellGalleryWidget(QWidget):
         self._workers: dict[int, _PageCropWorker] = {}
         self._updating_controls = False
 
+        self.setFocusPolicy(Qt.ClickFocus)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -445,6 +480,16 @@ class CellGalleryWidget(QWidget):
         self.mark_valid_btn.clicked.connect(lambda: self._emit_qc("valid"))
         qc_row.addWidget(self.mark_valid_btn)
 
+        self.all_brushed_btn = QToolButton()
+        self.all_brushed_btn.setObjectName("GallerySelectAllBrushedBtn")
+        self.all_brushed_btn.setProperty("role", "auto")
+        self.all_brushed_btn.setText("All Brushed")
+        self.all_brushed_btn.setToolTip("Clear single-card selection and switch QC buttons back to all brushed cells (Esc)")
+        self.all_brushed_btn.setFocusPolicy(Qt.NoFocus)
+        self.all_brushed_btn.setVisible(False)
+        self.all_brushed_btn.clicked.connect(self.clear_tile_selection)
+        qc_row.addWidget(self.all_brushed_btn)
+
         self.undo_qc_btn = QPushButton("Undo")
         self.undo_qc_btn.setObjectName("GalleryUndoQcBtn")
         self.undo_qc_btn.setProperty("variant", "ghost")
@@ -475,7 +520,8 @@ class CellGalleryWidget(QWidget):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
-        self._grid_container = QWidget()
+        self._grid_container = _GalleryGridHost()
+        self._grid_container.blank_clicked.connect(self.clear_tile_selection)
         self._grid_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._grid = QGridLayout(self._grid_container)
         self._grid.setContentsMargins(4, 4, 4, 4)
@@ -526,6 +572,7 @@ class CellGalleryWidget(QWidget):
         pag_row.addWidget(self.page_size_combo)
 
         root.addLayout(pag_row)
+        self._refresh_qc_scope_ui()
 
     # ------------------------------------------------------------------
     # Public API
@@ -579,10 +626,11 @@ class CellGalleryWidget(QWidget):
             self.save_qc_btn.setEnabled(False)
             self._clear_tiles("No cells available.")
             self._update_pagination_ui(None)
+            self._refresh_qc_scope_ui()
             return
 
         prev_sort = self.sort_combo.currentText()
-        self._df = ensure_cell_gallery_table(df)
+        self._df = ensure_cell_gallery_table(df, fast_check=True)
         sort_cols = discover_sort_columns(self._df)
         self._updating_controls = True
         try:
@@ -596,6 +644,7 @@ class CellGalleryWidget(QWidget):
         if reset_page:
             self._page_idx = 0
         self.save_qc_btn.setEnabled(self._provider.project is not None)
+        self._refresh_qc_scope_ui()
         self.refresh_page()
 
     def set_brushed_uids(self, uids: Sequence[int] | None) -> None:
@@ -606,7 +655,62 @@ class CellGalleryWidget(QWidget):
             self._brushed_uids = [int(u) for u in uids]
         self._tile_selected_uids = []
         self._page_idx = 0
+        self._refresh_qc_scope_ui()
         self.refresh_page()
+
+    def clear_tile_selection(self) -> None:
+        """Clear single/multi-tile sub-selection so QC buttons act on all brushed cells."""
+        if not self._tile_selected_uids:
+            return
+        self._tile_selected_uids = []
+        for card in self._tiles.values():
+            card.set_selected(False)
+        self._refresh_qc_scope_ui()
+        self.tile_selection_changed.emit([])
+
+    def qc_target_uids(self) -> list[int]:
+        """Return cell UIDs that QC buttons will currently act on."""
+        if self._tile_selected_uids:
+            return list(self._tile_selected_uids)
+        if self._brushed_uids:
+            return list(self._brushed_uids)
+        return []
+
+    def _refresh_qc_scope_ui(self) -> None:
+        n_tile = len(self._tile_selected_uids)
+        n_brush = len(self._brushed_uids) if self._brushed_uids else 0
+        if n_tile > 0:
+            self.mark_artifact_btn.setText(f"Artifact ({n_tile})")
+            self.mark_exclude_btn.setText(f"Exclude ({n_tile})")
+            self.mark_valid_btn.setText(f"Valid ({n_tile})")
+            enabled = True
+            if n_brush > 0:
+                self.all_brushed_btn.setText(f"All Brushed ({n_brush})")
+                self.all_brushed_btn.setVisible(True)
+            else:
+                self.all_brushed_btn.setVisible(False)
+        elif n_brush > 0:
+            self.mark_artifact_btn.setText(f"Artifact ({n_brush})")
+            self.mark_exclude_btn.setText(f"Exclude ({n_brush})")
+            self.mark_valid_btn.setText(f"Valid ({n_brush})")
+            enabled = True
+            self.all_brushed_btn.setVisible(False)
+        else:
+            self.mark_artifact_btn.setText("Artifact")
+            self.mark_exclude_btn.setText("Exclude")
+            self.mark_valid_btn.setText("Valid")
+            enabled = False
+            self.all_brushed_btn.setVisible(False)
+        self.mark_artifact_btn.setEnabled(enabled)
+        self.mark_exclude_btn.setEnabled(enabled)
+        self.mark_valid_btn.setEnabled(enabled)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Escape and self._tile_selected_uids:
+            self.clear_tile_selection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def set_qc_filter(self, qc_filter: QcFilter) -> None:
         if self._qc_filter == qc_filter:
@@ -627,12 +731,22 @@ class CellGalleryWidget(QWidget):
         self.redo_qc_btn.setEnabled(bool(can_redo))
 
     def update_dataframe_qc(self, df: pl.DataFrame) -> None:
-        """Refresh QC badges in-place (zero re-crop when filter is 'all')."""
-        self._df = ensure_cell_gallery_table(df)
-        if self._qc_filter != "all":
+        """Refresh QC badges in-place (zero re-crop when filter is 'all' and tiles exist)."""
+        self._df = ensure_cell_gallery_table(df, fast_check=True)
+        if self._qc_filter != "all" and self._tile_selected_uids:
+            # Prune tile sub-selection items hidden by the active QC filter
+            sub_sel = self._df.filter(pl.col("cell_uid").is_in(self._tile_selected_uids)).select(
+                ["cell_uid", "qc_flag"]
+            )
+            want = (
+                "valid"
+                if self._qc_filter in ("valid_only", "hide_excluded")
+                else ("artifact" if self._qc_filter == "artifact_only" else "exclude")
+            )
+            self._tile_selected_uids = [int(u) for u, f in sub_sel.iter_rows() if str(f) == want]
+        if self._qc_filter != "all" or not self._tiles:
             self.refresh_page()
-            return
-        if not self._tiles:
+            self._refresh_qc_scope_ui()
             return
         uids = list(self._tiles.keys())
         sub = self._df.filter(pl.col("cell_uid").is_in(uids)).select(["cell_uid", "qc_flag"])
@@ -640,6 +754,7 @@ class CellGalleryWidget(QWidget):
         for uid, tile in self._tiles.items():
             if uid in flag_map:
                 tile.set_qc_flag(flag_map[uid])
+        self._refresh_qc_scope_ui()
 
     def tile_selected_uids(self) -> list[int]:
         return list(self._tile_selected_uids)
@@ -680,7 +795,6 @@ class CellGalleryWidget(QWidget):
         """Query current page rows and lazily crop only this page's cells."""
         self._gen_id += 1
         gen = self._gen_id
-        self._workers.clear()
 
         if self._df is None or self._df.height == 0:
             self._last_page = None
@@ -715,24 +829,28 @@ class CellGalleryWidget(QWidget):
 
         pad_px = int(self.pad_spin.value())
         inc_outline = bool(self.outline_check.isChecked())
+        self._grid_cols = self._compute_columns()
 
         if self._sync_crop:
-            crops: list[CellCropResult] = []
-            for row in rows:
-                c = self._provider.crop_cell_row(
-                    row,
-                    pad_px=pad_px,
-                    square=True,
-                    display_mode=disp_mode,  # type: ignore[arg-type]
-                    channel_name=ch_name,
-                    include_outline=inc_outline,
-                    sort_column=sort_col,
-                )
-                if c is not None:
-                    crops.append(c)
-            self._apply_crops(gen, crops)
+            self._clear_tiles("")
+            pairs = self._provider.crop_page_progressive(
+                rows,
+                pad_px=pad_px,
+                square=True,
+                display_mode=disp_mode,  # type: ignore[arg-type]
+                channel_name=ch_name,
+                include_outline=inc_outline,
+                sort_column=sort_col,
+                max_workers=1,
+                batch_size=len(rows),
+            )
+            self._append_crop_batch(gen, pairs)
+            if not pairs:
+                self._clear_tiles("No image data available to render thumbnails for these cells.")
             return
 
+        # Clear stale messages immediately (never leave stale 'No cells match' while loading!)
+        self._clear_tiles(f"Loading {len(rows)} thumbnail(s)…")
         worker = _PageCropWorker(
             gen,
             self._provider,
@@ -742,8 +860,12 @@ class CellGalleryWidget(QWidget):
             channel_name=ch_name,
             include_outline=inc_outline,
             sort_column=sort_col,
+            cancel_check=lambda g=gen: self._disposed or self._gen_id != g,
+            max_workers=6,
+            batch_size=6,
         )
         self._workers[gen] = worker
+        worker.signals.batch_ready.connect(self._on_worker_batch)
         worker.signals.finished.connect(self._on_worker_finished)
         QThreadPool.globalInstance().start(worker)
 
@@ -754,18 +876,24 @@ class CellGalleryWidget(QWidget):
     def dispose(self) -> None:
         self._disposed = True
         self._gen_id += 1
-        self._workers.clear()
 
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-    def _on_worker_finished(self, gen_id: int, crops: list[CellCropResult]) -> None:
+    def _on_worker_batch(self, gen_id: int, batch: list[tuple[int, CellCropResult]]) -> None:
+        if self._disposed or gen_id != self._gen_id:
+            return
+        self._append_crop_batch(gen_id, batch)
+
+    def _on_worker_finished(self, gen_id: int, total: int) -> None:
         self._workers.pop(gen_id, None)
         if self._disposed or gen_id != self._gen_id:
             return
-        self._apply_crops(gen_id, crops)
+        if total == 0 and not self._tiles:
+            self._clear_tiles("No image data available to render thumbnails for these cells.")
 
     def _clear_tiles(self, message: str = "") -> None:
+        self._slot_crops = {}
         self._crops = []
         self._tiles.clear()
         while self._grid.count():
@@ -778,18 +906,18 @@ class CellGalleryWidget(QWidget):
         if message:
             self._grid.addWidget(self.empty_label, 0, 0)
 
-    def _apply_crops(self, gen_id: int, crops: list[CellCropResult]) -> None:
-        if gen_id != self._gen_id:
+    def _append_crop_batch(self, gen_id: int, batch: list[tuple[int, CellCropResult]]) -> None:
+        if gen_id != self._gen_id or not batch:
             return
-        self._clear_tiles("")
-        self._crops = list(crops)
-        if not crops:
-            self._clear_tiles("No image data available to render thumbnails for these cells.")
-            return
-        self.empty_label.hide()
+        if self.empty_label.isVisible():
+            self._grid.removeWidget(self.empty_label)
+            self.empty_label.hide()
+
+        cols = max(2, self._grid_cols)
         sel_set = set(self._tile_selected_uids)
         show_out = bool(self.outline_check.isChecked())
-        for crop in crops:
+        for slot_idx, crop in batch:
+            self._slot_crops[int(slot_idx)] = crop
             card = CellTileCard(
                 crop,
                 self.tokens,
@@ -801,7 +929,9 @@ class CellGalleryWidget(QWidget):
             card.focus_requested.connect(self._emit_focus)
             card.qc_requested.connect(self._on_single_tile_qc)
             self._tiles[crop.cell_uid] = card
-        self._relayout_tiles()
+            self._grid.addWidget(card, int(slot_idx) // cols, int(slot_idx) % cols)
+
+        self._crops = [self._slot_crops[k] for k in sorted(self._slot_crops)]
 
     def _compute_columns(self) -> int:
         vp_w = max(200, self.scroll.viewport().width() or self.width())
@@ -809,21 +939,22 @@ class CellGalleryWidget(QWidget):
         return max(2, vp_w // max(60, tile_step))
 
     def _relayout_tiles(self) -> None:
-        if not self._crops:
+        if not self._slot_crops:
             return
         cols = self._compute_columns()
         self._grid_cols = cols
         while self._grid.count():
             self._grid.takeAt(0)
-        for idx, crop in enumerate(self._crops):
+        for slot_idx in sorted(self._slot_crops):
+            crop = self._slot_crops[slot_idx]
             card = self._tiles.get(crop.cell_uid)
             if card is not None:
-                self._grid.addWidget(card, idx // cols, idx % cols)
+                self._grid.addWidget(card, int(slot_idx) // cols, int(slot_idx) % cols)
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         new_cols = self._compute_columns()
-        if new_cols != self._grid_cols and self._crops:
+        if new_cols != self._grid_cols and self._slot_crops:
             self._relayout_tiles()
 
     def _update_pagination_ui(self, page: GalleryPage | None) -> None:
@@ -852,6 +983,7 @@ class CellGalleryWidget(QWidget):
         sel_set = set(self._tile_selected_uids)
         for tid, card in self._tiles.items():
             card.set_selected(tid in sel_set)
+        self._refresh_qc_scope_ui()
         self.tile_selection_changed.emit(list(self._tile_selected_uids))
         if not ctrl_or_shift:
             self._emit_focus(crop)
@@ -863,11 +995,8 @@ class CellGalleryWidget(QWidget):
         self.qc_action_requested.emit([int(uid)], flag)
 
     def _emit_qc(self, flag: QcFlag) -> None:
-        if self._tile_selected_uids:
-            targets = list(self._tile_selected_uids)
-        elif self._brushed_uids:
-            targets = list(self._brushed_uids)
-        else:
+        targets = self.qc_target_uids()
+        if not targets:
             return
         self.qc_action_requested.emit(targets, flag)
 

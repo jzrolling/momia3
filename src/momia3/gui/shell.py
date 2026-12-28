@@ -2725,8 +2725,8 @@ class MainShell(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        QTimer.singleShot(0, self._initialize_splitter)
-        QTimer.singleShot(0, self._ensure_hyperview)
+        QTimer.singleShot(0, lambda: self._initialize_splitter() if self.isVisible() else None)
+        QTimer.singleShot(0, lambda: self._ensure_hyperview() if self.isVisible() else None)
 
     def closeEvent(self, event) -> None:
         if getattr(self._inspector, "copilot_panel", None) is not None:
@@ -3146,8 +3146,14 @@ class MainShell(QWidget):
             self._gallery_window.set_selected_uids(uids)
 
     def _on_gallery_cells_updated(self, df: Any) -> None:
-        if df is not None:
-            self._inspector.results_panel.update_cells_df(df)
+        if df is None:
+            return
+        sidebar = getattr(self._dataset_panel, "project", None)
+        proj = getattr(sidebar, "active_project", None) if sidebar is not None else None
+        source_name = getattr(proj, "name", None) if proj is not None else None
+        n_fovs = int(df["fov_id"].n_unique()) if ("fov_id" in getattr(df, "columns", ()) and df.height > 0) else 1
+        scope = f"Project ({n_fovs} FOVs)" if (proj is not None and n_fovs > 1) else None
+        self._inspector.results_panel.update_cells_df(df, scope=scope, source_name=source_name)
 
 
 def launch_shell(

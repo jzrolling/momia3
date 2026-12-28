@@ -375,7 +375,7 @@ class ResultsPanel(QWidget):
                 self.cells_table.setRowCount(0)
                 self.cells_table.setColumnCount(0)
                 return
-            norm = ensure_cell_gallery_table(df)
+            norm = ensure_cell_gallery_table(df, fast_check=True)
             self._df = norm
             display_df = norm
             if self._show_selected_only and self._selected_uids:
@@ -469,13 +469,26 @@ class ResultsPanel(QWidget):
         finally:
             self._syncing_selection = False
 
-    def update_cells_df(self, df: pl.DataFrame) -> None:
-        """Update table in place after live QC flag curation or Project cells load."""
+    def update_cells_df(
+        self,
+        df: pl.DataFrame,
+        *,
+        scope: str | None = None,
+        source_name: str | None = None,
+    ) -> None:
+        """Update table & summary metrics in place after QC curation or Project cells load."""
         from ..analytics.gallery import ensure_cell_gallery_table, qc_summary
 
-        norm = ensure_cell_gallery_table(df)
+        norm = ensure_cell_gallery_table(df, fast_check=True)
         self._df = norm
         s = qc_summary(norm)
+        n_fovs = int(norm["fov_id"].n_unique()) if "fov_id" in norm.columns and norm.height > 0 else 1
+
+        if scope is not None:
+            self.scope_badge.setText(scope)
+        elif self.scope_badge.text() == "idle" and norm.height > 0:
+            self.scope_badge.setText(f"Project · {n_fovs} FOVs" if n_fovs > 1 else "Cells")
+
         bad = s["artifact"] + s["exclude"]
         if bad > 0:
             self.qc_badge.setText(f"QC: {s['artifact']} art · {s['exclude']} excl")
@@ -486,7 +499,29 @@ class ResultsPanel(QWidget):
         self.qc_badge.style().unpolish(self.qc_badge)
         self.qc_badge.style().polish(self.qc_badge)
         self.qc_badge.show()
-        self.summary_label.setText(f"{norm.height:,} cells · {s['valid']:,} valid")
+
+        parts: list[str] = []
+        if source_name:
+            parts.append(source_name)
+        parts.append(f"{norm.height:,} cells")
+        if n_fovs > 1:
+            parts.append(f"{n_fovs:,} FOVs")
+        parts.append(f"{s['valid']:,} valid")
+        self.summary_label.setText(" · ".join(parts))
+
+        if (not self._metrics or (scope and scope.startswith("Project"))) and norm.height > 0:
+            summary_rows = [
+                ("cells.total", f"{s['total']:,}"),
+                ("cells.fovs", f"{n_fovs:,}"),
+                ("qc.valid", f"{s['valid']:,}"),
+                ("qc.artifact", f"{s['artifact']:,}"),
+                ("qc.exclude", f"{s['exclude']:,}"),
+            ]
+            self.metrics_table.setRowCount(len(summary_rows))
+            for r, (k, v) in enumerate(summary_rows):
+                self.metrics_table.setItem(r, 0, QTableWidgetItem(k))
+                self.metrics_table.setItem(r, 1, QTableWidgetItem(v))
+
         self._populate_cells(norm)
         self.export_csv_button.setEnabled(norm.height > 0)
 
