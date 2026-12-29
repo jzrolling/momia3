@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import polars as pl
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -29,13 +29,29 @@ from .theme import Tokens, build_stylesheet
 __all__ = ["ResultsPanel"]
 
 MAX_DISPLAY_ROWS = 500
+CELL_UID_ROLE = Qt.UserRole + 1
+
+
+class _SortableTableItem(QTableWidgetItem):
+    """QTableWidgetItem supporting true numeric sorting via ``Qt.UserRole``."""
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        a = self.data(Qt.UserRole)
+        b = other.data(Qt.UserRole)
+        if a is not None and b is not None:
+            try:
+                return float(a) < float(b)
+            except (TypeError, ValueError):
+                pass
+        return super().__lt__(other)
 
 
 def _scalar_columns(df: pl.DataFrame) -> list[str]:
     """Return scalar/readable column names in display order (skip heavy nested blobs)."""
-    skip = {"cell_key", "fov_id", "frame", "track_id", "parent_track", "outline", "midline", "width_profile", "coords", "bbox", "centroid", "embedding"}
+    skip = {"cell_uid", "cell_key", "fov_id", "frame", "track_id", "parent_track", "outline", "midline", "width_profile", "coords", "bbox", "centroid", "embedding"}
     preferred = [
         "label",
+        "qc_flag",
         "area",
         "perimeter",
         "major_axis_length",
@@ -73,6 +89,9 @@ def _format_cell(value: Any) -> str:
 class ResultsPanel(QWidget):
     """Live measurement and QC inspector bound to PipelineComposer runs."""
 
+    gallery_requested = Signal()
+    cells_selection_changed = Signal(list)  # list[int] cell_uids
+
     def __init__(self, tokens: Tokens | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.tokens = tokens or Tokens()
@@ -82,6 +101,9 @@ class ResultsPanel(QWidget):
         self._df: pl.DataFrame | None = None
         self._metrics: list[dict[str, Any]] = []
         self._project: Any = None
+        self._selected_uids: list[int] = []
+        self._syncing_selection: bool = False
+        self._show_selected_only: bool = False
         self.plot_checks: dict[str, QCheckBox] = {}
         self._build_ui()
 
@@ -133,15 +155,31 @@ class ResultsPanel(QWidget):
         self.metrics_table.setMaximumHeight(self.tokens.px(165))
         root.addWidget(self.metrics_table)
 
+        cells_header = QHBoxLayout()
+        cells_header.setSpacing(self.tokens.space(0.5))
         cells_label = QLabel("CELLS TABLE")
         cells_label.setProperty("role", "section")
-        root.addWidget(cells_label)
+        cells_header.addWidget(cells_label)
+        self.selected_only_check = QCheckBox("Selected only")
+        self.selected_only_check.setObjectName("ResultsSelectedOnlyCheck")
+        self.selected_only_check.setToolTip("Show only brushed/selected cells in the table (useful when >500 cells)")
+        self.selected_only_check.toggled.connect(self._on_selected_only_toggled)
+        cells_header.addWidget(self.selected_only_check)
+        cells_header.addStretch(1)
+        self.gallery_button = QPushButton("Gallery & Scatter")
+        self.gallery_button.setObjectName("OpenCellGalleryButton")
+        self.gallery_button.setProperty("variant", "primary")
+        self.gallery_button.setToolTip("Open interactive Scatter Plot <-> Single-Cell Gallery & QC workspace")
+        self.gallery_button.clicked.connect(self.gallery_requested.emit)
+        cells_header.addWidget(self.gallery_button)
+        root.addLayout(cells_header)
         self.cells_table = QTableWidget(0, 0)
         self.cells_table.verticalHeader().setVisible(False)
         self.cells_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.cells_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.cells_table.setAlternatingRowColors(True)
         self.cells_table.setSortingEnabled(True)
+        self.cells_table.itemSelectionChanged.connect(self._on_table_selection_changed)
         root.addWidget(self.cells_table, 1)
 
         # Standard Static Plots — selectable checklist + one-click export
@@ -255,12 +293,17 @@ class ResultsPanel(QWidget):
     def clear_results(self) -> None:
         self._df = None
         self._metrics = []
+        self._selected_uids = []
         self.scope_badge.setText("idle")
         self.qc_badge.hide()
         self.summary_label.setText("Run a segmentation or measurement step to populate results.")
         self.metrics_table.setRowCount(0)
-        self.cells_table.setRowCount(0)
-        self.cells_table.setColumnCount(0)
+        self._syncing_selection = True
+        try:
+            self.cells_table.setRowCount(0)
+            self.cells_table.setColumnCount(0)
+        finally:
+            self._syncing_selection = False
         self.export_csv_button.setEnabled(False)
 
     def update_from_run(
@@ -323,24 +366,194 @@ class ResultsPanel(QWidget):
             self.metrics_table.setItem(r, 1, QTableWidgetItem(v))
 
     def _populate_cells(self, df: pl.DataFrame | None) -> None:
-        self.cells_table.setSortingEnabled(False)
-        if df is None or df.height == 0:
-            self.cells_table.setRowCount(0)
-            self.cells_table.setColumnCount(0)
+        from ..analytics.gallery import ensure_cell_gallery_table
+
+        self._syncing_selection = True
+        self.cells_table.setUpdatesEnabled(False)
+        try:
+            self.cells_table.setSortingEnabled(False)
+            if df is None or df.height == 0:
+                self.cells_table.setRowCount(0)
+                self.cells_table.setColumnCount(0)
+                return
+            norm = ensure_cell_gallery_table(df, fast_check=True)
+            self._df = norm
+            display_df = norm
+            if self._show_selected_only and self._selected_uids:
+                display_df = norm.filter(pl.col("cell_uid").is_in(self._selected_uids))
+            cols = _scalar_columns(display_df)
+            prev_cols = [
+                self.cells_table.horizontalHeaderItem(i).text()
+                for i in range(self.cells_table.columnCount())
+                if self.cells_table.horizontalHeaderItem(i) is not None
+            ]
+            cols_changed = prev_cols != cols
+            view_df = display_df.select(["cell_uid", *cols]).head(MAX_DISPLAY_ROWS)
+            self.cells_table.setColumnCount(len(cols))
+            if cols_changed:
+                self.cells_table.setHorizontalHeaderLabels(cols)
+            self.cells_table.setRowCount(view_df.height)
+            for r, row in enumerate(view_df.iter_rows()):
+                uid = int(row[0])
+                for c, val in enumerate(row[1:]):
+                    item = _SortableTableItem(_format_cell(val))
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        item.setData(Qt.UserRole, float(val))
+                    if c == 0:
+                        item.setData(CELL_UID_ROLE, uid)
+                    self.cells_table.setItem(r, c, item)
+            if cols_changed:
+                for c in range(min(len(cols), 16)):
+                    self.cells_table.resizeColumnToContents(c)
+            self.cells_table.setSortingEnabled(True)
+            self._apply_table_selection_locked()
+        finally:
+            self.cells_table.setUpdatesEnabled(True)
+            self._syncing_selection = False
+
+    def selected_cell_uids(self) -> list[int]:
+        """Return currently selected canonical ``cell_uid`` values."""
+        return list(self._selected_uids)
+
+    def _displayed_row_uids(self) -> dict[int, int]:
+        out: dict[int, int] = {}
+        for r in range(self.cells_table.rowCount()):
+            item = self.cells_table.item(r, 0)
+            if item is not None:
+                uid = item.data(CELL_UID_ROLE)
+                if uid is not None:
+                    out[int(uid)] = r
+        return out
+
+    def _apply_table_selection_locked(self) -> None:
+        self.cells_table.clearSelection()
+        if not self._selected_uids or self.cells_table.rowCount() == 0:
             return
-        cols = _scalar_columns(df)
-        view_df = df.select(cols).head(MAX_DISPLAY_ROWS)
-        self.cells_table.setColumnCount(len(cols))
-        self.cells_table.setHorizontalHeaderLabels(cols)
-        self.cells_table.setRowCount(view_df.height)
-        for r, row in enumerate(view_df.iter_rows()):
-            for c, val in enumerate(row):
-                item = QTableWidgetItem(_format_cell(val))
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    item.setData(Qt.UserRole, float(val))
-                self.cells_table.setItem(r, c, item)
-        self.cells_table.resizeColumnsToContents()
-        self.cells_table.setSortingEnabled(True)
+        uid_to_row = self._displayed_row_uids()
+        sel_model = self.cells_table.selectionModel()
+        if sel_model is None:
+            return
+        from qtpy.QtCore import QItemSelection, QItemSelectionModel
+
+        selection = QItemSelection()
+        first_row: int | None = None
+        last_col = max(0, self.cells_table.columnCount() - 1)
+        model = self.cells_table.model()
+        for uid in self._selected_uids:
+            r = uid_to_row.get(int(uid))
+            if r is not None:
+                if first_row is None:
+                    first_row = r
+                selection.select(model.index(r, 0), model.index(r, last_col))
+        if not selection.isEmpty():
+            sel_model.select(selection, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+        if first_row is not None:
+            item0 = self.cells_table.item(first_row, 0)
+            if item0 is not None:
+                self.cells_table.scrollToItem(item0)
+
+    def set_selected_cell_uids(self, uids: Sequence[int]) -> None:
+        """Synchronize selected rows from external Scatter/Gallery brushing without re-emitting."""
+        clean = list(dict.fromkeys(int(u) for u in uids))
+        self._selected_uids = clean
+        if self._df is None or self._df.height == 0:
+            return
+
+        # If table is truncated (>500 rows) and brushed cells are outside the displayed head,
+        # automatically reveal them via Selected-only view so sync stays visible and responsive.
+        if self._show_selected_only:
+            self._populate_cells(self._df)
+            return
+        if clean and self._df.height > MAX_DISPLAY_ROWS:
+            displayed = self._displayed_row_uids()
+            if not any(u in displayed for u in clean):
+                self._show_selected_only = True
+                self.selected_only_check.blockSignals(True)
+                self.selected_only_check.setChecked(True)
+                self.selected_only_check.blockSignals(False)
+                self._populate_cells(self._df)
+                return
+
+        self._syncing_selection = True
+        try:
+            self._apply_table_selection_locked()
+        finally:
+            self._syncing_selection = False
+
+    def update_cells_df(
+        self,
+        df: pl.DataFrame,
+        *,
+        scope: str | None = None,
+        source_name: str | None = None,
+    ) -> None:
+        """Update table & summary metrics in place after QC curation or Project cells load."""
+        from ..analytics.gallery import ensure_cell_gallery_table, qc_summary
+
+        norm = ensure_cell_gallery_table(df, fast_check=True)
+        self._df = norm
+        s = qc_summary(norm)
+        n_fovs = int(norm["fov_id"].n_unique()) if "fov_id" in norm.columns and norm.height > 0 else 1
+
+        if scope is not None:
+            self.scope_badge.setText(scope)
+        elif self.scope_badge.text() == "idle" and norm.height > 0:
+            self.scope_badge.setText(f"Project · {n_fovs} FOVs" if n_fovs > 1 else "Cells")
+
+        bad = s["artifact"] + s["exclude"]
+        if bad > 0:
+            self.qc_badge.setText(f"QC: {s['artifact']} art · {s['exclude']} excl")
+            self.qc_badge.setProperty("role", "chip")
+        else:
+            self.qc_badge.setText("QC OK")
+            self.qc_badge.setProperty("role", "chip-ok")
+        self.qc_badge.style().unpolish(self.qc_badge)
+        self.qc_badge.style().polish(self.qc_badge)
+        self.qc_badge.show()
+
+        parts: list[str] = []
+        if source_name:
+            parts.append(source_name)
+        parts.append(f"{norm.height:,} cells")
+        if n_fovs > 1:
+            parts.append(f"{n_fovs:,} FOVs")
+        parts.append(f"{s['valid']:,} valid")
+        self.summary_label.setText(" · ".join(parts))
+
+        if (not self._metrics or (scope and scope.startswith("Project"))) and norm.height > 0:
+            summary_rows = [
+                ("cells.total", f"{s['total']:,}"),
+                ("cells.fovs", f"{n_fovs:,}"),
+                ("qc.valid", f"{s['valid']:,}"),
+                ("qc.artifact", f"{s['artifact']:,}"),
+                ("qc.exclude", f"{s['exclude']:,}"),
+            ]
+            self.metrics_table.setRowCount(len(summary_rows))
+            for r, (k, v) in enumerate(summary_rows):
+                self.metrics_table.setItem(r, 0, QTableWidgetItem(k))
+                self.metrics_table.setItem(r, 1, QTableWidgetItem(v))
+
+        self._populate_cells(norm)
+        self.export_csv_button.setEnabled(norm.height > 0)
+
+    def _on_selected_only_toggled(self, checked: bool) -> None:
+        self._show_selected_only = bool(checked)
+        if self._df is not None:
+            self._populate_cells(self._df)
+
+    def _on_table_selection_changed(self) -> None:
+        if self._syncing_selection:
+            return
+        rows = sorted({idx.row() for idx in self.cells_table.selectedIndexes()})
+        uids: list[int] = []
+        for r in rows:
+            item = self.cells_table.item(r, 0)
+            if item is not None:
+                uid = item.data(CELL_UID_ROLE)
+                if uid is not None:
+                    uids.append(int(uid))
+        self._selected_uids = uids
+        self.cells_selection_changed.emit(list(uids))
 
     def export_csv(self, path: str | Path) -> Path:
         if self._df is None:

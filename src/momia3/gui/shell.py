@@ -912,6 +912,7 @@ class MainShell(QWidget):
         self.setMinimumSize(self.tokens.px(1100), self.tokens.px(680))
         self.setStyleSheet(build_stylesheet(self.tokens))
         self._roi_window = None
+        self._gallery_window = None
         self._roi_session = None
         self._plugin_dialog = None
         self._plugins = None
@@ -977,6 +978,8 @@ class MainShell(QWidget):
         self._viewer_panel = viewer
 
         inspector = _InspectorPanel(self.tokens)
+        inspector.results_panel.gallery_requested.connect(self.open_cell_gallery)
+        inspector.results_panel.cells_selection_changed.connect(self._on_results_table_selection_changed)
         self._inspector = inspector
 
         # Wire AppToolBar controls cleanly to existing panels & actions
@@ -1070,6 +1073,8 @@ class MainShell(QWidget):
 
         if self._roi_window is not None and hasattr(self._roi_window, "apply_tokens"):
             self._roi_window.apply_tokens(self.tokens)
+        if self._gallery_window is not None:
+            self._gallery_window.set_tokens(self.tokens)
         if self._cell_overlay is not None:
             self._cell_overlay.apply_tokens(self.tokens)
             self._refresh_cell_overlay()
@@ -2427,6 +2432,7 @@ class MainShell(QWidget):
             n_instances=result.n_instances,
             n_points=result.n_points,
         )
+        self._sync_gallery_from_results(source_name=source_name)
 
     def _load_project_image(self, path_text: str, scene: int = 0) -> None:
         from ..io import SceneMeta, open_image
@@ -2516,6 +2522,7 @@ class MainShell(QWidget):
         if self._workflow_dag is not None:
             fov_id = self._dataset_panel.project.active_fov_id if hasattr(self, "_dataset_panel") else None
             self._workflow_dag.set_project_context(project, fov_id=fov_id)
+        self._sync_gallery_project(project)
 
     def _on_project_calibration_updated(self, project: Any) -> None:
         self._active_project = project
@@ -2718,8 +2725,8 @@ class MainShell(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        QTimer.singleShot(0, self._initialize_splitter)
-        QTimer.singleShot(0, self._ensure_hyperview)
+        QTimer.singleShot(0, lambda: self._initialize_splitter() if self.isVisible() else None)
+        QTimer.singleShot(0, lambda: self._ensure_hyperview() if self.isVisible() else None)
 
     def closeEvent(self, event) -> None:
         if getattr(self._inspector, "copilot_panel", None) is not None:
@@ -2739,6 +2746,8 @@ class MainShell(QWidget):
             self._hyperview_popout = None
         if self._roi_window is not None:
             self._roi_window.close()
+        if self._gallery_window is not None:
+            self._gallery_window.close()
         if self._plugin_dialog is not None:
             self._plugin_dialog.close()
         hyperview = self._viewer_panel._hyperview
@@ -2910,6 +2919,245 @@ class MainShell(QWidget):
         self._roi_window.raise_()
         self._roi_window.activateWindow()
         self._refresh_cell_overlay()
+
+    # ------------------------------------------------------------------
+    # Cell Gallery & Linked Brushing workstation integration
+    # ------------------------------------------------------------------
+    def _extract_active_viewer_frame(self) -> tuple[dict[str, Any], Any | None, int, int]:
+        """Snapshot current 2D channel planes & Labels slice from the active viewer."""
+        import numpy as np
+
+        hv = getattr(self._viewer_panel, "_hyperview", None)
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        sidebar = getattr(self._dataset_panel, "project", None)
+        active_fov = int(sidebar.active_fov_id) if (sidebar is not None and sidebar.active_fov_id is not None) else 0
+        frame_idx = 0
+        channels: dict[str, np.ndarray] = {}
+
+        if viewer is not None:
+            step = tuple(getattr(getattr(viewer, "dims", None), "current_step", ()) or ())
+            if len(step) >= 3:
+                frame_idx = int(step[0])
+            layers = getattr(hv, "layers", None) or [
+                lyr for lyr in list(getattr(viewer, "layers", ())) if lyr.__class__.__name__ == "Image"
+            ]
+            for lyr in layers:
+                data = getattr(lyr, "data", None)
+                if data is None or getattr(data, "ndim", 0) < 2:
+                    continue
+                arr = data
+                if arr.ndim > 2:
+                    lead = arr.ndim - 2
+                    idx = tuple(
+                        int(max(0, min(int(step[i]), int(arr.shape[i]) - 1)))
+                        if i < len(step)
+                        else 0
+                        for i in range(lead)
+                    )
+                    arr = arr[idx]
+                arr2d = np.asarray(arr)
+                if arr2d.ndim == 2:
+                    channels[str(getattr(lyr, "name", f"ch_{len(channels)}"))] = arr2d
+
+        lbl_layer = self._active_labels_layer()
+        sl = self._labels_slice_2d(lbl_layer) if lbl_layer is not None else None
+        labels_2d = np.asarray(sl[0]) if sl is not None else None
+        return channels, labels_2d, active_fov, frame_idx
+
+    def _sync_gallery_project(self, project: Any | None) -> None:
+        if self._gallery_window is None:
+            return
+        sidebar = getattr(self._dataset_panel, "project", None)
+        cal = bool(sidebar.calibrated_checkbox.isChecked()) if sidebar is not None else False
+        self._gallery_window.explorer.set_project(
+            project,
+            calibrated=cal,
+            labels_layer=self._active_project_labels_name,
+        )
+
+    def _sync_gallery_from_results(self, *, source_name: str = "") -> None:
+        if self._gallery_window is None:
+            return
+        channels, labels_2d, fov_id, frame_idx = self._extract_active_viewer_frame()
+        if channels:
+            self._gallery_window.explorer.set_active_memory_frame(
+                channels, labels_2d, fov_id=fov_id, frame=frame_idx
+            )
+        df = self._inspector.results_panel._df
+        if df is not None and df.height > 0:
+            self._gallery_window.explorer.set_cells_dataframe(df, source_name=source_name)
+
+    def open_cell_gallery(
+        self,
+        *,
+        cells_df: Any | None = None,
+        load_project_cells: bool = False,
+        sync_crop: bool = False,
+    ) -> Any:
+        """Open (or raise) the non-modal Cell Gallery & Linked Brushing window."""
+        from .gallery_explorer import CellGalleryWindow
+
+        if self._gallery_window is None:
+            win = CellGalleryWindow(self.tokens, sync_crop=sync_crop, parent=self)
+            win.selection_changed.connect(self._on_gallery_selection_changed)
+            win.cell_focus_requested.connect(self.focus_cell_on_canvas)
+            win.cells_table_updated.connect(self._on_gallery_cells_updated)
+            self._gallery_window = win
+        elif sync_crop:
+            self._gallery_window.gallery.set_sync_crop(True)
+
+        sidebar = getattr(self._dataset_panel, "project", None)
+        project = getattr(sidebar, "active_project", None) if sidebar is not None else None
+        cal = bool(sidebar.calibrated_checkbox.isChecked()) if sidebar is not None else False
+        self._gallery_window.explorer.set_project(
+            project,
+            calibrated=cal,
+            labels_layer=self._active_project_labels_name,
+        )
+
+        channels, labels_2d, fov_id, frame_idx = self._extract_active_viewer_frame()
+        if channels:
+            self._gallery_window.explorer.set_active_memory_frame(
+                channels, labels_2d, fov_id=fov_id, frame=frame_idx
+            )
+
+        target_df = cells_df if cells_df is not None else self._inspector.results_panel._df
+        if target_df is not None and target_df.height > 0:
+            self._gallery_window.explorer.set_cells_dataframe(target_df)
+            sel = self._inspector.results_panel.selected_cell_uids()
+            if sel:
+                self._gallery_window.set_selected_uids(sel)
+        elif project is not None and (load_project_cells or project.list_table_shards("cells")):
+            self._gallery_window.explorer.load_project_cells()
+
+        self._gallery_window.show()
+        self._gallery_window.raise_()
+        self._gallery_window.activateWindow()
+        return self._gallery_window
+
+    def focus_cell_on_canvas(
+        self,
+        fov_id: int,
+        frame: int,
+        label: int,
+        bbox_yx: tuple[int, int, int, int] | None = None,
+    ) -> bool:
+        """Switch FOV/frame if needed, center & zoom main viewport, and trigger VisPy highlight."""
+        import numpy as np
+
+        sidebar = getattr(self._dataset_panel, "project", None)
+        project = getattr(sidebar, "active_project", None) if sidebar is not None else None
+        if project is not None and sidebar is not None and sidebar.active_fov_id != int(fov_id):
+            sidebar.active_fov_id = int(fov_id)
+            self._load_project_fov(
+                project,
+                int(fov_id),
+                calibrated=bool(sidebar.calibrated_checkbox.isChecked()),
+            )
+
+        hv = getattr(self._viewer_panel, "_hyperview", None)
+        viewer = getattr(hv, "viewer", None) if hv is not None else None
+        if viewer is None:
+            return False
+
+        # Step time/frame axis BEFORE applying new selection so dims-change cleanup runs first
+        dims = getattr(viewer, "dims", None)
+        cur_step = tuple(getattr(dims, "current_step", ()) or ()) if dims is not None else ()
+        if len(cur_step) >= 3 and int(cur_step[0]) != int(frame):
+            try:
+                if hasattr(dims, "set_current_step"):
+                    dims.set_current_step(0, int(frame))
+                else:
+                    dims.current_step = (int(frame), *cur_step[1:])
+            except Exception:
+                pass
+
+        layer = self._active_labels_layer()
+        sl = self._labels_slice_2d(layer) if layer is not None else None
+        arr = sl[0] if sl is not None else None
+        slice_idx = sl[1] if sl is not None else ()
+        cache = self._get_label_cache(layer, arr, slice_idx) if (layer is not None and arr is not None) else None
+
+        target_bb = cache.bbox(int(label), pad=0) if (cache is not None and int(label) > 0) else None
+        if target_bb is None and bbox_yx is not None:
+            target_bb = tuple(int(v) for v in bbox_yx)  # type: ignore[assignment]
+
+        # Transform target bbox to world coordinates (respecting Magic Wand translate/scale)
+        world_box: tuple[float, float, float, float] | None = None
+        if target_bb is not None:
+            y0, y1, x0, x1 = target_bb
+            if layer is not None:
+                corners = np.array([[float(y0), float(x0)], [float(y1), float(x1)]], dtype=np.float32)
+                w_xy = self._label_yx_to_world_xy(layer, corners, slice_idx)
+                wx0, wy0 = float(w_xy[0, 0]), float(w_xy[0, 1])
+                wx1, wy1 = float(w_xy[1, 0]), float(w_xy[1, 1])
+                world_box = (min(wy0, wy1), max(wy0, wy1), min(wx0, wx1), max(wx0, wx1))
+            else:
+                world_box = (float(y0), float(y1), float(x0), float(x1))
+
+        # Center & zoom camera with 6x context around cell
+        if world_box is not None:
+            wy0, wy1, wx0, wx1 = world_box
+            cy = 0.5 * (wy0 + wy1)
+            cx = 0.5 * (wx0 + wx1)
+            bh = max(16.0, wy1 - wy0)
+            bw = max(16.0, wx1 - wx0)
+            camera = getattr(viewer, "camera", None)
+            if camera is not None:
+                try:
+                    existing_center = getattr(camera, "center", None)
+                    if existing_center is not None and len(existing_center) >= 2:
+                        new_center = list(existing_center)
+                        new_center[-2] = cy
+                        new_center[-1] = cx
+                        camera.center = tuple(new_center)
+                    else:
+                        camera.center = (cy, cx)
+                    vp_w = float(getattr(hv, "width", lambda: 640)() or 640)
+                    vp_h = float(getattr(hv, "height", lambda: 480)() or 480)
+                    vp_min = max(200.0, min(vp_w, vp_h))
+                    target_span = max(bh, bw, 24.0) * 6.0
+                    camera.zoom = float(max(0.5, min(16.0, vp_min / target_span)))
+                except Exception:
+                    pass
+
+        # Trigger PR #1 VisPy selection contour highlight (ready for immediate A/B cell editing)
+        if layer is not None and arr is not None and cache is not None and int(label) > 0 and int(label) in cache:
+            self._selected_cell_ids = [int(label)]
+            self._active_labels_layer_ref = layer
+            self._ensure_cell_overlay()
+            self._sync_selected_cells_to_roi(arr, layer=layer, slice_idx=slice_idx, cache=cache)
+        elif world_box is not None:
+            overlay = self._ensure_cell_overlay()
+            if overlay is not None:
+                wy0, wy1, wx0, wx1 = world_box
+                rect_xy = np.array(
+                    [[wx0, wy0], [wx1, wy0], [wx1, wy1], [wx0, wy1]],
+                    dtype=np.float32,
+                )
+                overlay.set_selection(self._closed_contour_segments([rect_xy]))
+        return True
+
+    def _on_gallery_selection_changed(self, uids: list[int]) -> None:
+        self._inspector.results_panel.set_selected_cell_uids(uids)
+
+    def _on_results_table_selection_changed(self, uids: list[int]) -> None:
+        if self._gallery_window is not None:
+            self._gallery_window.set_selected_uids(uids)
+
+    def _on_gallery_cells_updated(self, df: Any) -> None:
+        if df is None:
+            return
+        sidebar = getattr(self._dataset_panel, "project", None)
+        proj = getattr(sidebar, "active_project", None) if sidebar is not None else None
+        source_name = getattr(proj, "name", None) if proj is not None else None
+        n_fovs = int(df["fov_id"].n_unique()) if ("fov_id" in getattr(df, "columns", ()) and df.height > 0) else 1
+        scope = (
+            f"Project ({n_fovs} FOV{'s' if n_fovs != 1 else ''})"
+            if (proj is not None and df.height > 0)
+            else None
+        )
+        self._inspector.results_panel.update_cells_df(df, scope=scope, source_name=source_name)
 
 
 def launch_shell(
