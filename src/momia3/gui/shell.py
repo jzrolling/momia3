@@ -820,6 +820,15 @@ class _AppToolBar(QFrame):
         self.save_labels_btn = self._tb_btn("save", "Save Labels", "Save active Labels layer back into Project", self.save_labels_requested.emit)
         self.save_labels_btn.setEnabled(False)
         lay.addWidget(self.save_labels_btn)
+        self.plate_map_btn = self._tb_btn(
+            "layers",
+            "Plate Map",
+            "Open interactive 96/384-well Plate Map navigator",
+            self.plate_map_requested.emit,
+        )
+        self.plate_map_btn.setObjectName("PlateMapButton")
+        self.plate_map_btn.setProperty("hasPlates", False)
+        lay.addWidget(self.plate_map_btn)
 
         lay.addStretch(1)
 
@@ -843,14 +852,6 @@ class _AppToolBar(QFrame):
 
         self.roi_btn = self._tb_btn("image", "ROI", "Open ROI Manager", self.roi_manager_requested.emit)
         lay.addWidget(self.roi_btn)
-        self.plate_map_btn = self._tb_btn(
-            "layers",
-            "Plate Map",
-            "Open interactive 96/384-well Plate Map navigator",
-            self.plate_map_requested.emit,
-        )
-        self.plate_map_btn.setObjectName("PlateMapButton")
-        lay.addWidget(self.plate_map_btn)
         self.plugins_btn = self._tb_btn("plugin", "Plugins", "Open Plugin Manager", self.plugins_requested.emit)
         lay.addWidget(self.plugins_btn)
 
@@ -976,6 +977,7 @@ class MainShell(QWidget):
         self._current_image_path: str | None = None
         self._active_project = None
         self._active_fov_id: int | None = None
+        self._pending_initial_project_fov: int | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(self.tokens.space(0.8), self.tokens.space(0.8), self.tokens.space(0.8), self.tokens.space(0.8))
@@ -995,6 +997,7 @@ class MainShell(QWidget):
         dataset.project.image_selected.connect(self._load_project_image)
         dataset.project.fov_selected.connect(self._load_project_fov)
         dataset.project.save_labels_requested.connect(self.save_active_labels_to_project)
+        dataset.project.plate_map_requested.connect(self.open_plate_viewer)
         dataset.project.project_changed.connect(self._on_project_changed)
         dataset.project.calibration_updated.connect(self._on_project_calibration_updated)
         self._dataset_panel = dataset
@@ -2461,6 +2464,15 @@ class MainShell(QWidget):
                 pass
         self._hook_viewer_shortcuts(widget.viewer)
         self._ensure_composer()
+        if (
+            self._pending_initial_project_fov is not None
+            and self._active_project is not None
+            and self._active_fov_id is None
+        ):
+            fid = self._pending_initial_project_fov
+            self._pending_initial_project_fov = None
+            cal = bool(self._dataset_panel.project.calibrated_checkbox.isChecked())
+            self._load_project_fov(self._active_project, int(fid), calibrated=cal)
 
     def _sync_magic_button(self, enabled: bool) -> None:
         for btn in (self._viewer_panel._magic_button, self._app_toolbar.wand_btn):
@@ -2589,21 +2601,60 @@ class MainShell(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
 
+    @staticmethod
+    def _pick_initial_project_fov(project: Any, fov_df: Any | None = None) -> int | None:
+        """Pick the first valid (preferring kept-cells / done) FOV id in O(1) Polars time."""
+        import polars as pl
+
+        df = fov_df if fov_df is not None else project.fovs
+        if df is None or df.height == 0:
+            return None
+        if "cellsift_n_cells_kept" in df.columns:
+            good = df.filter(pl.col("cellsift_n_cells_kept").fill_null(0) > 0)
+            if good.height > 0:
+                return int(good["fov_id"][0])
+        if "qc_status" in df.columns:
+            done = df.filter(pl.col("qc_status") == "done")
+            if done.height > 0:
+                return int(done["fov_id"][0])
+        return int(df["fov_id"][0])
+
     def _sync_project_toolbar_state(self, project: Any) -> None:
         is_proj = project is not None
         self._app_toolbar.save_labels_btn.setEnabled(is_proj)
         self._app_toolbar.init_proj_btn.setVisible(not is_proj)
+        plates: list[dict[str, Any]] = []
         if is_proj:
+            cached_p = getattr(self._dataset_panel.project, "_cached_plates", None) if hasattr(self, "_dataset_panel") else None
+            plates = list(cached_p) if cached_p is not None else project.list_plates()
             self._app_toolbar.project_badge.setText(f"Project · {project.name}")
             self._app_toolbar.project_badge.setProperty("role", "chip-ok")
         else:
             self._app_toolbar.project_badge.setText("Folder")
             self._app_toolbar.project_badge.setProperty("role", "chip")
+
+        n_plates = len(plates)
+        pm_btn = self._app_toolbar.plate_map_btn
+        if n_plates > 0:
+            pm_btn.setText(f"Plate Map ({n_plates} plate{'s' if n_plates != 1 else ''})")
+            pm_btn.setProperty("hasPlates", True)
+            pm_btn.setToolTip(
+                f"Open interactive 96/384-well Plate Map navigator ({n_plates} plates loaded)"
+            )
+        else:
+            pm_btn.setText("Plate Map")
+            pm_btn.setProperty("hasPlates", False)
+            pm_btn.setToolTip("Open interactive 96/384-well Plate Map navigator")
+        pm_btn.style().unpolish(pm_btn)
+        pm_btn.style().polish(pm_btn)
+
         self._app_toolbar.project_badge.style().unpolish(self._app_toolbar.project_badge)
         self._app_toolbar.project_badge.style().polish(self._app_toolbar.project_badge)
 
     def _on_project_changed(self, project: Any) -> None:
         self._active_project = project
+        self._active_fov_id = None
+        self._pending_initial_project_fov = None
         self._clear_cell_interaction_state(clear_history=True)
         if project is None:
             self._active_project_labels_name = None
@@ -2616,6 +2667,21 @@ class MainShell(QWidget):
             self._workflow_dag.set_project_context(project, fov_id=fov_id)
         if self._plate_viewer is not None and project is not None:
             self._plate_viewer.set_project(project)
+        if project is not None:
+            cached_df = getattr(self._dataset_panel.project, "_cached_fov_df", None)
+            first_fid = self._pick_initial_project_fov(project, cached_df)
+            if first_fid is not None:
+                if self._viewer_panel._hyperview is not None:
+                    cal = bool(self._dataset_panel.project.calibrated_checkbox.isChecked())
+                    self._load_project_fov(project, first_fid, calibrated=cal)
+                else:
+                    self._pending_initial_project_fov = first_fid
+                    plates = getattr(self._dataset_panel.project, "_cached_plates", ())
+                    n_fovs = cached_df.height if cached_df is not None else project.fovs.height
+                    if plates:
+                        self._viewer_panel.set_source_info(
+                            f"{project.name} · {len(plates)} plates · {n_fovs:,} FOVs — click Plate Map or expand a plate"
+                        )
 
     def _on_project_calibration_updated(self, project: Any) -> None:
         self._active_project = project
@@ -2947,6 +3013,20 @@ class MainShell(QWidget):
         """
         from ..ops.cellsift import CellSiftParams, cellsift_score
         from .cellsift_inspector import CellSiftPatchInspector
+
+        # If a real Project is active but no concrete FOV has been loaded onto canvas yet,
+        # automatically load its first valid FOV so clicking Open Patch Heatmap works out-of-the-box!
+        proj = self._active_project or self._dataset_panel.project.active_project
+        if proj is not None and self._current_image_path is None:
+            cached_df = getattr(self._dataset_panel.project, "_cached_fov_df", None)
+            first_fid = self._pick_initial_project_fov(proj, cached_df)
+            if first_fid is not None:
+                self._pending_initial_project_fov = None
+                self._load_project_fov(
+                    proj,
+                    first_fid,
+                    calibrated=bool(self._dataset_panel.project.calibrated_checkbox.isChecked()),
+                )
 
         bright, nilered, dapi, title, avail_chs, resolved_map = self._extract_active_cellsift_channels(
             channel_map=channel_map

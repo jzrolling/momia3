@@ -1387,22 +1387,58 @@ class Project:
         if df.height == 0:
             return []
 
+        cols = set(df.columns)
+        has_well_id = "well_id" in cols
+        has_well = "well" in cols
+        if not has_well_id and not has_well:
+            return []
+
         def _natural_key(s: str) -> tuple[int, str]:
             m = re.search(r"(\d+)$", s)
             return (int(m.group(1)), s) if m else (10**9, s)
 
+        # Project only the tiny metadata columns (avoids materializing 37 cols + JSON URIs!)
+        pick_cols: list[str] = []
+        for c in ("plate_id", "plate_dir", "plate", "plate_format", "well_id", "well"):
+            if c in cols:
+                pick_cols.append(c)
+        sub = df.select(pick_cols)
+        idx_pid = pick_cols.index("plate_id") if "plate_id" in pick_cols else -1
+        idx_pdir = pick_cols.index("plate_dir") if "plate_dir" in pick_cols else -1
+        idx_palt = pick_cols.index("plate") if "plate" in pick_cols else -1
+        idx_pfmt = pick_cols.index("plate_format") if "plate_format" in pick_cols else -1
+        idx_wid = pick_cols.index("well_id") if "well_id" in pick_cols else -1
+        idx_w = pick_cols.index("well") if "well" in pick_cols else -1
+
+        norm_cache: dict[str, str | None] = {}
         by_plate: dict[str, dict[str, Any]] = {}
-        for rec in df.iter_rows(named=True):
-            raw_w = rec.get("well_id") or rec.get("well")
-            w_id = normalize_well_id(raw_w) if raw_w is not None else None
+        for row in sub.iter_rows():
+            raw_w = row[idx_wid] if (idx_wid >= 0 and row[idx_wid] is not None) else (
+                row[idx_w] if idx_w >= 0 else None
+            )
+            if raw_w is None:
+                continue
+            raw_ws = str(raw_w)
+            if raw_ws in norm_cache:
+                w_id = norm_cache[raw_ws]
+            else:
+                w_id = normalize_well_id(raw_ws)
+                norm_cache[raw_ws] = w_id
             if w_id is None:
                 continue
-            pid = str(rec.get("plate_id") or rec.get("plate_dir") or rec.get("plate") or "default")
-            pdir = str(rec.get("plate_dir") or "")
-            pfmt = str(rec.get("plate_format") or "")
-            entry = by_plate.setdefault(
-                pid,
-                {
+
+            pid_raw = (
+                (row[idx_pid] if idx_pid >= 0 else None)
+                or (row[idx_pdir] if idx_pdir >= 0 else None)
+                or (row[idx_palt] if idx_palt >= 0 else None)
+                or "default"
+            )
+            pid = str(pid_raw)
+            pdir = str(row[idx_pdir] or "") if idx_pdir >= 0 else ""
+            pfmt = str(row[idx_pfmt] or "") if idx_pfmt >= 0 else ""
+            entry = by_plate.get(pid)
+            if entry is None:
+                entry = {
                     "plate_id": pid,
                     "plate_dir": pdir,
                     "plate_format": pfmt,
@@ -1410,8 +1446,8 @@ class Project:
                     "n_fovs": 0,
                     "max_row": "A",
                     "max_col": 1,
-                },
-            )
+                }
+                by_plate[pid] = entry
             if pdir and not entry["plate_dir"]:
                 entry["plate_dir"] = pdir
             if pfmt and not entry["plate_format"]:
@@ -1612,14 +1648,77 @@ class Project:
         scene_idx = int(row.get("scene_index", 0) or 0)
         ch_uris = _parse_channel_uris(row.get("channel_uris"))
         if ch_uris:
+            n_frames_meta = int(row.get("n_frames", 1) or 1)
+            resolved_items = [(str(ch_name), self.resolve_source_uri(uri)) for ch_name, uri in ch_uris.items()]
+            primary_path = resolved_items[0][1] if resolved_items else self.resolve_source_uri(str(row["source_uri"]))
+
+            # Fast direct tifffile path for single-frame 2D multi-file TIFFs (40 ms vs 2,100 ms bioio/OME scan)
+            if n_frames_meta <= 1 and resolved_items and all(
+                p.name.lower().endswith((".tif", ".tiff")) and p.is_file() for _, p in resolved_items
+            ):
+                try:
+                    import tifffile
+
+                    fast_channels: list[_io.ChannelData] = []
+                    fast_ok = True
+                    for idx, (ch_name, ch_path) in enumerate(resolved_items):
+                        with tifffile.TiffFile(str(ch_path)) as tf:
+                            if not tf.series or scene_idx >= len(tf.series):
+                                fast_ok = False
+                                break
+                            ser = tf.series[scene_idx]
+                            if len(ser.shape) != 2:
+                                fast_ok = False
+                                break
+                            arr = np.asarray(ser.asarray())
+                        # Fast strided contrast limits (<0.5 ms on 6M px image)
+                        samp = arr[::8, ::8].ravel() if (arr.shape[0] >= 128 and arr.shape[1] >= 128) else arr.ravel()
+                        if samp.size > 0:
+                            k0 = max(0, int(0.01 * (samp.size - 1)))
+                            k1 = max(0, int(0.995 * (samp.size - 1)))
+                            part = np.partition(samp, (k0, k1))
+                            lo_f, hi_f = float(part[k0]), float(part[k1])
+                            clim = (lo_f, hi_f) if hi_f > lo_f else (float(samp.min()), float(samp.max()) + 1.0)
+                        else:
+                            clim = None
+                        lut = _io._default_lut(ch_name, idx)
+                        fast_channels.append(
+                            _io.ChannelData(
+                                data=arr,
+                                name=ch_name,
+                                lut=lut,
+                                contrast_limits=clim,
+                            )
+                        )
+                    if fast_ok and fast_channels:
+                        return _io.LoadedImage(
+                            path=primary_path,
+                            axes="YX",
+                            channels=fast_channels,
+                            source="virtual_multichannel",
+                            keepalive=None,
+                            metadata={"channel_uris": ch_uris, "scene_name": row.get("scene_name")},
+                            pixel_microns=(
+                                float(row["pixel_microns"])
+                                if row.get("pixel_microns") is not None
+                                else self.pixel_microns
+                            ),
+                            time_interval_s=(
+                                float(row["time_interval_s"])
+                                if row.get("time_interval_s") is not None
+                                else self.time_interval_s
+                            ),
+                            scenes=(str(row.get("scene_name") or f"fov_{row.get('fov_id', 0)}"),),
+                            scene_index=0,
+                            backend="native",
+                        )
+                except Exception:
+                    pass
+
             channels: list[_io.ChannelData] = []
             keepalives: list[Any] = []
-            primary_path: Path | None = None
             sample_axes: Any = ("Y", "X")
-            for idx, (ch_name, uri) in enumerate(ch_uris.items()):
-                ch_path = self.resolve_source_uri(uri)
-                if primary_path is None:
-                    primary_path = ch_path
+            for idx, (ch_name, ch_path) in enumerate(resolved_items):
                 sub = _io.open_image(ch_path, scene=scene_idx)
                 if sub.keepalive is not None:
                     keepalives.append(sub.keepalive)
@@ -1640,7 +1739,7 @@ class Project:
             # LoadedImage.axes stores per-channel axes (without 'C'), matching io._make_loaded
             axes_clean = "".join(a for a in _axes_str(sample_axes) if a != "C") or "YX"
             return _io.LoadedImage(
-                path=primary_path or self.resolve_source_uri(str(row["source_uri"])),
+                path=primary_path,
                 axes=axes_clean,
                 channels=channels,
                 source="virtual_multichannel",
@@ -2277,6 +2376,27 @@ class Project:
     @property
     def labeled_fov_ids(self) -> tuple[int, ...]:
         """Sorted FOV IDs that currently have labels persisted in ``derived.zarr``."""
+        zpath = getattr(self.store, "path", None)
+        if zpath is not None and Path(zpath).is_dir():
+            found: list[int] = []
+            try:
+                with os.scandir(zpath) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not name.startswith("fov_") or not entry.is_dir():
+                            continue
+                        try:
+                            fid = int(name[4:])
+                        except ValueError:
+                            continue
+                        ep = entry.path
+                        if os.path.isdir(os.path.join(ep, "labels")) or os.path.isdir(
+                            os.path.join(ep, "label_layers")
+                        ):
+                            found.append(fid)
+                return tuple(sorted(found))
+            except OSError:
+                pass
         return tuple(fid for fid in self.store.fov_ids if self.has_labels(fid))
 
     # ------------------------------------------------------------------

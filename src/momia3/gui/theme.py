@@ -374,6 +374,8 @@ QCheckBox::indicator:checked { background-color: $accent; border-color: $accent;
 QToolButton { background: transparent; color: $text; border: none; padding: 2px 6px; border-radius: 5px; }
 QToolButton:hover { background-color: $alt; border-radius: 5px; }
 QToolButton:checked { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $text; }
+QToolButton#PlateMapButton[hasPlates="true"] { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $accent; font-weight: bold; padding: 3px 8px; }
+QToolButton#PlateMapButton[hasPlates="true"]:hover { background-color: $accent; color: #081018; }
 QToolButton::menu-indicator { image: none; }
 QToolButton#ROIToolButton, QToolButton#ProjectToolButton, QToolButton#PanelToolButton { background: $alt; border: none; border-radius: 6px; padding: 0; }
 QToolButton#ROIToolButton:hover, QToolButton#ProjectToolButton:hover, QToolButton#PanelToolButton:hover { background: $alt_hover; }

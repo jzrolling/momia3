@@ -277,3 +277,160 @@ def test_mainshell_plate_map_four_level_drilldown_and_empty_warning(
     finally:
         shell.close()
         qapp.processEvents()
+
+
+def test_lazy_plate_well_tree_search_and_prominent_entries(tmp_path: Path, qapp, monkeypatch):
+    """Verify O(N_plates) lazy tree expansion (plate -> well -> FOV), fast search filter,
+    prominent Plate Map buttons (topbar + sidebar), and auto-FOV load on Patch Heatmap click.
+    """
+    from qtpy.QtWidgets import QPushButton
+
+    from momia3.gui.shell import MainShell
+
+    raw_root = tmp_path / "raw_lazy"
+    raw_root.mkdir()
+    sample_tif = raw_root / "sample_bright.tif"
+    arr = np.full((224, 224), 12000, dtype=np.uint16)
+    arr[40:100, 40:100] = 4500
+    tifffile.imwrite(str(sample_tif), arr)
+
+    proj = Project.create(
+        tmp_path / "large_screen.momia3",
+        name="large_screen",
+        pixel_microns=0.065,
+        raw_roots={"RAW_ROOT": raw_root},
+    )
+    # Register 240 FOVs across 3 plates x 20 wells x 4 sites (> 200 lazy threshold) directly into fovs.parquet
+    rows = []
+    fid = 0
+    for p_idx in (1, 2, 7):
+        for w_idx in range(20):
+            w_row = chr(ord("A") + (w_idx // 5))
+            w_col = (w_idx % 5) + 1
+            wid = f"{w_row}{w_col:02d}"
+            for site in range(1, 5):
+                rows.append(
+                    {
+                        "fov_id": fid,
+                        "source_uri": "${RAW_ROOT}/sample_bright.tif",
+                        "scene_index": 0,
+                        "scene_name": f"plate{p_idx}_{wid}_P{site}",
+                        "pixel_microns": 0.065,
+                        "time_interval_s": None,
+                        "n_frames": 1,
+                        "height": 224,
+                        "width": 224,
+                        "batch_id": f"plate{p_idx}",
+                        "well": wid,
+                        "stage_x_um": None,
+                        "stage_y_um": None,
+                        "stage_z_um": None,
+                        "file_size": int(sample_tif.stat().st_size),
+                        "include": True,
+                        "plate_id": f"plate{p_idx}",
+                        "plate_dir": f"#{p_idx}",
+                        "plate_format": "96-well",
+                        "well_id": wid,
+                        "well_row": w_row,
+                        "well_col": w_col,
+                        "qc_status": "done",
+                        "cellsift_n_cells_kept": 12 if fid >= 2 else 0,
+                        "cellsift_mean_score": 0.25,
+                    }
+                )
+                fid += 1
+    pl.DataFrame(rows).write_parquet(proj.tables_dir / "fovs.parquet")
+
+    # Guard: labeled_fov_ids MUST NOT be called during open_project for large lazy projects!
+    monkeypatch.setattr(
+        Project,
+        "labeled_fov_ids",
+        property(lambda self: (_ for _ in ()).throw(AssertionError("labeled_fov_ids must not run on large tree open"))),
+    )
+    monkeypatch.setattr(
+        cs_scorer.CellSiftScorer,
+        "predict_rgba_batches",
+        lambda self, rgba, **kw: np.full(np.asarray(rgba).shape[0], 0.20, dtype=np.float32),
+    )
+
+    class _FakeLayer:
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self.name = name
+            self.data = data
+            self.visible = True
+
+    class _FakeViewer:
+        def __init__(self) -> None:
+            self.layers: list[_FakeLayer] = []
+            self.dims = type("_Dims", (), {"current_step": (0, 0)})()
+            self.mouse_drag_callbacks: list = []
+
+    class _FakeHV:
+        def __init__(self) -> None:
+            self.viewer = _FakeViewer()
+            self.layers: list[_FakeLayer] = []
+
+        def load_image(self, loaded, **_kw) -> bool:
+            self.layers = [_FakeLayer(ch.name, np.asarray(ch.data)) for ch in loaded.channels]
+            self.viewer.layers[:] = list(self.layers)
+            return False
+
+    shell = MainShell()
+    fake_hv = _FakeHV()
+    # Keep _viewer_panel._hyperview as None during open_project (matches headless launch before showEvent)
+    monkeypatch.setattr(shell._viewer_panel, "ensure_hyperview", lambda: fake_hv)
+    try:
+        sb = shell._dataset_panel.project
+        sb.open_project(proj.root)
+        qapp.processEvents()
+
+        # 1. Prominent Plate Map buttons in BOTH top toolbar and left sidebar with plate count
+        top_pm = shell.findChild(QToolButton, "PlateMapButton")
+        side_pm = sb.findChild(QPushButton, "ProjectPlateMapButton")
+        assert top_pm is not None and "3 plates" in top_pm.text()
+        assert top_pm.property("hasPlates") is True
+        assert side_pm is not None and "3 plates" in side_pm.text()
+        assert shell._inspector.analyze_patch_heatmap_btn.text() == "Open Patch Heatmap"
+        assert shell._inspector.results_panel.patch_heatmap_button.text() == "Open Patch Heatmap"
+
+        # 2. Lazy tree renders ONLY 3 plate items upfront (NOT 240 FOVs!)
+        fovs_root = sb.tree.topLevelItem(0)
+        assert fovs_root is not None
+        assert "240" in fovs_root.text(0)
+        assert fovs_root.childCount() == 3
+        plate_texts = [fovs_root.child(i).text(0) for i in range(3)]
+        assert plate_texts[0].startswith("plate1 ")
+        assert plate_texts[2].startswith("plate7 ")
+
+        # 3. Expand plate7 -> lazily creates 20 well nodes; expand B03 -> lazily creates 4 FOV leaves with [seg]
+        p7 = fovs_root.child(2)
+        p7.setExpanded(True)
+        qapp.processEvents()
+        assert p7.childCount() == 20
+        b03 = next(p7.child(i) for i in range(p7.childCount()) if p7.child(i).text(0).startswith("B03 "))
+        b03.setExpanded(True)
+        qapp.processEvents()
+        assert b03.childCount() == 4
+        assert "[seg]" in b03.child(0).text(0)
+
+        # 4. Search box filters instantaneously across all 240 FOVs and restores tree on clear
+        sb.search_input.setText("plate7_B03")
+        sb._apply_project_search()
+        m_root = sb.tree.topLevelItem(0)
+        assert m_root is not None and m_root.childCount() == 4
+        sb.search_input.setText("")
+        sb._apply_project_search()
+        assert sb.tree.topLevelItem(0).childCount() == 3
+
+        # 5. Clicking Open Patch Heatmap before loading any FOV auto-loads first valid FOV (fid=2, kept>0)!
+        assert shell._pending_initial_project_fov == 2
+        shell._viewer_panel._hyperview = fake_hv
+        monkeypatch.setattr(shell, "_ensure_hyperview", lambda: None)
+        dlg = shell.open_cellsift_patch_inspector()
+        qapp.processEvents()
+        assert shell._active_fov_id == 2
+        assert dlg is not None
+        assert dlg.isVisible()
+    finally:
+        shell.close()
+        qapp.processEvents()

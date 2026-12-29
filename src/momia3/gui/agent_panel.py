@@ -36,7 +36,6 @@ from qtpy.QtWidgets import (
 )
 
 from momia3.agent.formatting import format_tool_call_summary, render_markdown_html
-from momia3.agent.harness import AgentEvent, AgentSession, CancelToken
 from momia3.agent.providers import (
     AgentProfile,
     LLMBackend,
@@ -112,6 +111,8 @@ class _AgentTurnWorker(QThread):
             ):
                 self.event_emitted.emit(ev)
         except Exception as exc:
+            from momia3.agent.harness import AgentEvent
+
             self.event_emitted.emit(AgentEvent(kind="error", text=str(exc)))
         finally:
             self.finished_turn.emit()
@@ -329,9 +330,9 @@ class AgentCopilotPanel(QFrame):
         self.setObjectName("AgentCopilotPanel")
         self._backend_factory = backend_factory or build_backend
         self._controller: Any = None
-        self._session: AgentSession | None = None
+        self._session: Any = None
         self._worker: _AgentTurnWorker | None = None
-        self._cancel_token = CancelToken()
+        self._cancel_token: Any = None
         self._profiles = load_agent_profiles()
         self._active_profile_idx = 0
         self._focus_node_id: str | None = None
@@ -524,10 +525,12 @@ class AgentCopilotPanel(QFrame):
     def active_profile(self) -> AgentProfile:
         return self._profiles[self._active_profile_idx]
 
-    def _ensure_session(self) -> AgentSession:
+    def _ensure_session(self) -> Any:
         if self._controller is None:
             raise RuntimeError("No controller bound to AgentCopilotPanel.")
         if self._session is None:
+            from momia3.agent.harness import AgentSession
+
             prof = self.active_profile()
             backend = self._backend_factory(prof)
             self._session = AgentSession(self._controller, backend, prof)
@@ -579,7 +582,8 @@ class AgentCopilotPanel(QFrame):
 
     def _on_send_clicked(self) -> None:
         if self._worker is not None and self._worker.isRunning():
-            self._cancel_token.cancel()
+            if self._cancel_token is not None:
+                self._cancel_token.cancel()
             self.status_label.setText("Stopping…")
             return
         text = self.prompt_input.text().strip()
@@ -604,6 +608,10 @@ class AgentCopilotPanel(QFrame):
         self._append_user_message(prefix + text)
         self._streaming_line_open = False
         self._stream_buffer = ""
+        if self._cancel_token is None:
+            from momia3.agent.harness import CancelToken
+
+            self._cancel_token = CancelToken()
         self._cancel_token.reset()
         self.send_btn.setText("Stop")
         self.perceive_btn.setEnabled(False)
@@ -753,7 +761,8 @@ class AgentCopilotPanel(QFrame):
             self._worker = None
 
     def dispose(self) -> None:
-        self._cancel_token.cancel()
+        if self._cancel_token is not None:
+            self._cancel_token.cancel()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(2000)
             self._worker = None

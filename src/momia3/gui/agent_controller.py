@@ -12,22 +12,19 @@ import threading
 import time
 import uuid
 from collections import deque
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import numpy as np
 from qtpy.QtCore import QObject, Qt, QThread, Signal, Slot
 from qtpy.QtWidgets import QMessageBox
 
-from momia3.agent.controller import ActionRecord, AsyncJobHandle, ExecutionScope
-from momia3.pipeline.dag import (
-    DagExecutionResult,
-    DagOpDescriptor,
-    DagWorkflow,
-    build_dag_catalog,
-    execute_dag,
-    export_workflow_json,
-    validate_dag,
-)
+if TYPE_CHECKING:  # pragma: no cover
+    from momia3.agent.controller import ActionRecord, AsyncJobHandle, ExecutionScope
+    from momia3.pipeline.dag import (
+        DagExecutionResult,
+        DagOpDescriptor,
+        DagWorkflow,
+    )
 
 __all__ = ["GuiActionController"]
 
@@ -93,7 +90,11 @@ class GuiActionController:
     def get_catalog(self) -> dict[str, DagOpDescriptor]:
         def _do() -> dict[str, DagOpDescriptor]:
             dag = self._ensure_dag_panel()
-            return dict(dag.catalog) if dag is not None else build_dag_catalog()
+            if dag is not None:
+                return dict(dag.catalog)
+            from momia3.pipeline.dag import build_dag_catalog
+
+            return build_dag_catalog()
 
         return self._on_main(_do)
 
@@ -203,7 +204,11 @@ class GuiActionController:
     def get_workflow(self) -> DagWorkflow:
         def _do() -> DagWorkflow:
             dag = self._ensure_dag_panel()
-            return dag.workflow.copy() if dag is not None else DagWorkflow()
+            if dag is not None:
+                return dag.workflow.copy()
+            from momia3.pipeline.dag import DagWorkflow
+
+            return DagWorkflow()
 
         return self._on_main(_do)
 
@@ -215,6 +220,8 @@ class GuiActionController:
         edited_nodes: Sequence[str] = (),
         upstream_fix_nodes: Sequence[str] = (),
     ) -> ActionRecord:
+        from momia3.agent.controller import ActionRecord
+
         rec = ActionRecord(
             action_id=uuid.uuid4().hex[:8],
             description=description,
@@ -335,6 +342,8 @@ class GuiActionController:
     def compile_pipeline(self, name: str, *, overwrite: bool = False) -> dict[str, Any]:
         wf = self.get_workflow()
         catalog = self.get_catalog()
+        from momia3.pipeline.dag import export_workflow_json, validate_dag
+
         errors = validate_dag(wf, catalog)
         if errors:
             raise ValueError("Cannot compile invalid workflow: " + "; ".join(errors))
@@ -376,6 +385,8 @@ class GuiActionController:
         description: str,
         fn: Callable[[], Any],
     ) -> AsyncJobHandle:
+        from momia3.agent.controller import AsyncJobHandle
+
         jid = uuid.uuid4().hex[:10]
         handle = AsyncJobHandle(job_id=jid, scope=scope, description=description, status="running")
         self._jobs[jid] = handle
