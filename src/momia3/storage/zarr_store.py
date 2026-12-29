@@ -17,6 +17,7 @@ stack.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +217,19 @@ class ExperimentStore:
     def fov_ids(self) -> tuple[int, ...]:
         """Sorted ids of all ``fov_{id}`` groups present in the store."""
         ids: list[int] = []
+        if self.path is not None and self.path.is_dir():
+            try:
+                with os.scandir(self.path) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("fov_") and entry.is_dir():
+                            try:
+                                ids.append(int(name[len("fov_") :]))
+                            except ValueError:
+                                logger.debug("ignoring non-fov member %r", name)
+                return tuple(sorted(ids))
+            except OSError:
+                ids.clear()
         for name in self._root.keys():
             if name.startswith("fov_"):
                 try:
@@ -312,6 +326,22 @@ class ExperimentStore:
 
     def list_labels_layers(self, fov_id: int) -> list[str]:
         """Return available label layer names for ``fov_id`` (``'default'`` + named layers)."""
+        if self.path is not None and self.path.is_dir():
+            fov_dir = self.path / f"fov_{int(fov_id)}"
+            if not fov_dir.is_dir():
+                return []
+            layers: list[str] = []
+            if (fov_dir / "labels").is_dir():
+                layers.append("default")
+            ll_dir = fov_dir / "label_layers"
+            if ll_dir.is_dir():
+                try:
+                    with os.scandir(ll_dir) as it:
+                        named = sorted(e.name for e in it if e.is_dir() and not e.name.startswith("."))
+                    layers.extend(named)
+                except OSError:
+                    pass
+            return layers
         try:
             group = self._fov_group(fov_id)
         except KeyError:

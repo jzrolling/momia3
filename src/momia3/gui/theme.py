@@ -311,7 +311,7 @@ def initialize_application(app: QApplication | None = None, tokens: Tokens | Non
 _QSS = Template(
     """
 * { font-size: ${base_size}px; font-family: "${family}"; }
-QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog, QDialog#ThemeSettingsDialog { background-color: $bg; color: $text; }
+QWidget#ShellRoot, QWidget#ROIManagerWindow, QWidget#PluginManagerDialog, QWidget#HyperViewPanel, QWidget#MagicWandPanel, QWidget#PipelineComposer, QWidget#ResultsPanel, QWidget#WorkflowDagPanel, QWidget#NodeParamInspector, QWidget#WorkflowDagDock, QDialog#PipelineBuilderDialog, QDialog#WorkflowJsonDialog, QDialog#WorkflowDagPopout, QDialog#OperatorBrowserDialog, QDialog#ThemeSettingsDialog, QDialog#CellSiftPatchInspector, QDialog#PlateViewerDialog { background-color: $bg; color: $text; }
 QPlainTextEdit#WorkflowJsonEditor { background-color: $input_bg; color: $text; border: 1px solid $border; border-radius: ${radius}px; font-family: "Menlo", "Monaco", monospace; padding: ${input_h}px; }
 QDialog { background-color: $bg; color: $text; }
 QFrame#AppToolBar { background-color: $surface; border: $panel_border; border-radius: ${panel_radius}px; }
@@ -374,6 +374,8 @@ QCheckBox::indicator:checked { background-color: $accent; border-color: $accent;
 QToolButton { background: transparent; color: $text; border: none; padding: 2px 6px; border-radius: 5px; }
 QToolButton:hover { background-color: $alt; border-radius: 5px; }
 QToolButton:checked { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $text; }
+QToolButton#PlateMapButton[hasPlates="true"] { background-color: ${accent_soft}; border: 1px solid ${accent_border}; color: $accent; font-weight: bold; padding: 3px 8px; }
+QToolButton#PlateMapButton[hasPlates="true"]:hover { background-color: $accent; color: #081018; }
 QToolButton::menu-indicator { image: none; }
 QToolButton#ROIToolButton, QToolButton#ProjectToolButton, QToolButton#PanelToolButton { background: $alt; border: none; border-radius: 6px; padding: 0; }
 QToolButton#ROIToolButton:hover, QToolButton#ProjectToolButton:hover, QToolButton#PanelToolButton:hover { background: $alt_hover; }

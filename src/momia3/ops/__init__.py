@@ -15,6 +15,7 @@ the canonical pipeline chain.
 
 from momia3.ops import (
     basic_correction,
+    cellsift,
     characterize,
     features,
     geometry,
@@ -28,6 +29,7 @@ from momia3.ops import (
     track,
 )
 from momia3.ops.basic_correction import *
+from momia3.ops.cellsift import *
 from momia3.ops.characterize import *
 from momia3.ops.features import *
 from momia3.ops.geometry import *
@@ -43,7 +45,7 @@ from momia3.ops.track import *
 __all__ = sorted(
     {
         name
-        for module in (preprocess, segment, measure, outline, midline, characterize, features, geometry, localization, track, polygon)
+        for module in (preprocess, segment, cellsift, measure, outline, midline, characterize, features, geometry, localization, track, polygon)
         for name in module.__all__
     }
 )

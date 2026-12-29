@@ -359,7 +359,26 @@ def project_run_cmd(
     project_dir: Path = typer.Argument(..., help="Path to .momia3 project directory.", exists=True),
     pipeline: Path = typer.Argument(..., help="Pipeline JSON file.", exists=True),
     workers: int = typer.Option(1, "--workers", "-n", min=1, help="Worker processes."),
+    cpu_workers: int = typer.Option(
+        8,
+        "--cpu-workers",
+        min=1,
+        help="CPU worker processes for decoupled CellSift-first segmentation & measurement.",
+    ),
+    no_cellsift_first: bool = typer.Option(
+        False,
+        "--no-cellsift-first",
+        help="Disable CellSift-first gating, early-exit, and GPU/CPU decoupling.",
+    ),
+    cellsift_channels: str | None = typer.Option(
+        None,
+        "--cellsift-channels",
+        help="Explicit CellSift channel mapping (e.g. 'bright=Phase,nilered=AF594,dapi=None' or JSON).",
+    ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the content cache."),
+    resume: bool = typer.Option(False, "--resume", help="Skip already-completed FOVs when resuming a DAG batch."),
+    chunk_size: int = typer.Option(32, "--chunk-size", min=1, help="FOVs per streaming table/metadata flush."),
+    prefetch: int = typer.Option(4, "--prefetch", min=1, help="Async I/O threads for TIF prefetching."),
 ) -> None:
     """Execute a pipeline JSON directly against a momia3 Project."""
     try:
@@ -367,7 +386,13 @@ def project_run_cmd(
             pipeline,
             project=project_dir,
             n_workers=workers,
+            cpu_workers=cpu_workers,
+            cellsift_first=not no_cellsift_first,
+            cellsift_channel_map=cellsift_channels,
             use_cache=not no_cache,
+            resume=resume,
+            chunk_size=chunk_size,
+            prefetch_workers=prefetch,
         )
     except _engine.PipelineError as exc:
         typer.secho("project pipeline failed:", fg=typer.colors.RED, err=True)

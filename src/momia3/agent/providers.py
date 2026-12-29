@@ -18,9 +18,10 @@ import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Literal, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Mapping, Protocol, Sequence
 
-from momia3.agent.snapshots import VisionAttachment, VisionPackMode
+if TYPE_CHECKING:  # pragma: no cover
+    from momia3.agent.snapshots import VisionAttachment, VisionPackMode
 
 __all__ = [
     "AgentProfile",
@@ -294,8 +295,9 @@ def _normalize_openai_messages(messages: Sequence[Mapping[str, Any]]) -> list[di
                 elif content:
                     parts.append({"type": "text", "text": str(content)})
                 for att in atts:
-                    url = att.to_data_url() if isinstance(att, VisionAttachment) else att.get("url", "")
-                    cap = att.caption if isinstance(att, VisionAttachment) else att.get("caption", "")
+                    is_att = hasattr(att, "to_data_url")
+                    url = att.to_data_url() if is_att else att.get("url", "")
+                    cap = getattr(att, "caption", "") if is_att else att.get("caption", "")
                     if url:
                         parts.append(
                             {
@@ -312,8 +314,9 @@ def _normalize_openai_messages(messages: Sequence[Mapping[str, Any]]) -> list[di
                     {"type": "text", "text": f"Visual output from {msg.get('name', 'tool')}:"}
                 ]
                 for att in atts:
-                    url = att.to_data_url() if isinstance(att, VisionAttachment) else att.get("url", "")
-                    cap = att.caption if isinstance(att, VisionAttachment) else att.get("caption", "")
+                    is_att = hasattr(att, "to_data_url")
+                    url = att.to_data_url() if is_att else att.get("url", "")
+                    cap = getattr(att, "caption", "") if is_att else att.get("caption", "")
                     if url:
                         img_parts.append({"type": "image_url", "image_url": {"url": url}, "caption": cap})
                 out.append({"role": "user", "content": img_parts})
@@ -469,7 +472,7 @@ def _normalize_gemini_payload(
                 }
             ]
             for att in atts:
-                if isinstance(att, VisionAttachment):
+                if hasattr(att, "data_b64") and hasattr(att, "mime"):
                     parts.append({"inlineData": {"mimeType": att.mime, "data": att.data_b64}})
             contents.append({"role": "user", "parts": parts})
             continue

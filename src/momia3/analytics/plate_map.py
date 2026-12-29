@@ -46,13 +46,33 @@ __all__ = [
     "melt_plate_matrix",
     "normalize_well_id",
     "parse_filename_metadata",
+    "parse_zeiss_ht_well",
 ]
 
 _WELL_ALPHA_RE = re.compile(r"^(?:well[-_\s]*|w)?([A-Pa-p])[-_\s]*0*(\d{1,2})$", re.IGNORECASE)
 _OPERA_RC_RE = re.compile(r"^[Rr]0*(\d{1,2})[Cc]0*(\d{1,2})$")
+_ZEISS_LOCAL_WELL_RE = re.compile(r"^([A-Da-d])0*([1-8])$")
+_ZEISS_BLOCK_OFFSETS: dict[str, int] = {
+    "row1-4": 0,
+    "rowa-d": 0,
+    "1-4": 0,
+    "a-d": 0,
+    "row5-8": 4,
+    "5-8": 4,
+    "row9-12": 8,
+    "9-12": 8,
+}
+_PLATE_DIR_RE = re.compile(r"(?:^|/)(#\d+)(?:/|$)")
 
 # Built-in named-group regex presets covering common HT microscopy naming styles
 FILENAME_PRESETS: dict[str, str] = {
+    "zeiss_ht_block_well": (
+        r"(?:(?P<plate>[Pp]late\d+)_)?"
+        r"(?P<scan_block>row(?:1-4|5-8|9-12|[Aa]-[Dd]))"
+        r"[^/\\]*?_S(?P<site_id>\d+)"
+        r"\(P(?P<fov_in_well>\d+)-(?P<local_well>[A-Da-d][1-8])\)"
+        r"(?:_C(?P<channel_index>\d+)\((?P<channel>[^)]+)\))?"
+    ),
     "momia_well_pos": (
         r"(?:Well[-_]?(?P<well>[A-Pa-p]\d{1,2}))"
         r"(?:.*?(?:Pos|Site|FOV|s|p)[-_]?(?P<pos>\d+))?"
@@ -137,6 +157,40 @@ def normalize_well_id(
     return None
 
 
+def parse_zeiss_ht_well(scan_block: str, local_well: str) -> tuple[str, str, int]:
+    """Map a Zeiss HT transposed 4x8 sub-scan ``(scan_block, local_well)`` to 96-well ``(well_id, row, col)``.
+
+    Zeiss HT acquisitions split a 96-well plate (rows ``A..H``, cols ``1..12``) into
+    three transposed sub-scans covering 4 columns × 8 rows each:
+
+    - ``row1-4`` / ``rowA-D`` -> column offset ``0``  (physical cols ``1..4``)
+    - ``row5-8``              -> column offset ``+4`` (physical cols ``5..8``)
+    - ``row9-12``             -> column offset ``+8`` (physical cols ``9..12``)
+
+    Inside each sub-scan, ``local_well`` has local letter ``A..D`` (1..4 along the
+    4-column block) and local digit ``1..8`` (mapping to physical rows ``A..H``).
+    For example, ``("row5-8", "B3")`` maps to ``("C06", "C", 6)``.
+    """
+    blk_key = str(scan_block).strip().lower()
+    if blk_key not in _ZEISS_BLOCK_OFFSETS:
+        raise ValueError(
+            f"Unsupported Zeiss HT scan_block {scan_block!r}; "
+            "expected one of 'row1-4', 'rowA-D', 'row5-8', 'row9-12'"
+        )
+    m = _ZEISS_LOCAL_WELL_RE.match(str(local_well).strip())
+    if not m:
+        raise ValueError(
+            f"Invalid Zeiss HT local_well {local_well!r}; expected [A-D][1-8] (e.g. 'B3')"
+        )
+    col_offset = _ZEISS_BLOCK_OFFSETS[blk_key]
+    local_letter_idx = ord(m.group(1).upper()) - ord("A") + 1  # 1..4
+    local_num = int(m.group(2))  # 1..8 -> physical rows A..H
+    well_row = chr(ord("A") + local_num - 1)
+    well_col = local_letter_idx + col_offset
+    well_id = f"{well_row}{well_col:02d}"
+    return well_id, well_row, well_col
+
+
 def compile_token_template(template: str) -> re.Pattern[str]:
     """Compile a user-friendly ``{token}`` pattern into a named-group regex.
 
@@ -174,7 +228,13 @@ class FilenameRule(BaseModel):
         description="Extraction mode: 'auto' tries built-in presets; 'preset' uses preset_name; "
         "'template' uses '{batch}_{well}_Pos{pos}' tokens; 'regex' uses raw named-group regex",
     )
-    preset_name: Literal["momia_well_pos", "opera_harmony", "plate_well_site", "generic_well"] = Field(
+    preset_name: Literal[
+        "zeiss_ht_block_well",
+        "momia_well_pos",
+        "opera_harmony",
+        "plate_well_site",
+        "generic_well",
+    ] = Field(
         "momia_well_pos", description="Built-in preset used when mode='preset'"
     )
     template: str = Field(
@@ -225,6 +285,7 @@ def parse_filename_metadata(
         patterns = [re.compile(FILENAME_PRESETS[rule.preset_name])]
     else:  # auto cascade
         patterns = [
+            re.compile(FILENAME_PRESETS["zeiss_ht_block_well"]),
             re.compile(FILENAME_PRESETS["opera_harmony"]),
             re.compile(FILENAME_PRESETS["momia_well_pos"]),
             re.compile(FILENAME_PRESETS["plate_well_site"]),
@@ -234,7 +295,8 @@ def parse_filename_metadata(
     records: list[dict[str, Any]] = []
     for raw_p in paths:
         p_str = str(raw_p)
-        target = p_str.replace("\\", "/") if rule.use_relative_path else Path(p_str).name
+        norm_rel = p_str.replace("\\", "/")
+        target = norm_rel if rule.use_relative_path else Path(p_str).name
         if rule.strip_extension:
             target = _strip_microscopy_ext(target)
 
@@ -249,19 +311,44 @@ def parse_filename_metadata(
         if rule.field_renames:
             extracted = {rule.field_renames.get(k, k): v for k, v in extracted.items()}
 
-        # Canonicalize well from 'well' or ('row', 'col')
+        # Zeiss HT transposed sub-scan resolution (preserves scan_block & local_well)
         well_norm: str | None = None
-        if "well" in extracted:
+        if "scan_block" in extracted and "local_well" in extracted:
+            local_well_clean = str(extracted["local_well"]).strip().upper()
+            extracted["local_well"] = local_well_clean
+            well_id, well_row, well_col = parse_zeiss_ht_well(
+                extracted["scan_block"], local_well_clean
+            )
+            well_norm = well_id
+            extracted["well"] = well_id
+            extracted["well_id"] = well_id
+            extracted["well_row"] = well_row
+            extracted["well_col"] = well_col
+            extracted["plate_format"] = "96-well"
+            m_pdir = _PLATE_DIR_RE.search(norm_rel)
+            if m_pdir and "plate_dir" not in extracted:
+                extracted["plate_dir"] = m_pdir.group(1)
+            if "plate" in extracted:
+                extracted["filename_plate"] = str(extracted["plate"])
+            if "plate_id" not in extracted:
+                if "plate_dir" in extracted and re.fullmatch(r"#\d+", str(extracted["plate_dir"])):
+                    # Physical plate directory '#N' is authoritative over occasional filename typos
+                    # (e.g. '#5' containing sub-scans misnamed 'plate4').
+                    extracted["plate_id"] = f"plate{str(extracted['plate_dir']).lstrip('#')}"
+                elif "plate" in extracted:
+                    extracted["plate_id"] = str(extracted["plate"])
+        elif "well" in extracted:
             well_norm = normalize_well_id(extracted["well"])
         elif "row" in extracted and "col" in extracted:
             well_norm = normalize_well_id(extracted["row"], col=extracted["col"])
 
         if well_norm is not None:
             extracted["well"] = well_norm
+            extracted.setdefault("well_id", well_norm)
             extracted["well_row"] = well_norm[0]
             extracted["well_col"] = int(well_norm[1:])
 
-        for int_key in ("pos", "site", "fov", "time", "plane"):
+        for int_key in ("pos", "site", "site_id", "fov", "fov_in_well", "channel_index", "time", "plane"):
             if int_key in extracted and str(extracted[int_key]).isdigit():
                 extracted[int_key] = int(extracted[int_key])
 

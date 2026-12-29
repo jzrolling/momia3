@@ -383,6 +383,7 @@ def to_json() -> dict[str, Any]:
 def _register_builtins() -> None:
     """Import the built-in op modules so their ``@register`` hooks run."""
     from momia3.pipeline import (  # noqa: F401
+        cellsift_steps,
         features,
         geometry_steps,
         io_nd2,

@@ -121,6 +121,7 @@ class NodeParamInspector(QWidget):
 
     params_changed = Signal(str, dict)
     bypass_toggled = Signal(str, bool)
+    patch_heatmap_requested = Signal()
 
     def __init__(self, tokens: Tokens | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -162,6 +163,16 @@ class NodeParamInspector(QWidget):
         self.op_label.setProperty("role", "dim")
         self.op_label.setWordWrap(True)
         hc.addWidget(self.op_label)
+
+        self.patch_heatmap_btn = QPushButton("Open Patch Heatmap")
+        self.patch_heatmap_btn.setObjectName("NodeOpenPatchHeatmapButton")
+        self.patch_heatmap_btn.setProperty("variant", "primary")
+        self.patch_heatmap_btn.setToolTip(
+            "Inspect full-frame CellSift 224×224 patch scores & 4-channel crops (auto-scores if needed)"
+        )
+        self.patch_heatmap_btn.setVisible(False)
+        self.patch_heatmap_btn.clicked.connect(self.patch_heatmap_requested.emit)
+        hc.addWidget(self.patch_heatmap_btn)
         root.addWidget(self.header_card)
 
         # Dedicated parameter scroll area
@@ -211,6 +222,7 @@ class NodeParamInspector(QWidget):
             self.icon_label.clear()
             self.op_label.setText("Left-click or right-click any node in the DAG graph to inspect it on napari and tune its parameters.")
             self.bypass_btn.setVisible(False)
+            self.patch_heatmap_btn.setVisible(False)
             self.ports_label.setText("")
             return
 
@@ -219,6 +231,7 @@ class NodeParamInspector(QWidget):
         self.title_label.setText(node.title)
         self.op_label.setText(f"{node.op} · {desc.description}")
         self.bypass_btn.setVisible(bool(desc.inputs))
+        self.patch_heatmap_btn.setVisible(node.op == "segment.cellsift_filter")
         self._updating = True
         try:
             self.bypass_btn.setChecked(bool(node.bypass))

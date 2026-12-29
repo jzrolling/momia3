@@ -16,9 +16,11 @@ Supports two seamless modes in one panel:
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 from typing import Any
 
+import polars as pl
 from qtpy.QtCore import QObject, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
 from qtpy.QtWidgets import (
     QCheckBox,
@@ -29,6 +31,7 @@ from qtpy.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -51,6 +54,26 @@ PATH_ROLE = Qt.UserRole
 IMAGE_ROLE = Qt.UserRole + 1
 PENDING_ROLE = Qt.UserRole + 2
 FOV_ID_ROLE = Qt.UserRole + 3
+NODE_KIND_ROLE = Qt.UserRole + 4
+NODE_KEY_ROLE = Qt.UserRole + 5
+
+_LAZY_PLATE_TREE_THRESHOLD = 200
+_LAZY_FLAT_CHUNK_THRESHOLD = 500
+_LAZY_FLAT_CHUNK_SIZE = 200
+_SEARCH_MAX_RESULTS = 200
+
+
+def _natural_sort_key(text: str) -> tuple[int, str]:
+    m = re.search(r"(\d+)$", str(text))
+    return (int(m.group(1)), str(text)) if m else (10**9, str(text))
+
+
+def _well_sort_key(well_id: str) -> tuple[str, int, str]:
+    s = str(well_id or "").strip().upper()
+    m = re.match(r"^([A-P]+)(\d+)$", s)
+    if m:
+        return (m.group(1), int(m.group(2)), s)
+    return ("ZZ", 10**9, s)
 
 
 class _ProjectTree(QTreeWidget):
@@ -255,6 +278,7 @@ class ProjectSidebar(QWidget):
     project_changed = Signal(object)  # Project | None
     calibration_updated = Signal(object)  # Project
     save_labels_requested = Signal()
+    plate_map_requested = Signal()
 
     def __init__(
         self,
@@ -271,6 +295,17 @@ class ProjectSidebar(QWidget):
         self.active_fov_id: int | None = None
         self.loose_files: list[Path] = []
         self._basic_workers: set[_BasicFitWorker] = set()
+        self._cached_fov_df: pl.DataFrame | None = None
+        self._cached_plates: list[dict[str, Any]] = []
+        self._cached_labeled_ids: set[int] | None = None
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._apply_project_search)
+        self._icon_folder = line_icon("folder", "#9e9e9e")
+        self._icon_plate = line_icon("layers", "#22d3ee")
+        self._icon_img_seg = line_icon("image", "#22d3ee")
+        self._icon_img_raw = line_icon("image", "#b8b8b8")
         self.setAcceptDrops(True)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
@@ -311,7 +346,11 @@ class ProjectSidebar(QWidget):
         root.addWidget(self.path_label)
 
         self._project_controls_row = QWidget()
-        controls_layout = QHBoxLayout(self._project_controls_row)
+        controls_outer = QVBoxLayout(self._project_controls_row)
+        controls_outer.setContentsMargins(0, 0, 0, 0)
+        controls_outer.setSpacing(self.tokens.space(0.45))
+
+        controls_layout = QHBoxLayout()
         controls_layout.setContentsMargins(0, 0, 0, 0)
         controls_layout.setSpacing(self.tokens.space(0.5))
 
@@ -332,6 +371,26 @@ class ProjectSidebar(QWidget):
         self.fit_basic_button.setVisible(False)
         self.fit_basic_button.clicked.connect(self._on_fit_basic_clicked)
         controls_layout.addWidget(self.fit_basic_button)
+        controls_outer.addLayout(controls_layout)
+
+        self.plate_map_button = QPushButton("Plate Map")
+        self.plate_map_button.setObjectName("ProjectPlateMapButton")
+        self.plate_map_button.setIcon(line_icon("layers", "#081018", 14))
+        self.plate_map_button.setIconSize(QSize(14, 14))
+        self.plate_map_button.setProperty("variant", "primary")
+        self.plate_map_button.setToolTip("Open interactive 96/384-well Plate Map navigator")
+        self.plate_map_button.setVisible(False)
+        self.plate_map_button.clicked.connect(self.plate_map_requested.emit)
+        controls_outer.addWidget(self.plate_map_button)
+
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("ProjectSearchInput")
+        self.search_input.setPlaceholderText("Filter plate / well / FOV (e.g. B03, plate7)…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setVisible(False)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.returnPressed.connect(self._apply_project_search)
+        controls_outer.addWidget(self.search_input)
 
         self._project_controls_row.setVisible(False)
         root.addWidget(self._project_controls_row)
@@ -369,6 +428,9 @@ class ProjectSidebar(QWidget):
         self.project_path = candidate
         self.loose_files = []
         self.active_fov_id = None
+        self._cached_fov_df = None
+        self._cached_plates = []
+        self._cached_labeled_ids = None
         if Project.is_project(candidate):
             self.active_project = Project.open(candidate)
             has_cals = any(self.active_project.list_calibrations().values())
@@ -377,6 +439,11 @@ class ProjectSidebar(QWidget):
             self.calibrated_checkbox.setVisible(True)
             self.calibrated_checkbox.blockSignals(False)
             self.fit_basic_button.setVisible(True)
+            self.plate_map_button.setVisible(True)
+            self.search_input.blockSignals(True)
+            self.search_input.clear()
+            self.search_input.setVisible(True)
+            self.search_input.blockSignals(False)
             self._project_controls_row.setVisible(True)
             self.init_project_button.setVisible(False)
             self.save_labels_button.setVisible(True)
@@ -387,11 +454,16 @@ class ProjectSidebar(QWidget):
             self.calibrated_checkbox.setVisible(False)
             self.calibrated_checkbox.blockSignals(False)
             self.fit_basic_button.setVisible(False)
+            self.plate_map_button.setVisible(False)
+            self.search_input.blockSignals(True)
+            self.search_input.clear()
+            self.search_input.setVisible(False)
+            self.search_input.blockSignals(False)
             self._project_controls_row.setVisible(False)
             self.init_project_button.setVisible(True)
             self.save_labels_button.setVisible(False)
+        self.refresh(_reopen=False)
         self.project_changed.emit(self.active_project)
-        self.refresh()
 
     def init_project_from_folder(
         self,
@@ -447,89 +519,126 @@ class ProjectSidebar(QWidget):
                 self.loose_files.append(path)
         self.refresh()
 
-    def refresh(self) -> None:
-        if self.active_project is not None and self.project_path is not None:
+    def refresh(self, *, _reopen: bool = True) -> None:
+        if _reopen and self.active_project is not None and self.project_path is not None:
             if Project.is_project(self.project_path):
                 self.active_project = Project.open(self.project_path)
-        self._refresh_label()
-        self.tree.clear()
+        self._cached_fov_df = None
+        self._cached_plates = []
+        self._cached_labeled_ids = None
         if self.active_project is not None:
-            self._populate_project_tree(self.active_project)
-        else:
-            if self.loose_files:
-                loose = QTreeWidgetItem(["Loose images"])
-                loose.setFlags(loose.flags() & ~Qt.ItemIsSelectable)
-                for path in self.loose_files:
-                    loose.addChild(self._image_item(path))
-                self.tree.addTopLevelItem(loose)
-                loose.setExpanded(True)
-            if self.project_path is not None:
-                self._populate(self.tree.invisibleRootItem(), self.project_path)
-            if not self.tree.topLevelItemCount():
-                placeholder = QTreeWidgetItem(["Open a folder or add images"])
-                placeholder.setFlags(placeholder.flags() & ~Qt.ItemIsSelectable)
-                self.tree.addTopLevelItem(placeholder)
+            self._cached_fov_df = self.active_project.fovs
+            self._cached_plates = self.active_project.list_plates()
+            self._update_plate_button_label()
+        self._refresh_label()
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            if self.active_project is not None:
+                query = self.search_input.text().strip()
+                if query:
+                    self._populate_filtered_project_tree(self.active_project, query)
+                else:
+                    self._populate_project_tree(self.active_project)
+            else:
+                if self.loose_files:
+                    loose = QTreeWidgetItem(["Loose images"])
+                    loose.setFlags(loose.flags() & ~Qt.ItemIsSelectable)
+                    for path in self.loose_files:
+                        loose.addChild(self._image_item(path))
+                    self.tree.addTopLevelItem(loose)
+                    loose.setExpanded(True)
+                if self.project_path is not None:
+                    self._populate(self.tree.invisibleRootItem(), self.project_path)
+                if not self.tree.topLevelItemCount():
+                    placeholder = QTreeWidgetItem(["Open a folder or add images"])
+                    placeholder.setFlags(placeholder.flags() & ~Qt.ItemIsSelectable)
+                    self.tree.addTopLevelItem(placeholder)
+        finally:
+            self.tree.setUpdatesEnabled(True)
         self.tree.scrollToTop()
         QTimer.singleShot(0, self.tree.scrollToTop)
 
-    def _populate_project_tree(self, proj: Project) -> None:
-        fov_df = proj.fovs
-        labeled_ids = set(proj.labeled_fov_ids)
-
-        fovs_root = QTreeWidgetItem([f"FOVs ({fov_df.height})"])
-        fovs_root.setFlags(fovs_root.flags() & ~Qt.ItemIsSelectable)
-        fovs_root.setIcon(0, line_icon("folder", "#9e9e9e"))
-        self.tree.addTopLevelItem(fovs_root)
-
-        if fov_df.height == 0:
-            empty_item = QTreeWidgetItem(["Add images (+) to register FOVs"])
-            empty_item.setFlags(empty_item.flags() & ~Qt.ItemIsSelectable)
-            fovs_root.addChild(empty_item)
+    def _update_plate_button_label(self) -> None:
+        n_plates = len(self._cached_plates)
+        if n_plates > 0:
+            self.plate_map_button.setText(
+                f"Plate Map ({n_plates} plate{'s' if n_plates != 1 else ''})"
+            )
+            self.plate_map_button.setProperty("variant", "primary")
         else:
-            batch_groups: dict[str, QTreeWidgetItem] = {}
-            rows = fov_df.sort("fov_id").iter_rows(named=True)
-            batches = [r.get("batch_id") for r in fov_df.select("batch_id").iter_rows(named=True)]
-            use_batch_nodes = any(b is not None and str(b) != "" for b in batches)
+            self.plate_map_button.setText("Plate Map")
+            self.plate_map_button.setProperty("variant", "")
+        self.plate_map_button.style().unpolish(self.plate_map_button)
+        self.plate_map_button.style().polish(self.plate_map_button)
 
-            for row in rows:
-                fov_id = int(row["fov_id"])
-                batch = str(row["batch_id"]) if row.get("batch_id") else "Default"
-                well = row.get("well")
-                scene_name = str(row.get("scene_name") or f"FOV {fov_id}")
-                label_parts = [f"#{fov_id}"]
-                if well:
-                    label_parts.append(str(well))
-                label_parts.append(scene_name)
-                if fov_id in labeled_ids:
-                    label_parts.append("[seg]")
+    def _on_search_text_changed(self, _text: str) -> None:
+        if self.active_project is None:
+            return
+        self._search_timer.start()
 
-                item = QTreeWidgetItem([" · ".join(label_parts)])
-                item.setIcon(0, line_icon("image", "#22d3ee" if fov_id in labeled_ids else "#b8b8b8"))
-                item.setData(0, FOV_ID_ROLE, fov_id)
-                item.setData(0, IMAGE_ROLE, True)
-                tip_lines = [
-                    f"FOV {fov_id} · {row.get('source_uri')}",
-                    f"shape={row.get('n_frames')}x{row.get('height')}x{row.get('width')} · {row.get('pixel_microns'):.4g} µm/px",
-                ]
-                for extra_k in ("compound", "drug", "treatment", "strain", "fold_mic", "concentration"):
-                    if extra_k in row and row[extra_k] is not None:
-                        tip_lines.append(f"{extra_k}: {row[extra_k]}")
-                item.setToolTip(0, "\n".join(tip_lines))
+    def _apply_project_search(self) -> None:
+        if self.active_project is None:
+            return
+        query = self.search_input.text().strip()
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            if query:
+                self._populate_filtered_project_tree(self.active_project, query)
+            else:
+                self._populate_project_tree(self.active_project)
+        finally:
+            self.tree.setUpdatesEnabled(True)
+        self.tree.scrollToTop()
 
-                if use_batch_nodes:
-                    parent_node = batch_groups.get(batch)
-                    if parent_node is None:
-                        parent_node = QTreeWidgetItem([batch])
-                        parent_node.setFlags(parent_node.flags() & ~Qt.ItemIsSelectable)
-                        parent_node.setIcon(0, line_icon("folder", "#9e9e9e"))
-                        fovs_root.addChild(parent_node)
-                        parent_node.setExpanded(True)
-                        batch_groups[batch] = parent_node
-                    parent_node.addChild(item)
-                else:
-                    fovs_root.addChild(item)
-        fovs_root.setExpanded(True)
+    def _row_is_segmented(self, row: dict[str, Any], proj: Project) -> bool:
+        """O(1) segmentation indicator avoiding upfront Zarr scans across 10k+ FOVs."""
+        fov_id = int(row["fov_id"])
+        if self._cached_labeled_ids is not None:
+            return fov_id in self._cached_labeled_ids
+        qc = row.get("qc_status")
+        if qc is not None:
+            return str(qc).lower() == "done"
+        if row.get("cellsift_n_cells_kept") is not None or row.get("cellsift_n_cells_raw") is not None:
+            return True
+        return bool(proj.has_labels(fov_id))
 
+    def _make_fov_leaf_item(self, row: dict[str, Any], proj: Project) -> QTreeWidgetItem:
+        fov_id = int(row["fov_id"])
+        is_seg = self._row_is_segmented(row, proj)
+        well = row.get("well_id") or row.get("well")
+        scene_name = str(row.get("scene_name") or f"FOV {fov_id}")
+        label_parts = [f"#{fov_id}"]
+        if well:
+            label_parts.append(str(well))
+        label_parts.append(scene_name)
+        if is_seg:
+            label_parts.append("[seg]")
+
+        item = QTreeWidgetItem([" · ".join(label_parts)])
+        item.setIcon(0, self._icon_img_seg if is_seg else self._icon_img_raw)
+        item.setData(0, FOV_ID_ROLE, fov_id)
+        item.setData(0, IMAGE_ROLE, True)
+        px = row.get("pixel_microns")
+        px_str = f"{float(px):.4g} µm/px" if px is not None else "—"
+        tip_lines = [
+            f"FOV {fov_id} · {row.get('source_uri')}",
+            f"shape={row.get('n_frames')}x{row.get('height')}x{row.get('width')} · {px_str}",
+        ]
+        if row.get("plate_id"):
+            tip_lines.append(f"plate={row.get('plate_id')} · well={well or '—'}")
+        if row.get("cellsift_mean_score") is not None:
+            tip_lines.append(
+                f"CellSift score={float(row['cellsift_mean_score']):.3f} · kept={row.get('cellsift_n_cells_kept')}"
+            )
+        for extra_k in ("compound", "drug", "treatment", "strain", "fold_mic", "concentration"):
+            if extra_k in row and row[extra_k] is not None:
+                tip_lines.append(f"{extra_k}: {row[extra_k]}")
+        item.setToolTip(0, "\n".join(tip_lines))
+        return item
+
+    def _append_project_summary_sections(self, proj: Project) -> None:
         # Calibrations summary
         cals = proj.list_calibrations()
         n_cals = sum(len(v) for v in cals.values())
@@ -566,10 +675,180 @@ class ProjectSidebar(QWidget):
                 pipe_root.addChild(child)
             self.tree.addTopLevelItem(pipe_root)
 
+    def _populate_filtered_project_tree(self, proj: Project, query: str) -> None:
+        fov_df = self._cached_fov_df if self._cached_fov_df is not None else proj.fovs
+        q_low = query.strip().lower()
+        cond = pl.col("fov_id").cast(pl.Utf8).str.to_lowercase().str.contains(q_low, literal=True)
+        for col in ("plate_id", "plate_dir", "well_id", "well", "local_well", "scene_name", "batch_id"):
+            if col in fov_df.columns:
+                cond = cond | pl.col(col).cast(pl.Utf8).fill_null("").str.to_lowercase().str.contains(
+                    q_low, literal=True
+                )
+        matched = fov_df.filter(cond).sort("fov_id")
+        root_item = QTreeWidgetItem([f"Matches ({matched.height:,} / {fov_df.height:,})"])
+        root_item.setFlags(root_item.flags() & ~Qt.ItemIsSelectable)
+        root_item.setIcon(0, self._icon_folder)
+        self.tree.addTopLevelItem(root_item)
+
+        if matched.height == 0:
+            empty = QTreeWidgetItem([f"No FOVs matching {query!r}"])
+            empty.setFlags(empty.flags() & ~Qt.ItemIsSelectable)
+            root_item.addChild(empty)
+        else:
+            shown = matched.head(_SEARCH_MAX_RESULTS)
+            for row in shown.iter_rows(named=True):
+                root_item.addChild(self._make_fov_leaf_item(row, proj))
+            if matched.height > _SEARCH_MAX_RESULTS:
+                tail = QTreeWidgetItem(
+                    [f"… showing first {_SEARCH_MAX_RESULTS} of {matched.height:,} matches (refine filter)"]
+                )
+                tail.setFlags(tail.flags() & ~Qt.ItemIsSelectable)
+                root_item.addChild(tail)
+        root_item.setExpanded(True)
+
+    def _populate_project_tree(self, proj: Project) -> None:
+        fov_df = self._cached_fov_df if self._cached_fov_df is not None else proj.fovs
+        n_total = fov_df.height
+
+        fovs_root = QTreeWidgetItem([f"FOVs ({n_total:,})" if n_total >= 1000 else f"FOVs ({n_total})"])
+        fovs_root.setFlags(fovs_root.flags() & ~Qt.ItemIsSelectable)
+        fovs_root.setIcon(0, self._icon_folder)
+        self.tree.addTopLevelItem(fovs_root)
+
+        if n_total == 0:
+            empty_item = QTreeWidgetItem(["Add images (+) to register FOVs"])
+            empty_item.setFlags(empty_item.flags() & ~Qt.ItemIsSelectable)
+            fovs_root.addChild(empty_item)
+        elif n_total > _LAZY_PLATE_TREE_THRESHOLD and self._cached_plates:
+            # Hierarchical lazy expansion: Plate -> Well -> FOV (O(12) items at startup!)
+            for pinfo in self._cached_plates:
+                pid = str(pinfo["plate_id"])
+                n_w = int(pinfo["n_wells"])
+                n_f = int(pinfo["n_fovs"])
+                p_item = QTreeWidgetItem([f"{pid} · {n_w} wells · {n_f:,} FOVs"])
+                p_item.setFlags(p_item.flags() & ~Qt.ItemIsSelectable)
+                p_item.setIcon(0, self._icon_plate)
+                p_item.setData(0, NODE_KIND_ROLE, "plate")
+                p_item.setData(0, NODE_KEY_ROLE, pid)
+                p_item.setData(0, PENDING_ROLE, True)
+                p_item.setToolTip(
+                    0,
+                    f"Plate {pid} ({pinfo.get('plate_format') or '96-well'}) · click chevron to expand wells",
+                )
+                p_item.addChild(QTreeWidgetItem(["…"]))
+                fovs_root.addChild(p_item)
+        elif n_total > _LAZY_FLAT_CHUNK_THRESHOLD:
+            # Generic huge project without plate metadata: lazy range chunks (200 FOVs per chunk)
+            sorted_ids = fov_df["fov_id"].sort().to_list()
+            for start in range(0, len(sorted_ids), _LAZY_FLAT_CHUNK_SIZE):
+                chunk_ids = sorted_ids[start : start + _LAZY_FLAT_CHUNK_SIZE]
+                c_item = QTreeWidgetItem([f"FOVs #{chunk_ids[0]} – #{chunk_ids[-1]} ({len(chunk_ids)})"])
+                c_item.setFlags(c_item.flags() & ~Qt.ItemIsSelectable)
+                c_item.setIcon(0, self._icon_folder)
+                c_item.setData(0, NODE_KIND_ROLE, "chunk")
+                c_item.setData(0, NODE_KEY_ROLE, (int(chunk_ids[0]), int(chunk_ids[-1])))
+                c_item.setData(0, PENDING_ROLE, True)
+                c_item.addChild(QTreeWidgetItem(["…"]))
+                fovs_root.addChild(c_item)
+        else:
+            # Small project (<= 200 FOVs): direct flat/batch-grouped rendering
+            self._cached_labeled_ids = set(proj.labeled_fov_ids)
+            batch_groups: dict[str, QTreeWidgetItem] = {}
+            rows = fov_df.sort("fov_id").iter_rows(named=True)
+            batches = (
+                fov_df["batch_id"].to_list() if "batch_id" in fov_df.columns else []
+            )
+            use_batch_nodes = any(b is not None and str(b) != "" for b in batches)
+
+            for row in rows:
+                batch = str(row["batch_id"]) if row.get("batch_id") else "Default"
+                item = self._make_fov_leaf_item(row, proj)
+                if use_batch_nodes:
+                    parent_node = batch_groups.get(batch)
+                    if parent_node is None:
+                        parent_node = QTreeWidgetItem([batch])
+                        parent_node.setFlags(parent_node.flags() & ~Qt.ItemIsSelectable)
+                        parent_node.setIcon(0, self._icon_folder)
+                        fovs_root.addChild(parent_node)
+                        parent_node.setExpanded(True)
+                        batch_groups[batch] = parent_node
+                    parent_node.addChild(item)
+                else:
+                    fovs_root.addChild(item)
+        fovs_root.setExpanded(True)
+        self._append_project_summary_sections(proj)
+
+    def _expand_plate_node(self, item: QTreeWidgetItem, plate_id: str) -> None:
+        if self.active_project is None:
+            return
+        fov_df = self._cached_fov_df if self._cached_fov_df is not None else self.active_project.fovs
+        if "plate_id" in fov_df.columns:
+            p_df = fov_df.filter(pl.col("plate_id").cast(pl.Utf8) == str(plate_id))
+        elif "plate_dir" in fov_df.columns:
+            p_df = fov_df.filter(pl.col("plate_dir").cast(pl.Utf8) == str(plate_id))
+        else:
+            p_df = fov_df
+
+        w_col = "well_id" if "well_id" in p_df.columns else ("well" if "well" in p_df.columns else None)
+        if w_col is None or p_df.height == 0:
+            return
+
+        agg_exprs = [pl.len().alias("_n_fovs")]
+        if "cellsift_n_cells_kept" in p_df.columns:
+            agg_exprs.append(pl.col("cellsift_n_cells_kept").fill_null(0).sum().alias("_cells"))
+        if "cellsift_mean_score" in p_df.columns:
+            agg_exprs.append(pl.col("cellsift_mean_score").mean().alias("_score"))
+
+        grouped = p_df.filter(pl.col(w_col).is_not_null()).group_by(w_col).agg(agg_exprs)
+        well_rows = sorted(grouped.iter_rows(named=True), key=lambda r: _well_sort_key(str(r[w_col])))
+        for wr in well_rows:
+            wid = str(wr[w_col])
+            parts = [wid, f"{int(wr['_n_fovs'])} FOVs"]
+            if "_cells" in wr and wr["_cells"] is not None:
+                parts.append(f"{int(wr['_cells']):,} cells")
+            w_item = QTreeWidgetItem([" · ".join(parts)])
+            w_item.setFlags(w_item.flags() & ~Qt.ItemIsSelectable)
+            w_item.setIcon(0, self._icon_folder)
+            w_item.setData(0, NODE_KIND_ROLE, "well")
+            w_item.setData(0, NODE_KEY_ROLE, (str(plate_id), wid))
+            w_item.setData(0, PENDING_ROLE, True)
+            w_item.addChild(QTreeWidgetItem(["…"]))
+            item.addChild(w_item)
+
+    def _expand_well_node(self, item: QTreeWidgetItem, plate_id: str, well_id: str) -> None:
+        if self.active_project is None:
+            return
+        fov_df = self._cached_fov_df if self._cached_fov_df is not None else self.active_project.fovs
+        w_col = "well_id" if "well_id" in fov_df.columns else "well"
+        cond = pl.col(w_col).cast(pl.Utf8) == str(well_id)
+        if "plate_id" in fov_df.columns:
+            cond = cond & (pl.col("plate_id").cast(pl.Utf8) == str(plate_id))
+        elif "plate_dir" in fov_df.columns:
+            cond = cond & (pl.col("plate_dir").cast(pl.Utf8) == str(plate_id))
+        sub = fov_df.filter(cond).sort("fov_id")
+        for row in sub.iter_rows(named=True):
+            item.addChild(self._make_fov_leaf_item(row, self.active_project))
+
+    def _expand_chunk_node(self, item: QTreeWidgetItem, fid_lo: int, fid_hi: int) -> None:
+        if self.active_project is None:
+            return
+        fov_df = self._cached_fov_df if self._cached_fov_df is not None else self.active_project.fovs
+        sub = fov_df.filter((pl.col("fov_id") >= int(fid_lo)) & (pl.col("fov_id") <= int(fid_hi))).sort("fov_id")
+        for row in sub.iter_rows(named=True):
+            item.addChild(self._make_fov_leaf_item(row, self.active_project))
+
     def _refresh_label(self) -> None:
         if self.active_project is not None:
-            n_fovs = self.active_project.fovs.height
-            text = f"{self.active_project.name} · {n_fovs} FOVs"
+            n_fovs = (
+                self._cached_fov_df.height
+                if self._cached_fov_df is not None
+                else self.active_project.fovs.height
+            )
+            n_plates = len(self._cached_plates)
+            if n_plates > 0:
+                text = f"{self.active_project.name} · {n_plates} plates · {n_fovs:,} FOVs"
+            else:
+                text = f"{self.active_project.name} · {n_fovs} FOVs"
             tooltip = str(self.active_project.root)
         elif self.project_path is None:
             text = "Unsaved project"
@@ -762,8 +1041,27 @@ class ProjectSidebar(QWidget):
         return item
 
     def _on_expanded(self, item: QTreeWidgetItem) -> None:
+        if not item.data(0, PENDING_ROLE):
+            return
+        node_kind = item.data(0, NODE_KIND_ROLE)
+        if node_kind is not None:
+            key = item.data(0, NODE_KEY_ROLE)
+            item.setData(0, PENDING_ROLE, False)
+            self.tree.setUpdatesEnabled(False)
+            try:
+                item.takeChildren()
+                if node_kind == "plate" and key is not None:
+                    self._expand_plate_node(item, str(key))
+                elif node_kind == "well" and isinstance(key, tuple) and len(key) == 2:
+                    self._expand_well_node(item, str(key[0]), str(key[1]))
+                elif node_kind == "chunk" and isinstance(key, tuple) and len(key) == 2:
+                    self._expand_chunk_node(item, int(key[0]), int(key[1]))
+            finally:
+                self.tree.setUpdatesEnabled(True)
+            return
+
         raw = item.data(0, PATH_ROLE)
-        if not item.data(0, PENDING_ROLE) or raw is None:
+        if raw is None:
             return
         path = Path(raw)
         if not path.is_dir():
