@@ -369,6 +369,7 @@ class ResultsPanel(QWidget):
         from ..analytics.gallery import ensure_cell_gallery_table
 
         self._syncing_selection = True
+        self.cells_table.setUpdatesEnabled(False)
         try:
             self.cells_table.setSortingEnabled(False)
             if df is None or df.height == 0:
@@ -381,9 +382,16 @@ class ResultsPanel(QWidget):
             if self._show_selected_only and self._selected_uids:
                 display_df = norm.filter(pl.col("cell_uid").is_in(self._selected_uids))
             cols = _scalar_columns(display_df)
+            prev_cols = [
+                self.cells_table.horizontalHeaderItem(i).text()
+                for i in range(self.cells_table.columnCount())
+                if self.cells_table.horizontalHeaderItem(i) is not None
+            ]
+            cols_changed = prev_cols != cols
             view_df = display_df.select(["cell_uid", *cols]).head(MAX_DISPLAY_ROWS)
             self.cells_table.setColumnCount(len(cols))
-            self.cells_table.setHorizontalHeaderLabels(cols)
+            if cols_changed:
+                self.cells_table.setHorizontalHeaderLabels(cols)
             self.cells_table.setRowCount(view_df.height)
             for r, row in enumerate(view_df.iter_rows()):
                 uid = int(row[0])
@@ -394,10 +402,13 @@ class ResultsPanel(QWidget):
                     if c == 0:
                         item.setData(CELL_UID_ROLE, uid)
                     self.cells_table.setItem(r, c, item)
-            self.cells_table.resizeColumnsToContents()
+            if cols_changed:
+                for c in range(min(len(cols), 16)):
+                    self.cells_table.resizeColumnToContents(c)
             self.cells_table.setSortingEnabled(True)
             self._apply_table_selection_locked()
         finally:
+            self.cells_table.setUpdatesEnabled(True)
             self._syncing_selection = False
 
     def selected_cell_uids(self) -> list[int]:

@@ -3152,7 +3152,11 @@ class MainShell(QWidget):
         proj = getattr(sidebar, "active_project", None) if sidebar is not None else None
         source_name = getattr(proj, "name", None) if proj is not None else None
         n_fovs = int(df["fov_id"].n_unique()) if ("fov_id" in getattr(df, "columns", ()) and df.height > 0) else 1
-        scope = f"Project ({n_fovs} FOVs)" if (proj is not None and n_fovs > 1) else None
+        scope = (
+            f"Project ({n_fovs} FOV{'s' if n_fovs != 1 else ''})"
+            if (proj is not None and df.height > 0)
+            else None
+        )
         self._inspector.results_panel.update_cells_df(df, scope=scope, source_name=source_name)
 
 

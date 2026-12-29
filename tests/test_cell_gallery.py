@@ -1247,5 +1247,156 @@ def test_qc_scope_buttons_single_vs_all_brushed_and_load_project_sync(tmp_path: 
         assert win.gallery.mark_artifact_btn.text() == "Artifact (1)"
         win.gallery._grid_container.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(2.0, 2.0)))
         assert win.gallery.mark_artifact_btn.text() == "Artifact (8)"
+
+        # Click 1 tile again -> Esc at CellGalleryExplorer level (even if ScatterCanvas had focus!) reverts to (8)
+        tile0.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, QPointF(12.0, 12.0)))
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (1)"
+        win.explorer.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+        assert win.gallery.mark_artifact_btn.text() == "Artifact (8)"
+
+        # Scatter toolbar controls never steal Space focus, and ScatterPlotWidget forwards Space to canvas
+        assert win.scatter.hide_excluded_check.focusPolicy() == Qt.NoFocus
+        assert win.scatter.clip_outliers_check.focusPolicy() == Qt.NoFocus
+        win.scatter.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier))
+        assert win.scatter.canvas._space_pan is True
+        win.scatter.keyReleaseEvent(QKeyEvent(QEvent.KeyRelease, Qt.Key_Space, Qt.NoModifier))
+        assert win.scatter.canvas._space_pan is False
     finally:
         shell.close()
+
+
+def test_virtual_channel_uris_strip_seek_and_zarr_v3_outline_36_fovs(tmp_path: Path):
+    """Issue #2 (multi-file channel_uris + Zarr v3 outline fast path):
+    Cropping 36 cells across 36 distinct 2208x2752 uncompressed striped TIFF FOVs with
+    virtual JSON ``channel_uris`` (Bright/AF594/DAPI) and null table ``outline`` uses
+    direct strip-seek TIFF reads + direct Zarr v3 local chunk outlines with zero full-label
+    decompression, and supports single-channel & Composite rendering.
+    """
+    import json
+
+    raw_dir = tmp_path / "raw_virtual_36"
+    raw_dir.mkdir()
+    h, w = 2208, 2752
+    # Build 3 distinct uncompressed striped 2D TIFF templates (same layout as Zeiss _ORG.tif)
+    bf_img = np.full((h, w), 1200, dtype=np.uint16)
+    bf_img[400:436, 500:548] = 350
+    af_img = np.full((h, w), 100, dtype=np.uint16)
+    af_img[400:436, 500:548] = 2800
+    dapi_img = np.full((h, w), 80, dtype=np.uint16)
+    dapi_img[408:428, 510:538] = 3600
+
+    # Write shared physical files per channel and register 36 distinct FOVs referencing them via channel_uris
+    bf_base = raw_dir / "bright_base.tif"
+    af_base = raw_dir / "af594_base.tif"
+    dapi_base = raw_dir / "dapi_base.tif"
+    tifffile.imwrite(str(bf_base), bf_img, rowsperstrip=2, photometric="minisblack")
+    tifffile.imwrite(str(af_base), af_img, rowsperstrip=2, photometric="minisblack")
+    tifffile.imwrite(str(dapi_base), dapi_img, rowsperstrip=2, photometric="minisblack")
+
+    proj = Project.create(tmp_path / "virt36.momia3", name="virt36", raw_roots={"RAW_ROOT": raw_dir})
+    n_fovs = 36
+    # Register 36 FOV rows with virtual JSON channel_uris & write sparse Zarr v3 labels
+    fov_rows = []
+    lbl_template = np.zeros((1, h, w), dtype=np.uint16)
+    lbl_template[0, 400:436, 500:548] = 7
+
+    for fid in range(n_fovs):
+        cu = json.dumps(
+            {
+                "Bright": "${RAW_ROOT}/bright_base.tif",
+                "AF594": "${RAW_ROOT}/af594_base.tif",
+                "DAPI": "${RAW_ROOT}/dapi_base.tif",
+            }
+        )
+        fov_rows.append(
+            {
+                "fov_id": fid,
+                "source_uri": "${RAW_ROOT}/bright_base.tif",
+                "scene_index": 0,
+                "scene_name": f"S{fid:04d}",
+                "pixel_microns": 0.11,
+                "time_interval_s": None,
+                "n_frames": 1,
+                "height": h,
+                "width": w,
+                "batch_id": "plate7",
+                "well": f"A{(fid % 12) + 1:02d}",
+                "stage_x_um": None,
+                "stage_y_um": None,
+                "stage_z_um": None,
+                "file_size": int(bf_base.stat().st_size),
+                "include": True,
+                "channel_uris": cu,
+            }
+        )
+        proj.write_labels(fid, lbl_template)
+
+    pl.DataFrame(fov_rows).write_parquet(proj.tables_dir / "fovs.parquet")
+    # Also test table rows with outline=None so Zarr v3 local-chunk outline path is exercised!
+    cell_rows = [
+        {
+            "cell_key": (fid << 40) | 7,
+            "fov_id": fid,
+            "frame": 0,
+            "label": 7,
+            "area": float(36 * 48 + fid),
+            "bbox": {"x0": 500, "y0": 400, "x1": 548, "y1": 436},
+            "outline": None,
+        }
+        for fid in range(n_fovs)
+    ]
+    df = ensure_cell_gallery_table(pl.DataFrame(cell_rows))
+    provider = GalleryFrameProvider(proj, max_frames=16, max_limits_cache=512)
+
+    batches: list[int] = []
+    t0 = time.perf_counter()
+    res_bf = provider.crop_page_progressive(
+        df.to_dicts(),
+        pad_px=8,
+        display_mode="channel",
+        channel_name="Bright",
+        include_outline=True,
+        sort_column="area",
+        max_workers=6,
+        batch_size=6,
+        on_batch=lambda b: batches.append(len(b)),
+    )
+    dt_bf = (time.perf_counter() - t0) * 1000.0
+
+    assert len(res_bf) == 36
+    assert batches == [6, 6, 6, 6, 6, 6]
+    assert provider.full_label_loads == 0
+    assert provider.limits_cache_size() == 36
+    assert all(c.outline_local_yx is not None and len(c.outline_local_yx) >= 10 for _, c in res_bf)
+    # Outline points lie cleanly inside crop bounds
+    _, sample_crop = res_bf[0]
+    ch_h, ch_w = sample_crop.image_rgb.shape[:2]
+    assert float(sample_crop.outline_local_yx[:, 0].min()) >= 0.0
+    assert float(sample_crop.outline_local_yx[:, 0].max()) <= float(ch_h)
+    assert float(sample_crop.outline_local_yx[:, 1].min()) >= 0.0
+    assert float(sample_crop.outline_local_yx[:, 1].max()) <= float(ch_w)
+    assert dt_bf < 3000.0, f"36-FOV virtual channel_uris strip-seek + Zarr v3 outline too slow: {dt_bf:.1f} ms"
+
+    # Verify AF594, DAPI, and Composite modes all read their respective virtual channel files cleanly
+    res_af = provider.crop_page_progressive(
+        df.head(6).to_dicts(),
+        display_mode="channel",
+        channel_name="AF594",
+        include_outline=True,
+        max_workers=4,
+    )
+    res_comp = provider.crop_page_progressive(
+        df.head(6).to_dicts(),
+        display_mode="composite",
+        include_outline=True,
+        max_workers=4,
+    )
+    assert len(res_af) == 6
+    assert len(res_comp) == 6
+    # Brightfield cell interior is dark (<80); AF594 cell interior is bright (>180); Composite is RGB color!
+    mid_y, mid_x = sample_crop.image_rgb.shape[0] // 2, sample_crop.image_rgb.shape[1] // 2
+    assert int(sample_crop.image_rgb[mid_y, mid_x, 0]) < 80
+    assert int(res_af[0][1].image_rgb[mid_y, mid_x, 0]) > 180
+    comp_rgb = res_comp[0][1].image_rgb
+    assert not np.array_equal(comp_rgb[..., 0], comp_rgb[..., 1])
+    assert provider.full_label_loads == 0

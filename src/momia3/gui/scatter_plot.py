@@ -862,6 +862,7 @@ class ScatterPlotWidget(QWidget):
         self.hide_excluded_check = QCheckBox("Hide excluded")
         self.hide_excluded_check.setObjectName("ScatterHideExcludedCheck")
         self.hide_excluded_check.setToolTip("Hide artifact / exclude cells from scatter plot and brushing")
+        self.hide_excluded_check.setFocusPolicy(Qt.NoFocus)
         self.hide_excluded_check.toggled.connect(self.set_hide_excluded)
         tool_row.addWidget(self.hide_excluded_check)
 
@@ -869,6 +870,7 @@ class ScatterPlotWidget(QWidget):
         self.clip_outliers_check.setObjectName("ScatterClipOutliersCheck")
         self.clip_outliers_check.setChecked(True)
         self.clip_outliers_check.setToolTip("Use robust [p0.1, p99.9] + 8% viewport bounds (uncheck to view full range)")
+        self.clip_outliers_check.setFocusPolicy(Qt.NoFocus)
         self.clip_outliers_check.toggled.connect(self.set_clip_outliers)
         tool_row.addWidget(self.clip_outliers_check)
 
@@ -877,12 +879,14 @@ class ScatterPlotWidget(QWidget):
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.setProperty("variant", "ghost")
         self.clear_btn.setToolTip("Clear current selection")
+        self.clear_btn.setFocusPolicy(Qt.NoFocus)
         self.clear_btn.clicked.connect(self._clear_selection_clicked)
         tool_row.addWidget(self.clear_btn)
 
         self.reset_btn = QPushButton("Reset")
         self.reset_btn.setProperty("variant", "ghost")
         self.reset_btn.setToolTip("Reset scatter zoom & pan")
+        self.reset_btn.setFocusPolicy(Qt.NoFocus)
         self.reset_btn.clicked.connect(self.reset_view)
         tool_row.addWidget(self.reset_btn)
 
@@ -1202,6 +1206,18 @@ class ScatterPlotWidget(QWidget):
         self.canvas.set_selected_mask(self._compute_selected_mask())
         self._refresh_counts()
         self.selection_changed.emit([])
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self.canvas.keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self.canvas.keyReleaseEvent(event)
+            return
+        super().keyReleaseEvent(event)
 
     def _on_cursor_moved(self, text: str) -> None:
         self.coords_label.setText(text)

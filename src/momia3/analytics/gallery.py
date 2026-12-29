@@ -25,6 +25,7 @@ Capabilities
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from collections import OrderedDict
@@ -657,21 +658,28 @@ def resolve_cell_outline_local(
     return None
 
 
-def _robust_limits(arr: np.ndarray) -> tuple[float, float]:
-    """Fast contrast range (p1..p99.5) via >=8x8 strided subsampling (64x fewer px, <1 ms)."""
-    a = np.asarray(arr)
-    if a.size == 0:
-        return (0.0, 1.0)
-    if a.ndim == 2:
-        h, w = a.shape
-        if h >= 128 and w >= 128:
-            step = max(8, int(math.sqrt(a.size / 32768.0)))
-        else:
-            step = 1
-        sample = a[::step, ::step].ravel()
-    else:
-        step = max(1, a.size // 32768)
-        sample = a.ravel()[::step]
+def _parse_channel_uris(raw: Any) -> dict[str, str] | None:
+    """Decode ``channel_uris`` JSON column into an ordered ``{channel: uri}`` dict."""
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        out = {str(k): str(v) for k, v in raw.items() if v}
+        return out or None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        parsed = json.loads(s)
+    except Exception:
+        return None
+    if isinstance(parsed, dict) and parsed:
+        out = {str(k): str(v) for k, v in parsed.items() if v}
+        return out or None
+    return None
+
+
+def _robust_limits_from_sample(sample: np.ndarray) -> tuple[float, float]:
+    """Compute (p1, p99.5) from a 1D pixel sample via O(N) ``np.partition``."""
     if np.issubdtype(sample.dtype, np.floating):
         fin = sample[np.isfinite(sample)]
     else:
@@ -690,6 +698,24 @@ def _robust_limits(arr: np.ndarray) -> tuple[float, float]:
         if hi_f - lo_f < 1e-6:
             hi_f = lo_f + 1.0
     return (lo_f, hi_f)
+
+
+def _robust_limits(arr: np.ndarray) -> tuple[float, float]:
+    """Fast contrast range (p1..p99.5) via >=8x8 strided subsampling (64x fewer px, <1 ms)."""
+    a = np.asarray(arr)
+    if a.size == 0:
+        return (0.0, 1.0)
+    if a.ndim == 2:
+        h, w = a.shape
+        if h >= 128 and w >= 128:
+            step = max(8, int(math.sqrt(a.size / 32768.0)))
+        else:
+            step = 1
+        sample = a[::step, ::step].ravel()
+    else:
+        step = max(1, a.size // 32768)
+        sample = a.ravel()[::step]
+    return _robust_limits_from_sample(sample)
 
 
 def _is_brightfield_name(name: str) -> bool:
@@ -991,6 +1017,8 @@ class GalleryFrameProvider:
         self._fov_meta_cache: dict[int, dict[str, Any]] = {}
         self._cal_info: dict[str, set[str]] = {"basic": set(), "picasso": set(), "alignment": set()}
         self._resolved_label_layers: dict[int, str | None] = {}
+        self._zarr_v3_meta_cache: dict[tuple[int, str | None], dict[str, Any] | None] = {}
+        self._zstd_codec: Any | None = None
         self.full_label_loads: int = 0
         if project is not None:
             self.set_project(project, calibrated=calibrated, labels_layer=labels_layer)
@@ -1035,6 +1063,7 @@ class GalleryFrameProvider:
             self._fov_meta_cache = fov_meta
             self._cal_info = cal_info
             self._resolved_label_layers.clear()
+            self._zarr_v3_meta_cache.clear()
 
     def set_memory_frame(
         self,
@@ -1105,6 +1134,7 @@ class GalleryFrameProvider:
             self._lru_cache.clear()
             self._limits_cache.clear()
             self._resolved_label_layers.clear()
+            self._zarr_v3_meta_cache.clear()
 
     def cached_frame_keys(self) -> list[tuple[int, int]]:
         with self._lock:
@@ -1172,6 +1202,160 @@ class GalleryFrameProvider:
             self._resolved_label_layers[fid] = resolved
         return resolved
 
+    def _get_zarr_v3_label_meta(
+        self,
+        project: Any,
+        fov_id: int,
+        preferred: str | None,
+    ) -> dict[str, Any] | None:
+        """Cache Zarr v3 array metadata for direct single-chunk local label reads."""
+        cache_key = (int(fov_id), preferred)
+        with self._lock:
+            if cache_key in self._zarr_v3_meta_cache:
+                return self._zarr_v3_meta_cache[cache_key]
+
+        meta_out: dict[str, Any] | None = None
+        try:
+            proj_root = getattr(project, "root", None)
+            if proj_root is not None:
+                zroot = Path(proj_root) / "derived.zarr"
+                fov_dir = zroot / f"fov_{int(fov_id)}"
+                if preferred is None or str(preferred).strip().lower() in ("", "default"):
+                    arr_dir = fov_dir / "labels"
+                else:
+                    arr_dir = fov_dir / "label_layers" / str(preferred).strip()
+                mfile = arr_dir / "zarr.json"
+                if mfile.is_file():
+                    raw_meta = json.loads(mfile.read_bytes())
+                    if (
+                        raw_meta.get("zarr_format") == 3
+                        and raw_meta.get("node_type") == "array"
+                        and raw_meta.get("chunk_grid", {}).get("name") == "regular"
+                        and raw_meta.get("chunk_key_encoding", {}).get("name") == "default"
+                    ):
+                        codecs = raw_meta.get("codecs") or []
+                        endian = "<"
+                        comp = "none"
+                        ok_codecs = True
+                        for c in codecs:
+                            cname = str(c.get("name") or "")
+                            if cname == "bytes":
+                                endian = ">" if c.get("configuration", {}).get("endian") == "big" else "<"
+                            elif cname == "zstd":
+                                comp = "zstd"
+                            else:
+                                ok_codecs = False
+                                break
+                        dt_map = {
+                            "uint8": "u1",
+                            "int8": "i1",
+                            "uint16": "u2",
+                            "int16": "i2",
+                            "uint32": "u4",
+                            "int32": "i4",
+                            "uint64": "u8",
+                            "int64": "i8",
+                        }
+                        dt_code = dt_map.get(str(raw_meta.get("data_type") or ""))
+                        shape = tuple(int(s) for s in raw_meta.get("shape", ()))
+                        chunks = tuple(
+                            int(s) for s in raw_meta.get("chunk_grid", {}).get("configuration", {}).get("chunk_shape", ())
+                        )
+                        sep = str(raw_meta.get("chunk_key_encoding", {}).get("configuration", {}).get("separator", "/"))
+                        if ok_codecs and dt_code is not None and len(shape) in (2, 3) and len(chunks) == len(shape):
+                            if comp == "zstd":
+                                with self._lock:
+                                    if self._zstd_codec is None:
+                                        import numcodecs
+
+                                        self._zstd_codec = numcodecs.Zstd()
+                            meta_out = {
+                                "arr_dir": arr_dir,
+                                "shape": shape,
+                                "chunks": chunks,
+                                "dtype": np.dtype(endian + dt_code),
+                                "comp": comp,
+                                "sep": sep,
+                                "fill_value": int(raw_meta.get("fill_value") or 0),
+                            }
+        except Exception:
+            meta_out = None
+
+        with self._lock:
+            self._zarr_v3_meta_cache[cache_key] = meta_out
+        return meta_out
+
+    def _read_zarr_v3_label_slice(
+        self,
+        project: Any,
+        fov_id: int,
+        frame: int,
+        bbox_yx: tuple[int, int, int, int],
+    ) -> tuple[np.ndarray, int, int] | None:
+        """Directly decode ONLY the 1–4 Zarr v3 label chunks intersecting ``bbox_yx``."""
+        meta = self._get_zarr_v3_label_meta(project, fov_id, self._labels_layer)
+        if meta is None:
+            return None
+        try:
+            shape = meta["shape"]
+            chunks = meta["chunks"]
+            dt = meta["dtype"]
+            comp = meta["comp"]
+            sep = meta["sep"]
+            arr_dir: Path = meta["arr_dir"]
+            h, w = shape[-2], shape[-1]
+            ch, cw = chunks[-2], chunks[-1]
+            y0, y1, x0, x1 = bbox_yx
+            ly0 = max(0, int(y0) - 2)
+            ly1 = min(h, int(y1) + 2)
+            lx0 = max(0, int(x0) - 2)
+            lx1 = min(w, int(x1) + 2)
+            if ly1 <= ly0 or lx1 <= lx0:
+                return None
+
+            is_3d = len(shape) == 3
+            if is_3d:
+                ct = chunks[0]
+                t_idx = max(0, min(int(frame), shape[0] - 1))
+                tc = t_idx // ct
+                t_local = t_idx - tc * ct
+            else:
+                ct = 1
+                tc = 0
+                t_local = 0
+
+            cy0, cy1 = ly0 // ch, (ly1 - 1) // ch
+            cx0, cx1 = lx0 // cw, (lx1 - 1) // cw
+            sub = np.full((ly1 - ly0, lx1 - lx0), meta["fill_value"], dtype=dt)
+            codec = self._zstd_codec
+
+            for cy in range(cy0, cy1 + 1):
+                for cx in range(cx0, cx1 + 1):
+                    if sep == "/":
+                        cpath = (arr_dir / "c" / str(tc) / str(cy) / str(cx)) if is_3d else (arr_dir / "c" / str(cy) / str(cx))
+                    else:
+                        cname = f"{tc}{sep}{cy}{sep}{cx}" if is_3d else f"{cy}{sep}{cx}"
+                        cpath = arr_dir / "c" / cname
+                    if not cpath.is_file():
+                        continue
+                    raw = cpath.read_bytes()
+                    if comp == "zstd":
+                        raw = codec.decode(raw)
+                    if is_3d:
+                        chunk_arr = np.frombuffer(raw, dtype=dt).reshape((ct, ch, cw))[t_local]
+                    else:
+                        chunk_arr = np.frombuffer(raw, dtype=dt).reshape((ch, cw))
+                    oy0 = max(ly0, cy * ch)
+                    oy1 = min(ly1, (cy + 1) * ch)
+                    ox0 = max(lx0, cx * cw)
+                    ox1 = min(lx1, (cx + 1) * cw)
+                    sub[oy0 - ly0 : oy1 - ly0, ox0 - lx0 : ox1 - lx0] = chunk_arr[
+                        oy0 - cy * ch : oy1 - cy * ch, ox0 - cx * cw : ox1 - cx * cw
+                    ]
+            return sub, ly0, lx0
+        except Exception:
+            return None
+
     def _extract_local_zarr_outline(
         self,
         project: Any,
@@ -1184,26 +1368,39 @@ class GalleryFrameProvider:
         """Read ONLY a tiny local Zarr chunk slice around ``bbox_yx`` to extract cell contour."""
         if label <= 0:
             return None
-        resolved = self._resolve_label_layer_cached(project, fov_id, self._labels_layer)
-        if resolved is None:
-            return None
+        sub: np.ndarray | None = None
+        ly0 = 0
+        lx0 = 0
+
+        # Fast path: direct Zarr v3 chunk decode (bypasses ~20 ms/FOV zarr.open_array overhead)
+        fast = self._read_zarr_v3_label_slice(project, fov_id, frame, bbox_yx)
+        if fast is not None:
+            sub, ly0, lx0 = fast
+        else:
+            resolved = self._resolve_label_layer_cached(project, fov_id, self._labels_layer)
+            if resolved is None:
+                return None
+            try:
+                z_arr = project.store.labels(int(fov_id), layer=resolved)
+                h, w = int(z_arr.shape[-2]), int(z_arr.shape[-1])
+                y0, y1, x0, x1 = bbox_yx
+                ly0 = max(0, int(y0) - 2)
+                ly1 = min(h, int(y1) + 2)
+                lx0 = max(0, int(x0) - 2)
+                lx1 = min(w, int(x1) + 2)
+                if ly1 <= ly0 or lx1 <= lx0:
+                    return None
+                if z_arr.ndim == 3:
+                    t_idx = max(0, min(int(frame), int(z_arr.shape[0]) - 1))
+                    sub = np.asarray(z_arr[t_idx, ly0:ly1, lx0:lx1])
+                elif z_arr.ndim == 2:
+                    sub = np.asarray(z_arr[ly0:ly1, lx0:lx1])
+                else:
+                    return None
+            except Exception:
+                return None
+
         try:
-            z_arr = project.store.labels(int(fov_id), layer=resolved)
-            h, w = int(z_arr.shape[-2]), int(z_arr.shape[-1])
-            y0, y1, x0, x1 = bbox_yx
-            ly0 = max(0, int(y0) - 2)
-            ly1 = min(h, int(y1) + 2)
-            lx0 = max(0, int(x0) - 2)
-            lx1 = min(w, int(x1) + 2)
-            if ly1 <= ly0 or lx1 <= lx0:
-                return None
-            if z_arr.ndim == 3:
-                t_idx = max(0, min(int(frame), int(z_arr.shape[0]) - 1))
-                sub = np.asarray(z_arr[t_idx, ly0:ly1, lx0:lx1])
-            elif z_arr.ndim == 2:
-                sub = np.asarray(z_arr[ly0:ly1, lx0:lx1])
-            else:
-                return None
             mask = (sub == int(label)).astype(np.float32)
             if not np.any(mask):
                 return None
@@ -1396,28 +1593,64 @@ class GalleryFrameProvider:
             if not has_any_cal:
                 with self._lock:
                     row = self._fov_meta_cache.get(int(fov_id))
-                if row is not None and not row.get("channel_uris"):
-                    try:
-                        resolved_path = project.resolve_source_uri(row["source_uri"])
-                        proj_chs = tuple(str(c) for c in getattr(project, "channels", ()))
-                        fast_res = self._load_tiff_fast(
-                            resolved_path,
-                            int(row.get("scene_index") or 0),
-                            int(frame),
-                            project_channels=proj_chs,
-                            display_mode=display_mode,
-                            channel_name=channel_name,
-                        )
-                        if fast_res is not None:
-                            ch_loaded, all_names = fast_res
+                if row is not None:
+                    ch_uris = _parse_channel_uris(row.get("channel_uris"))
+                    scene_idx = int(row.get("scene_index") or 0)
+                    if ch_uris:
+                        try:
+                            all_names = tuple(ch_uris.keys())
                             channel_order = all_names
-                            for cname, arr_2d in ch_loaded.items():
-                                if cname not in channels:
-                                    channels[cname] = arr_2d
-                                    limits[cname] = self._get_or_compute_limit(fov_id, frame, cname, arr_2d)
-                            used_fast_tiff = True
-                    except Exception:
-                        used_fast_tiff = False
+                            if display_mode == "composite":
+                                target_names = list(all_names)
+                            elif channel_name and channel_name in ch_uris:
+                                target_names = [channel_name]
+                            else:
+                                target_names = [all_names[0]]
+                            all_ok = True
+                            for cname in target_names:
+                                if cname in channels:
+                                    continue
+                                ch_path = project.resolve_source_uri(ch_uris[cname])
+                                fast_res = self._load_tiff_fast(
+                                    ch_path,
+                                    scene_idx,
+                                    int(frame),
+                                    project_channels=(cname,),
+                                    display_mode="channel",
+                                    channel_name=cname,
+                                )
+                                if fast_res is None or cname not in fast_res[0]:
+                                    all_ok = False
+                                    break
+                                arr_2d = fast_res[0][cname]
+                                channels[cname] = arr_2d
+                                limits[cname] = self._get_or_compute_limit(fov_id, frame, cname, arr_2d)
+                            if all_ok and target_names:
+                                used_fast_tiff = True
+                        except Exception:
+                            used_fast_tiff = False
+                    else:
+                        try:
+                            resolved_path = project.resolve_source_uri(row["source_uri"])
+                            proj_chs = tuple(str(c) for c in getattr(project, "channels", ()))
+                            fast_res = self._load_tiff_fast(
+                                resolved_path,
+                                scene_idx,
+                                int(frame),
+                                project_channels=proj_chs,
+                                display_mode=display_mode,
+                                channel_name=channel_name,
+                            )
+                            if fast_res is not None:
+                                ch_loaded, all_names = fast_res
+                                channel_order = all_names
+                                for cname, arr_2d in ch_loaded.items():
+                                    if cname not in channels:
+                                        channels[cname] = arr_2d
+                                        limits[cname] = self._get_or_compute_limit(fov_id, frame, cname, arr_2d)
+                                used_fast_tiff = True
+                        except Exception:
+                            used_fast_tiff = False
 
             if not used_fast_tiff:
                 try:
@@ -1582,6 +1815,247 @@ class GalleryFrameProvider:
                 )
         return crop
 
+    def _try_crop_group_direct_tiff(
+        self,
+        fov_id: int,
+        frame: int,
+        items: list[tuple[int, Mapping[str, Any]]],
+        *,
+        pad_px: int,
+        square: bool,
+        display_mode: Literal["channel", "composite"],
+        channel_name: str | None,
+        include_outline: bool,
+        sort_column: str | None,
+        max_size: int,
+    ) -> list[tuple[int, CellCropResult]] | None:
+        """Ultra-fast strip-seek partial TIFF crop for small cross-FOV groups (<=3 cells/FOV).
+
+        Reads ONLY the exact TIFF strips covering each cell's crop window plus 16 sampled
+        strips for frame contrast limits (when uncached), avoiding 12+ MB full-frame reads
+        and LRU cache thrashing when brushing cells scattered across 20–36+ large FOVs.
+        Returns ``None`` to seamlessly fall back to full-frame cached loading whenever the
+        frame is already in RAM/LRU, calibrated, compressed/tiled, multi-frame, or lacks bbox.
+        """
+        if not items or len(items) > 3 or int(frame) != 0:
+            return None
+        key = (int(fov_id), int(frame))
+        with self._lock:
+            proj = self._project
+            if proj is None or key in self._memory_frames or key in self._lru_cache:
+                return None
+            if self._calibrated and self._has_calibration_fast(fov_id):
+                return None
+            fov_row = self._fov_meta_cache.get(int(fov_id))
+        if fov_row is None or int(fov_row.get("scene_index") or 0) != 0:
+            return None
+
+        # Require table bbox/centroid on all items in group so we never need full labels
+        bboxes_raw: list[tuple[int, int, int, int]] = []
+        for _, r in items:
+            bb = resolve_cell_bbox(r)
+            if bb is None:
+                return None
+            bboxes_raw.append(bb)
+
+        ch_uris = _parse_channel_uris(fov_row.get("channel_uris"))
+        if ch_uris:
+            all_names = tuple(ch_uris.keys())
+            if display_mode == "composite" and len(all_names) > 1:
+                target_names = list(all_names)
+            elif channel_name and channel_name in ch_uris:
+                target_names = [channel_name]
+            else:
+                target_names = [all_names[0]]
+            path_pairs = [(c, proj.resolve_source_uri(ch_uris[c])) for c in target_names]
+        else:
+            proj_chs = tuple(str(c) for c in getattr(proj, "channels", ()))
+            cname0 = proj_chs[0] if len(proj_chs) == 1 else (channel_name or (proj_chs[0] if proj_chs else "Channel 0"))
+            if display_mode == "composite" and len(proj_chs) > 1:
+                return None
+            path_pairs = [(cname0, proj.resolve_source_uri(fov_row["source_uri"]))]
+
+        for _, p in path_pairs:
+            if not p.name.lower().endswith((".tif", ".tiff")):
+                return None
+
+        try:
+            import tifffile
+        except Exception:
+            return None
+
+        p_pad = max(0, int(pad_px))
+        # Per-cell accumulated channel crops, origins, bboxes, and frame limits
+        cell_crops: list[dict[str, np.ndarray]] = [{} for _ in items]
+        cell_origins: list[tuple[int, int]] = [(0, 0) for _ in items]
+        cell_bboxes: list[tuple[int, int, int, int] | None] = [None for _ in items]
+        frame_limits: dict[str, tuple[float, float]] = {}
+
+        for cname, path in path_pairs:
+            try:
+                with tifffile.TiffFile(str(path)) as tif:
+                    if not tif.pages or len(tif.series) > 1:
+                        return None
+                    pg = tif.pages[0]
+                    if (
+                        pg.ndim != 2
+                        or int(pg.compression) != 1
+                        or bool(pg.is_tiled)
+                        or int(getattr(pg, "samplesperpixel", 1)) != 1
+                    ):
+                        return None
+                    # Ensure single-plane 2D TIFF (not multi-page CYX/TYX stack)
+                    if len(tif.series) == 1 and len(tif.series[0].shape) != 2:
+                        return None
+                    h, w = int(pg.shape[0]), int(pg.shape[1])
+                    rps = int(pg.rowsperstrip)
+                    offsets = pg.dataoffsets
+                    counts = pg.databytecounts
+                    if rps <= 0 or not offsets or len(offsets) != len(counts):
+                        return None
+                    dt = np.dtype(tif.byteorder + pg.dtype.str[1:])
+                    fh = tif.filehandle
+
+                    # Reuse cached contrast limits or sample 16 evenly spaced strips (<0.3 ms)
+                    lim_key = (int(fov_id), int(frame), str(cname))
+                    with self._lock:
+                        lim = self._limits_cache.get(lim_key)
+                        if lim is not None:
+                            self._limits_cache.move_to_end(lim_key)
+                    if lim is None:
+                        n_strips = len(offsets)
+                        s_idxs = np.linspace(0, n_strips - 1, min(16, n_strips), dtype=np.int64)
+                        samps = []
+                        for si in s_idxs:
+                            idx_i = int(si)
+                            fh.seek(int(offsets[idx_i]))
+                            raw_s = fh.read(int(counts[idx_i]))
+                            samps.append(np.frombuffer(raw_s, dtype=dt)[::8])
+                        lim = _robust_limits_from_sample(np.concatenate(samps))
+                        with self._lock:
+                            self._store_limit_locked(int(fov_id), int(frame), str(cname), lim)
+                    frame_limits[cname] = lim
+
+                    is_bf = _is_brightfield_name(cname)
+                    for i, (_, row) in enumerate(items):
+                        bb = _clip_bbox_yx(bboxes_raw[i], (h, w))
+                        if bb is None:
+                            return None
+                        cell_bboxes[i] = bb
+                        y0, y1, x0, x1 = bb
+                        py0, py1 = y0 - p_pad, y1 + p_pad
+                        px0, px1 = x0 - p_pad, x1 + p_pad
+                        if square:
+                            side = max(py1 - py0, px1 - px0, 1)
+                            cy = 0.5 * (py0 + py1)
+                            cx = 0.5 * (px0 + px1)
+                            vy0 = int(math.floor(cy - side * 0.5))
+                            vx0 = int(math.floor(cx - side * 0.5))
+                            vy1 = vy0 + side
+                            vx1 = vx0 + side
+                        else:
+                            vy0 = max(0, py0)
+                            vy1 = min(h, py1)
+                            vx0 = max(0, px0)
+                            vx1 = min(w, px1)
+
+                        sy0, sy1 = max(0, vy0), min(h, vy1)
+                        sx0, sx1 = max(0, vx0), min(w, vx1)
+                        if sy1 <= sy0 or sx1 <= sx0:
+                            patch = np.full((max(1, vy1 - vy0), max(1, vx1 - vx0)), float(lim[0]), dtype=np.float32)
+                        else:
+                            s0 = sy0 // rps
+                            s1 = (sy1 - 1) // rps
+                            contiguous = all(
+                                int(offsets[k + 1]) == int(offsets[k]) + int(counts[k])
+                                for k in range(s0, s1)
+                            )
+                            if contiguous:
+                                total_b = sum(int(counts[k]) for k in range(s0, s1 + 1))
+                                fh.seek(int(offsets[s0]))
+                                raw = fh.read(total_b)
+                            else:
+                                parts = []
+                                for si in range(s0, s1 + 1):
+                                    fh.seek(int(offsets[si]))
+                                    parts.append(fh.read(int(counts[si])))
+                                raw = b"".join(parts)
+                            n_rows = min(h, (s1 + 1) * rps) - s0 * rps
+                            strip_arr = np.frombuffer(raw, dtype=dt)[: n_rows * w].reshape(n_rows, w)
+                            valid_sub = strip_arr[(sy0 - s0 * rps) : (sy1 - s0 * rps), sx0:sx1]
+                            if sy0 == vy0 and sy1 == vy1 and sx0 == vx0 and sx1 == vx1:
+                                patch = np.ascontiguousarray(valid_sub)
+                            else:
+                                fill_val = float(np.median(valid_sub)) if is_bf else float(lim[0])
+                                patch = np.full((vy1 - vy0, vx1 - vx0), fill_val, dtype=np.float32)
+                                patch[(sy0 - vy0) : (sy1 - vy0), (sx0 - vx0) : (sx1 - vx0)] = valid_sub
+                        cell_crops[i][cname] = patch
+                        cell_origins[i] = (vy0, vx0)
+            except Exception:
+                return None
+
+        out: list[tuple[int, CellCropResult]] = []
+        for i, (slot_idx, row) in enumerate(items):
+            bb = cell_bboxes[i]
+            if bb is None or not cell_crops[i]:
+                continue
+            origin_yx = cell_origins[i]
+            rgb = compose_thumbnail_rgb(
+                cell_crops[i],
+                display_mode=display_mode,
+                channel_name=channel_name,
+                channel_limits=frame_limits,
+            )
+            outline_local: np.ndarray | None = None
+            label = int(row.get("label") or 0)
+            if include_outline:
+                outline_local = resolve_cell_outline_local(row, origin_yx)
+                if outline_local is None and label > 0:
+                    outline_local = self._extract_local_zarr_outline(
+                        proj,
+                        int(fov_id),
+                        int(frame),
+                        label,
+                        bb,
+                        origin_yx,
+                    )
+
+            crop_h, crop_w = int(rgb.shape[0]), int(rgb.shape[1])
+            if max_size > 0 and max(crop_h, crop_w) > max_size:
+                stride = max(2, int(math.ceil(max(crop_h, crop_w) / float(max_size))))
+                rgb = np.ascontiguousarray(rgb[::stride, ::stride])
+                if outline_local is not None:
+                    outline_local = outline_local / float(stride)
+
+            cell_uid = int(row.get("cell_uid") or row.get("cell_key") or label or 0)
+            qc_flag = str(row.get("qc_flag") or "valid")
+            sort_val = row.get(sort_column) if sort_column and sort_column in row else None
+            cap_parts = [f"#{label}"]
+            if fov_id > 0 or ("fov_id" in row and row.get("fov_id") is not None):
+                cap_parts.append(f"F{fov_id}")
+            if sort_column and sort_column not in ("label", "fov_id") and sort_val is not None:
+                cap_parts.append(_format_sort_val(sort_val))
+            out.append(
+                (
+                    slot_idx,
+                    CellCropResult(
+                        cell_uid=cell_uid,
+                        fov_id=int(fov_id),
+                        frame=int(frame),
+                        label=label,
+                        bbox_yx=bb,
+                        crop_origin_yx=origin_yx,
+                        image_rgb=np.ascontiguousarray(rgb),
+                        outline_local_yx=outline_local,
+                        sort_column=sort_column,
+                        sort_value=sort_val,
+                        qc_flag=qc_flag,
+                        caption=" · ".join(cap_parts),
+                    ),
+                )
+            )
+        return out
+
     def crop_page_progressive(
         self,
         rows: Sequence[Mapping[str, Any]],
@@ -1607,7 +2081,26 @@ class GalleryFrameProvider:
             key = (int(row.get("fov_id") or 0), int(row.get("frame") or 0))
             groups.setdefault(key, []).append((slot_idx, row))
 
-        def _crop_group(items: list[tuple[int, Mapping[str, Any]]]) -> list[tuple[int, CellCropResult]]:
+        def _crop_group(
+            grp_key: tuple[int, int],
+            items: list[tuple[int, Mapping[str, Any]]],
+        ) -> list[tuple[int, CellCropResult]]:
+            if cancel_check is not None and cancel_check():
+                return []
+            fast = self._try_crop_group_direct_tiff(
+                grp_key[0],
+                grp_key[1],
+                items,
+                pad_px=pad_px,
+                square=square,
+                display_mode=display_mode,
+                channel_name=channel_name,
+                include_outline=include_outline,
+                sort_column=sort_column,
+                max_size=max_size,
+            )
+            if fast is not None:
+                return fast
             out: list[tuple[int, CellCropResult]] = []
             for s_idx, r in items:
                 if cancel_check is not None and cancel_check():
@@ -1641,13 +2134,13 @@ class GalleryFrameProvider:
         n_groups = len(groups)
         n_workers = max(1, min(int(max_workers), n_groups))
         if n_workers == 1:
-            for grp_items in groups.values():
+            for gkey, grp_items in groups.items():
                 if cancel_check is not None and cancel_check():
                     break
-                _push(_crop_group(grp_items))
+                _push(_crop_group(gkey, grp_items))
         else:
             with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                futures = [pool.submit(_crop_group, grp_items) for grp_items in groups.values()]
+                futures = [pool.submit(_crop_group, gkey, grp_items) for gkey, grp_items in groups.items()]
                 for fut in as_completed(futures):
                     if cancel_check is not None and cancel_check():
                         break

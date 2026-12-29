@@ -984,6 +984,7 @@ class CellGalleryWidget(QWidget):
         for tid, card in self._tiles.items():
             card.set_selected(tid in sel_set)
         self._refresh_qc_scope_ui()
+        self.setFocus(Qt.MouseFocusReason)
         self.tile_selection_changed.emit(list(self._tile_selected_uids))
         if not ctrl_or_shift:
             self._emit_focus(crop)
@@ -1030,6 +1031,7 @@ class CellGalleryWidget(QWidget):
         data = str(self.filter_combo.currentData() or "all")
         self._qc_filter = data  # type: ignore[assignment]
         self._page_idx = 0
+        self._refresh_qc_scope_ui()
         self.refresh_page()
         self.qc_filter_changed.emit(data)
 

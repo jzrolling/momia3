@@ -309,6 +309,13 @@ class CellGalleryExplorer(QWidget):
     def dispose(self) -> None:
         self.gallery.dispose()
 
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Escape and self.gallery.tile_selected_uids():
+            self.gallery.clear_tile_selection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     # ------------------------------------------------------------------
     # Internal slots
     # ------------------------------------------------------------------
